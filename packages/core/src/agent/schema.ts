@@ -135,7 +135,19 @@ export const RiskScopeSchema = z.enum(["one_user", "one_feature", "everyone"]);
 export const RiskDetectabilitySchema = z.enum(["immediate", "monitored", "silent"]);
 export const RiskReversibilitySchema = z.enum(["redeploy", "rerun", "repair"]);
 
+// justification and reasons come first: a model writes the fields in schema
+// order, so it reasons before it commits to the three answers
 export const RiskAssessmentOutputSchema = z.object({
+  justification: z
+    .string()
+    .describe(
+      "one paragraph, written before the answers, that argues who is affected, how a defect would be found and whether a redeploy undoes it, pointing at concrete changes in the diff; the three answers below must match it",
+    ),
+  reasons: z
+    .array(z.string())
+    .describe(
+      "short tags naming what drives the risk, e.g. migration, authz, external-contract, resource, infra, deps, ui-only; empty only when nothing drives it",
+    ),
   scope: RiskScopeSchema.describe(
     "who is affected if the change is wrong: one_user (one user or one screen), one_feature (users of one feature or one customer), everyone (every user, all stored data, or the whole service)",
   ),
@@ -145,16 +157,6 @@ export const RiskAssessmentOutputSchema = z.object({
   reversibility: RiskReversibilitySchema.describe(
     "whether a redeploy undoes a defect: redeploy (yes), rerun (yes, after re-running a job or migration), repair (no: stored data must be repaired, or data has already left the system)",
   ),
-  reasons: z
-    .array(z.string())
-    .describe(
-      "short tags naming what drives the risk, e.g. migration, authz, external-contract, resource, infra, deps, ui-only; empty only when nothing drives it",
-    ),
-  justification: z
-    .string()
-    .describe(
-      "one paragraph explaining the three answers with reference to concrete changes in the diff",
-    ),
 });
 
 export type RiskAssessmentOutput = z.infer<typeof RiskAssessmentOutputSchema>;

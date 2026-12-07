@@ -560,6 +560,33 @@ describe("mergeResults", () => {
     expect(merged.arbitrationCandidates?.map((f) => f.file)).toEqual(["a.ts", "b.ts"]);
   });
 
+  it("merges chunk risk answers and evaluates the repo rules on the result", () => {
+    const risk = (over: Partial<NonNullable<ReviewResult["riskAssessment"]>>) => ({
+      justification: "j",
+      reasons: [],
+      scope: "one_user" as const,
+      detectability: "immediate" as const,
+      reversibility: "redeploy" as const,
+      level: "low" as const,
+      ...over,
+    });
+    const chunks = [
+      { ...makeMockReview("a"), riskAssessment: risk({ scope: "everyone", level: "high" }) },
+      { ...makeMockReview("b"), riskAssessment: risk({ reasons: ["infra"] }) },
+    ];
+
+    expect(mergeResults(chunks, "test-model").riskAssessment?.level).toBe("high");
+    const merged = mergeResults(chunks, "test-model", [
+      { level: "high", anyReason: ["authz"] },
+      { level: "medium" },
+    ]);
+    expect(merged.riskAssessment).toMatchObject({
+      scope: "everyone",
+      reasons: ["infra"],
+      level: "medium",
+    });
+  });
+
   it("omits arbitration candidates when no chunk has any", () => {
     const merged = mergeResults([makeMockReview("a")], "test-model");
     expect(merged).not.toHaveProperty("arbitrationCandidates");

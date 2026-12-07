@@ -7,6 +7,7 @@ import type {
   DirectoryEntry,
   PostSummaryCommentOptions,
   PriorReviewContext,
+  RequiredReviewersResult,
 } from "@rusty-bot/core";
 import {
   encodePriorReviewContext,
@@ -26,6 +27,8 @@ import {
   AdoSearchResultSchema,
   AdoPrWorkItemsSchema,
   AdoItemsSchema,
+  AdoReviewersSchema,
+  AdoIdentitiesSchema,
 } from "./schemas.js";
 
 const BOT_MARKER = "<!-- rusty-bot-review -->";
@@ -55,6 +58,29 @@ export function truncatePRDescription(
     description.slice(0, maxLength - DESCRIPTION_TRUNCATION_MARKER.length) +
     DESCRIPTION_TRUNCATION_MARKER
   );
+}
+
+const IDENTITY_PERMISSION_HINT =
+  "the build identity likely cannot read organization identities; it needs at least read access to users in the organization";
+const REVIEWER_PERMISSION_HINT =
+  'the build identity (e.g. "<Project> Build Service (<org>)") likely lacks "Contribute to pull requests" on the repository';
+
+function statusOf(err: unknown): number | undefined {
+  return (err as { status?: number }).status;
+}
+
+function isForbidden(err: unknown): boolean {
+  const status = statusOf(err);
+  return status === 401 || status === 403;
+}
+
+/** the Identities API lives on the vssps host for Azure DevOps Services, on the collection itself for Server */
+export function identitiesBaseUrl(orgUrl: string): string {
+  const url = new URL(orgUrl);
+  if (url.hostname === "dev.azure.com") return `https://vssps.dev.azure.com${url.pathname}`;
+  const legacy = /^([^.]+)\.visualstudio\.com$/.exec(url.hostname);
+  if (legacy) return `https://${legacy[1]}.vssps.visualstudio.com`;
+  return orgUrl;
 }
 
 interface AzureDevOpsProviderConfig {
@@ -664,6 +690,78 @@ export class AzureDevOpsProvider implements GitProvider {
         { method: "PATCH", body: JSON.stringify({ status: 4 }) },
       );
     }
+  }
+
+  /** the Azure DevOps identity id for an email or unique name; throws unless exactly one active identity matches */
+  private async resolveIdentityId(address: string): Promise<string> {
+    const url =
+      `${identitiesBaseUrl(this.orgUrl)}/_apis/identities?searchFilter=General` +
+      `&filterValue=${encodeURIComponent(address)}&queryMembership=None&${API_VERSION}`;
+    let identities;
+    try {
+      identities = await this.request(url, AdoIdentitiesSchema);
+    } catch (err) {
+      const hint = isForbidden(err) ? `; ${IDENTITY_PERMISSION_HINT}` : "";
+      throw new Error(
+        `risk.onLevel: could not resolve required reviewer "${address}": ${(err as Error).message}${hint}`,
+        { cause: err },
+      );
+    }
+    const active = identities.value.filter((i) => i.isActive !== false);
+    if (active.length === 0) {
+      throw new Error(
+        `risk.onLevel: no active Azure DevOps identity matches required reviewer "${address}"; use the sign-in email or unique name`,
+      );
+    }
+    if (active.length > 1) {
+      throw new Error(
+        `risk.onLevel: required reviewer "${address}" matches ${active.length} identities; use the exact sign-in email or unique name`,
+      );
+    }
+    return active[0].id;
+  }
+
+  /**
+   * add each reviewer as required with no vote. a reviewer already required, or
+   * one who has already voted, is left exactly as they are, so a re-run changes
+   * nothing and a cast vote is never reset. the PR author is skipped
+   */
+  async addRequiredReviewers(reviewers: string[]): Promise<RequiredReviewersResult> {
+    const prUrl = `${this.baseUrl}/pullRequests/${this.pullRequestId}`;
+    const [pr, existing] = await Promise.all([
+      this.request(`${prUrl}?${API_VERSION}`, AdoPullRequestSchema),
+      this.request(`${prUrl}/reviewers?${API_VERSION}`, AdoReviewersSchema),
+    ]);
+    const current = new Map(existing.value.map((r) => [r.id, r]));
+    const result: RequiredReviewersResult = { added: [], unchanged: [], skippedAuthor: [] };
+
+    for (const address of reviewers) {
+      const id = await this.resolveIdentityId(address);
+      if (id === pr.createdBy?.id) {
+        result.skippedAuthor.push(address);
+        continue;
+      }
+      const reviewer = current.get(id);
+      if (reviewer && (reviewer.isRequired === true || reviewer.vote !== 0)) {
+        result.unchanged.push(address);
+        continue;
+      }
+      try {
+        await this.fetchApi(`${prUrl}/reviewers/${id}?${API_VERSION}`, {
+          method: "PUT",
+          body: JSON.stringify({ id, vote: 0, isRequired: true }),
+        });
+      } catch (err) {
+        const hint = isForbidden(err) ? `; ${REVIEWER_PERMISSION_HINT}` : "";
+        throw new Error(
+          `risk.onLevel: could not add "${address}" as a required reviewer: ${(err as Error).message}${hint}`,
+          { cause: err },
+        );
+      }
+      current.set(id, { id, vote: 0, isRequired: true });
+      result.added.push(address);
+    }
+    return result;
   }
 
   /** null only for a file that does not exist on the ref; a failed request throws, unlike getFileContent */

@@ -1,7 +1,10 @@
-Report the risk assessment as the `riskAssessment` object with exactly these values:
+Report the risk assessment as the `riskAssessment` object. Write the justification first, then pick the three answers that match it:
+- `justification`: one paragraph that points at concrete changes in the diff and argues who is affected, how a defect would be found and whether a redeploy undoes it
+- `reasons`: short tags naming what drives the risk
 - `scope`: "one_user" (one user or one screen), "one_feature" (users of one feature or one customer), "everyone" (every user, all stored data, or the whole service)
 - `detectability`: "immediate" (the user sees it right away), "monitored" (logs, metrics or a failing job), "silent" (nobody would notice)
 - `reversibility`: "redeploy" (a redeploy undoes it), "rerun" (a job or migration must be re-run as well), "repair" (stored data must be repaired or has already left the system)
-- `reasons`: short tags naming what drives the risk
-- `justification`: one paragraph that points at concrete changes in the diff
+Each answer must agree with the justification. If the justification says a redeploy undoes the defect, `reversibility` is "redeploy"; if it says the user sees the defect right away, `detectability` is "immediate".
+When you write the review as prose instead of JSON, put the justification first and then state the three answers on one line in exactly this form, so they are copied and not guessed:
+Risk: scope=<one_user|one_feature|everyone>, detectability=<immediate|monitored|silent>, reversibility=<redeploy|rerun|repair>
 Risk assessment is informational: do not report it as a finding, and do not let it affect the merge recommendation.

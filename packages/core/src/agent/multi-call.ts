@@ -31,7 +31,7 @@ import {
 import { runConsensusReview } from "./consensus.js";
 import { judgeReviewResult, resolveJudgeConfig } from "./judge.js";
 import { deriveMergedRecommendation } from "./recommendation.js";
-import { mergeRiskAssessments } from "./risk.js";
+import { mergeRiskAssessments, type RiskRule } from "./risk.js";
 import { resolveReviewPassModelConfigs } from "./model.js";
 import type { McpServerConfig } from "../mcp/types.js";
 import { connectMcpServers } from "../mcp/client.js";
@@ -174,7 +174,11 @@ export function filterObservationsForPrFiles(
   return observations.filter((o) => !normalizedPrFiles.has(normalizePath(o.file)));
 }
 
-export function mergeResults(results: ReviewResult[], modelUsed: string): ReviewResult {
+export function mergeResults(
+  results: ReviewResult[],
+  modelUsed: string,
+  riskRules?: RiskRule[],
+): ReviewResult {
   const allFindings: Finding[] = [];
   const allObservations: Observation[] = [];
   const allFiles = new Set<string>();
@@ -244,7 +248,7 @@ export function mergeResults(results: ReviewResult[], modelUsed: string): Review
 
   const recommendation = deriveMergedRecommendation(dedupedFindings, elevatedRecommendations);
   const scopeCreep = mergeScopeCreep(results);
-  const riskAssessment = mergeRiskAssessments(results);
+  const riskAssessment = mergeRiskAssessments(results, riskRules);
 
   return {
     summary,
@@ -552,7 +556,7 @@ export async function runMultiCallReview(
         results.push(groupResult);
       }
 
-      result = mergeResults(results, results[0]?.modelUsed ?? "unknown");
+      result = mergeResults(results, results[0]?.modelUsed ?? "unknown", config.riskRules);
     }
 
     const prFileSet = new Set(patches.map((p) => p.path));
@@ -731,7 +735,11 @@ export async function runCascadeReview(
       };
     }
 
-    const merged = mergeResults(allResults, allResults[0]?.modelUsed ?? "unknown");
+    const merged = mergeResults(
+      allResults,
+      allResults[0]?.modelUsed ?? "unknown",
+      config.riskRules,
+    );
 
     // a surviving tier renders as an ordinary review, so without this the PR
     // comment silently covers fewer files than it appears to. only a dead deep

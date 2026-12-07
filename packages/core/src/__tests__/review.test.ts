@@ -752,6 +752,19 @@ describe("RUSTY_LLM_STRUCTURING_MODEL", () => {
     expect(structurerOpts.output).toBeDefined();
   });
 
+  it("tells the structuring model to copy the stated risk answers, not infer them", async () => {
+    process.env.RUSTY_LLM_STRUCTURING_MODEL = "azure-openai/gpt-5.4-mini";
+    generateMock.mockResolvedValueOnce({ text: "reviewer prose", usage: { totalTokens: 100 } });
+    generateTextMock.mockResolvedValueOnce(makeValidResponse());
+
+    await runReview(config, "diff", prMetadata);
+
+    const structurerOpts = generateTextMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(JSON.stringify(structurerOpts.system ?? structurerOpts.messages)).toContain(
+      "copy those three values into riskAssessment as written",
+    );
+  });
+
   it("evaluates jsonPromptInjection against the structuring model when set", async () => {
     process.env.RUSTY_LLM_STRUCTURING_MODEL = "azure-openai/gpt-5.4-mini";
     generateMock.mockResolvedValueOnce(makeValidResponse());
@@ -785,6 +798,53 @@ describe("RUSTY_LLM_STRUCTURING_MODEL", () => {
     await runReview(config, "diff", prMetadata);
 
     expect(generateTextMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("risk level of a review pass", () => {
+  beforeEach(() => {
+    generateMock.mockReset();
+    delete process.env.RUSTY_LLM_STRUCTURING_MODEL;
+  });
+
+  function withRisk() {
+    const response = makeValidResponse();
+    return {
+      ...response,
+      object: {
+        ...response.object,
+        riskAssessment: {
+          justification: "a shared handler throws for everyone; the 500 is seen at once",
+          reasons: ["api"],
+          scope: "everyone",
+          detectability: "immediate",
+          reversibility: "redeploy",
+        },
+      },
+    };
+  }
+
+  it("derives the level with the default rules when the repo sets none", async () => {
+    generateMock.mockResolvedValueOnce(withRisk());
+    const result = await runReview({ ...config, assessRisk: true }, "diff", prMetadata);
+    expect(result.riskAssessment?.level).toBe("high");
+  });
+
+  it("derives the level with the repo rules when given", async () => {
+    generateMock.mockResolvedValueOnce(withRisk());
+    const result = await runReview(
+      {
+        ...config,
+        assessRisk: true,
+        riskRules: [
+          { level: "high", any: { detectability: "silent", reversibility: "repair" } },
+          { level: "medium" },
+        ],
+      },
+      "diff",
+      prMetadata,
+    );
+    expect(result.riskAssessment?.level).toBe("medium");
   });
 });
 

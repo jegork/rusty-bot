@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { AzureDevOpsProvider, truncatePRDescription } from "../provider.js";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
+import { AzureDevOpsProvider, identitiesBaseUrl, truncatePRDescription } from "../provider.js";
 import type { Finding } from "@rusty-bot/core";
 
 const ORG_URL = "https://dev.azure.com/test-org";
@@ -1586,5 +1586,212 @@ describe("AzureDevOpsProvider risk label support", () => {
       fetchSpy.mockRejectedValueOnce(new Error("ECONNRESET"));
       await expect(provider.getFileContent(".rusty-bot.json", "main")).resolves.toBeNull();
     });
+  });
+});
+
+describe("identitiesBaseUrl", () => {
+  it("uses the vssps host for Azure DevOps Services and the collection for Server", () => {
+    expect(identitiesBaseUrl("https://dev.azure.com/acme")).toBe(
+      "https://vssps.dev.azure.com/acme",
+    );
+    expect(identitiesBaseUrl("https://acme.visualstudio.com")).toBe(
+      "https://acme.vssps.visualstudio.com",
+    );
+    expect(identitiesBaseUrl("https://tfs.example.com/tfs/DefaultCollection")).toBe(
+      "https://tfs.example.com/tfs/DefaultCollection",
+    );
+  });
+});
+
+describe("AzureDevOpsProvider addRequiredReviewers", () => {
+  const PR_URL = `${BASE_URL}/pullRequests/${PULL_REQUEST_ID}`;
+  const IDENTITIES = "https://vssps.dev.azure.com/test-org/_apis/identities";
+  const AUTHOR_ID = "author-id";
+
+  let provider: AzureDevOpsProvider;
+  let fetchSpy: Mock<(url: string, init?: RequestInit) => Promise<Response>>;
+
+  interface Setup {
+    reviewers?: { id: string; vote?: number; isRequired?: boolean }[];
+    identities?: Record<string, { id: string; isActive?: boolean }[] | number>;
+    putStatus?: number;
+  }
+
+  // routes by URL, so the assertions do not depend on call order
+  function route({ reviewers = [], identities = {}, putStatus = 200 }: Setup) {
+    const respond = (url: string, init?: RequestInit): Response => {
+      if (init?.method === "PUT") {
+        return mockFetchResponse({}, putStatus < 400, putStatus);
+      }
+      if (url.startsWith(IDENTITIES)) {
+        const address = new URL(url).searchParams.get("filterValue") ?? "";
+        const match = identities[address] ?? [];
+        return typeof match === "number"
+          ? mockFetchResponse({ message: "denied" }, false, match)
+          : mockFetchResponse({ count: match.length, value: match });
+      }
+      if (url === `${PR_URL}/reviewers?${API_VERSION}`) {
+        return mockFetchResponse({ count: reviewers.length, value: reviewers });
+      }
+      if (url === `${PR_URL}?${API_VERSION}`) {
+        return mockFetchResponse({
+          pullRequestId: PULL_REQUEST_ID,
+          title: "t",
+          sourceRefName: "refs/heads/f",
+          targetRefName: "refs/heads/main",
+          createdBy: { id: AUTHOR_ID, uniqueName: "dev@example.com" },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    fetchSpy.mockImplementation((url: string, init?: RequestInit) =>
+      Promise.resolve(respond(url, init)),
+    );
+  }
+
+  function puts() {
+    return fetchSpy.mock.calls
+      .filter(([, init]) => init?.method === "PUT")
+      .map(([url, init]) => ({
+        url,
+        body: JSON.parse(init?.body as string) as unknown,
+      }));
+  }
+
+  beforeEach(() => {
+    provider = createProvider();
+    fetchSpy = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("resolves each address and adds it as a required reviewer with no vote", async () => {
+    route({ identities: { "lead@example.com": [{ id: "lead-id", isActive: true }] } });
+
+    await expect(provider.addRequiredReviewers(["lead@example.com"])).resolves.toEqual({
+      added: ["lead@example.com"],
+      unchanged: [],
+      skippedAuthor: [],
+    });
+    expect(puts()).toEqual([
+      {
+        url: `${PR_URL}/reviewers/lead-id?${API_VERSION}`,
+        body: { id: "lead-id", vote: 0, isRequired: true },
+      },
+    ]);
+    const identityUrl = fetchSpy.mock.calls
+      .map(([url]) => url)
+      .find((url) => url.startsWith(IDENTITIES));
+    expect(identityUrl).toBe(
+      `${IDENTITIES}?searchFilter=General&filterValue=lead%40example.com&queryMembership=None&${API_VERSION}`,
+    );
+  });
+
+  it("skips the PR author", async () => {
+    route({ identities: { "dev@example.com": [{ id: AUTHOR_ID }] } });
+    await expect(provider.addRequiredReviewers(["dev@example.com"])).resolves.toMatchObject({
+      skippedAuthor: ["dev@example.com"],
+      added: [],
+    });
+    expect(puts()).toEqual([]);
+  });
+
+  it("leaves an already-required reviewer and one who has voted untouched", async () => {
+    route({
+      reviewers: [
+        { id: "lead-id", vote: 0, isRequired: true },
+        { id: "sec-id", vote: 10 },
+        { id: "rej-id", vote: -10, isRequired: false },
+      ],
+      identities: {
+        "lead@example.com": [{ id: "lead-id" }],
+        "sec@example.com": [{ id: "sec-id" }],
+        "rej@example.com": [{ id: "rej-id" }],
+      },
+    });
+    await expect(
+      provider.addRequiredReviewers(["lead@example.com", "sec@example.com", "rej@example.com"]),
+    ).resolves.toEqual({
+      added: [],
+      unchanged: ["lead@example.com", "sec@example.com", "rej@example.com"],
+      skippedAuthor: [],
+    });
+    expect(puts()).toEqual([]);
+  });
+
+  it("upgrades an optional reviewer who has not voted to required", async () => {
+    route({
+      reviewers: [{ id: "lead-id", vote: 0 }],
+      identities: { "lead@example.com": [{ id: "lead-id" }] },
+    });
+    await provider.addRequiredReviewers(["lead@example.com"]);
+    expect(puts()).toEqual([
+      {
+        url: `${PR_URL}/reviewers/lead-id?${API_VERSION}`,
+        body: { id: "lead-id", vote: 0, isRequired: true },
+      },
+    ]);
+  });
+
+  it("adds a reviewer listed twice, or under two spellings, only once", async () => {
+    route({
+      identities: {
+        "lead@example.com": [{ id: "lead-id" }],
+        "Lead@Example.com": [{ id: "lead-id" }],
+      },
+    });
+    const result = await provider.addRequiredReviewers(["lead@example.com", "Lead@Example.com"]);
+    expect(result).toEqual({
+      added: ["lead@example.com"],
+      unchanged: ["Lead@Example.com"],
+      skippedAuthor: [],
+    });
+    expect(puts()).toHaveLength(1);
+  });
+
+  it("fails closed, naming the address, when no active identity matches", async () => {
+    route({ identities: { "gone@example.com": [{ id: "gone-id", isActive: false }] } });
+    await expect(provider.addRequiredReviewers(["gone@example.com"])).rejects.toThrow(
+      'no active Azure DevOps identity matches required reviewer "gone@example.com"',
+    );
+
+    route({ identities: {} });
+    await expect(provider.addRequiredReviewers(["typo@example.com"])).rejects.toThrow(
+      '"typo@example.com"',
+    );
+    expect(puts()).toEqual([]);
+  });
+
+  it("fails closed when an address matches more than one identity", async () => {
+    route({ identities: { Alex: [{ id: "a1" }, { id: "a2" }] } });
+    await expect(provider.addRequiredReviewers(["Alex"])).rejects.toThrow(
+      'required reviewer "Alex" matches 2 identities',
+    );
+  });
+
+  it("names the address and the likely missing permission when the identity read is forbidden", async () => {
+    route({ identities: { "lead@example.com": 403 } });
+    await expect(provider.addRequiredReviewers(["lead@example.com"])).rejects.toThrow(
+      /could not resolve required reviewer "lead@example\.com".*403.*cannot read organization identities/,
+    );
+  });
+
+  it("names the address and Contribute to pull requests when adding is forbidden", async () => {
+    route({ identities: { "lead@example.com": [{ id: "lead-id" }] }, putStatus: 403 });
+    await expect(provider.addRequiredReviewers(["lead@example.com"])).rejects.toThrow(
+      /could not add "lead@example\.com" as a required reviewer.*403.*Contribute to pull requests/,
+    );
+  });
+
+  it("does not blame permissions for a server error", async () => {
+    route({ identities: { "lead@example.com": [{ id: "lead-id" }] }, putStatus: 500 });
+    const err: unknown = await provider
+      .addRequiredReviewers(["lead@example.com"])
+      .catch((e: unknown) => e);
+    expect((err as Error).message).toContain("500");
+    expect((err as Error).message).not.toContain("Contribute to pull requests");
   });
 });

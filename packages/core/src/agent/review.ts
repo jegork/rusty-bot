@@ -6,7 +6,7 @@ import {
   SkimReviewOutputSchema,
 } from "./schema.js";
 import { buildSystemPrompt, buildUserMessage, buildCachedSystemMessages } from "./prompts.js";
-import { deriveRiskLevel } from "./risk.js";
+import { deriveRiskLevel, type RiskRule } from "./risk.js";
 import {
   resolveModelConfig,
   resolveModelConfigWithOverride,
@@ -340,7 +340,9 @@ interface StructurerRetryResult {
 
 const STRUCTURER_PROMPT =
   "Convert the following code review into the requested JSON structure. " +
-  "Preserve every finding, observation, and field exactly as written.";
+  "Preserve every finding, observation, and field exactly as written. " +
+  "When the review has a line such as `Risk: scope=..., detectability=..., reversibility=...`, " +
+  "copy those three values into riskAssessment as written; do not infer them from the rest of the text.";
 
 /**
  * reviewer writes prose with tools, then the structuring model turns it into
@@ -822,11 +824,12 @@ export async function runReview(
     ...("riskAssessment" in parsed && {
       riskAssessment: withRiskLevel(
         (parsed as Record<string, unknown>).riskAssessment as RiskAssessmentOutput,
+        config.riskRules,
       ),
     }),
   };
 }
 
-function withRiskLevel(output: RiskAssessmentOutput): RiskAssessment {
-  return { ...output, level: deriveRiskLevel(output) };
+function withRiskLevel(output: RiskAssessmentOutput, rules?: RiskRule[]): RiskAssessment {
+  return { ...output, level: deriveRiskLevel(output, rules) };
 }

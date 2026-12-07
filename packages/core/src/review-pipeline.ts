@@ -2,7 +2,13 @@ import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
-import { compareRiskLevels, mergeRiskAssessments, readRiskLabel } from "./agent/risk.js";
+import {
+  compareRiskLevels,
+  deriveRiskLevel,
+  maxRiskLevel,
+  mergeRiskAssessments,
+  readRiskLabel,
+} from "./agent/risk.js";
 import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
 import { generatePRDescription, shouldGenerateDescription } from "./description/generate.js";
@@ -38,6 +44,7 @@ import type {
   ReviewConfig,
   ReviewResult,
   ReviewScope,
+  RiskAssessment,
   RiskLevel,
   TicketInfo,
   TicketProvider,
@@ -255,6 +262,10 @@ async function readAuthorRiskLabel(
   }
 }
 
+function authorLevelOf(authorRisk: RiskLabelResult | null): RiskLevel | null {
+  return authorRisk?.status === "ok" ? authorRisk.level : null;
+}
+
 async function enforceRiskLabel(
   provider: GitProvider,
   risk: RiskPolicy | undefined,
@@ -267,6 +278,33 @@ async function enforceRiskLabel(
   );
   log.warn({ status: authorRisk.status }, "PR has no usable risk label");
   return false;
+}
+
+// a gate, so it fails closed: a reviewer that cannot be added throws and fails
+// the run. only an unsupported platform is let through, with a warning. the
+// bot's level is derived here with the current rules, because on the skip paths
+// the assessment is the stored one and its level may come from older rules
+async function applyRiskLevelActions(
+  provider: GitProvider,
+  risk: RiskPolicy | undefined,
+  authorLevel: RiskLevel | null,
+  botAssessment: RiskAssessment | undefined,
+): Promise<void> {
+  if (!risk?.enabled || !risk.onLevel) return;
+  const botLevel = botAssessment ? deriveRiskLevel(botAssessment, risk.rules) : undefined;
+  const level = maxRiskLevel(authorLevel, botLevel);
+  if (!level) return;
+  const reviewers = risk.onLevel[level]?.requiredReviewers;
+  if (!reviewers) return;
+  if (!provider.addRequiredReviewers) {
+    log.warn(
+      { level, reviewers },
+      "risk.onLevel.requiredReviewers is not supported on this platform; skipping",
+    );
+    return;
+  }
+  const result = await provider.addRequiredReviewers(reviewers);
+  log.info({ level, authorLevel, botLevel, ...result }, "applied risk level actions");
 }
 
 const RISK_LABEL_TAG = "risk-label";
@@ -291,6 +329,7 @@ async function resolveRiskPolicy(
   if (!risk) return undefined;
   config.assessRisk = risk.enabled;
   config.riskReasons = risk.reasons;
+  config.riskRules = risk.rules;
   if (risk.enabled && risk.promptFile) {
     config.riskPrompt = await fetchRiskPrompt(
       getFileContent,
@@ -456,6 +495,12 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
     // path closes every bot thread, this one only the earlier label reminders,
     // so a re-run never stacks them and a now-present label clears them
     if (risk?.enabled) await provider.closeStandaloneComments?.(RISK_LABEL_TAG);
+    await applyRiskLevelActions(
+      provider,
+      risk,
+      authorLevelOf(authorRisk),
+      priorContext?.riskAssessment,
+    );
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
@@ -494,6 +539,12 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
       ...(priorContext && { priorContext }),
     });
     // the gate applies on every run; the old reminder was closed above with the other bot threads
+    await applyRiskLevelActions(
+      provider,
+      risk,
+      authorLevelOf(authorRisk),
+      priorContext?.riskAssessment,
+    );
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
@@ -557,13 +608,13 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
 
   // an incremental pass only saw the new diff; the PR stays as risky as its riskiest part
   if (incrementalUsed && priorContext?.riskAssessment) {
-    const merged = mergeRiskAssessments([
-      { ...review, riskAssessment: priorContext.riskAssessment },
-      review,
-    ]);
+    const merged = mergeRiskAssessments(
+      [{ ...review, riskAssessment: priorContext.riskAssessment }, review],
+      config.riskRules,
+    );
     if (merged) review.riskAssessment = merged;
   }
-  const authorRiskLevel: RiskLevel | null = authorRisk?.status === "ok" ? authorRisk.level : null;
+  const authorRiskLevel = authorLevelOf(authorRisk);
 
   const criticalCount = review.findings.filter((f) => f.severity === "critical").length;
   log.info(
@@ -607,6 +658,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
     );
   }
 
+  await applyRiskLevelActions(provider, risk, authorRiskLevel, review.riskAssessment);
   const labelOk = await enforceRiskLabel(provider, risk, authorRisk);
 
   if (platform.failOnCritical && criticalCount > 0) {

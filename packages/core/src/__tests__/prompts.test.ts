@@ -106,6 +106,21 @@ describe("risk assessment in the system prompt", () => {
     );
   });
 
+  it("asks for the justification first and the answers to match it", () => {
+    const prompt = buildSystemPrompt({ ...config, assessRisk: true }, "deep-review");
+    expect(prompt).toContain("Write the justification first, then pick the three answers");
+    expect(prompt.indexOf("- `justification`")).toBeLessThan(prompt.indexOf("- `scope`"));
+    expect(prompt).toContain("Each answer must agree with the justification.");
+  });
+
+  it("asks a prose review to state the three answers on one copyable line", () => {
+    const prompt = buildSystemPrompt({ ...config, assessRisk: true }, "deep-review");
+    expect(prompt).toContain("When you write the review as prose instead of JSON");
+    expect(prompt).toContain(
+      "Risk: scope=<one_user|one_feature|everyone>, detectability=<immediate|monitored|silent>, reversibility=<redeploy|rerun|repair>",
+    );
+  });
+
   it("keeps the scope creep requirement when both optional sections are on", () => {
     const prompt = buildSystemPrompt(
       { ...config, assessRisk: true, flagScopeCreep: true },

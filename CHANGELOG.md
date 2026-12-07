@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.24.0](https://github.com/jegork/rusty-bot/compare/v1.23.0...v1.24.0) (2026-12-07)
+
+
+### Features
+
+* repo-defined risk level rules and required reviewers per level ([#227](https://github.com/jegork/rusty-bot/issues/227)) ([cf7d065](https://github.com/jegork/rusty-bot/commit/cf7d06568e8cf71c6cf79fc49f2f8df4a3af65a6))
+
 ## [1.23.0](https://github.com/jegork/rusty-bot/compare/v1.22.0...v1.23.0) (2026-11-25)
 
 

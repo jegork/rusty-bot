@@ -26,6 +26,7 @@ import type {
   ScopeCreepItem,
   RiskAssessment,
 } from "./agent/schema.js";
+import type { RiskRule } from "./agent/risk.js";
 
 export interface DroppedFinding {
   file: string;
@@ -162,6 +163,16 @@ export interface ReviewConfig {
   riskReasons?: string[];
   /** repository-owned risk rubric that replaces the bot's default prose; the answer contract is always appended */
   riskPrompt?: string;
+  /** repository-owned level policy (`risk.rules`); the bot's default rules when unset */
+  riskRules?: RiskRule[];
+}
+
+export interface RequiredReviewersResult {
+  added: string[];
+  /** already required, or already voted and left as they are */
+  unchanged: string[];
+  /** the PR author, who cannot review their own PR */
+  skippedAuthor: string[];
 }
 
 export interface PRMetadata {
@@ -307,6 +318,13 @@ export interface GitProvider {
   postStandaloneComment?(markdown: string, options?: { tag?: string }): Promise<void>;
   /** close the standalone threads posted with this tag, leaving the summary and the others alone */
   closeStandaloneComments?(tag: string): Promise<void>;
+  /**
+   * add each reviewer (email or unique name) to the PR as required, skipping the
+   * author. never removes a reviewer or changes a cast vote, and a re-run adds
+   * nothing new. throws when a reviewer cannot be resolved or added: the risk
+   * policy treats it as a gate and fails closed
+   */
+  addRequiredReviewers?(reviewers: string[]): Promise<RequiredReviewersResult>;
   /** like getFileContent, but null only when the file does not exist on the ref; any other failure throws */
   readFile?(path: string, ref: string): Promise<string | null>;
   /** immediate child entries of a directory at ref; null when the directory does not exist */

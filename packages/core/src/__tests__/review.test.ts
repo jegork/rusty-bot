@@ -788,6 +788,53 @@ describe("RUSTY_LLM_STRUCTURING_MODEL", () => {
   });
 });
 
+describe("risk level of a review pass", () => {
+  beforeEach(() => {
+    generateMock.mockReset();
+    delete process.env.RUSTY_LLM_STRUCTURING_MODEL;
+  });
+
+  function withRisk() {
+    const response = makeValidResponse();
+    return {
+      ...response,
+      object: {
+        ...response.object,
+        riskAssessment: {
+          justification: "a shared handler throws for everyone; the 500 is seen at once",
+          reasons: ["api"],
+          scope: "everyone",
+          detectability: "immediate",
+          reversibility: "redeploy",
+        },
+      },
+    };
+  }
+
+  it("derives the level with the default rules when the repo sets none", async () => {
+    generateMock.mockResolvedValueOnce(withRisk());
+    const result = await runReview({ ...config, assessRisk: true }, "diff", prMetadata);
+    expect(result.riskAssessment?.level).toBe("high");
+  });
+
+  it("derives the level with the repo rules when given", async () => {
+    generateMock.mockResolvedValueOnce(withRisk());
+    const result = await runReview(
+      {
+        ...config,
+        assessRisk: true,
+        riskRules: [
+          { level: "high", any: { detectability: "silent", reversibility: "repair" } },
+          { level: "medium" },
+        ],
+      },
+      "diff",
+      prMetadata,
+    );
+    expect(result.riskAssessment?.level).toBe("medium");
+  });
+});
+
 describe("RUSTY_LOG_AGENT_STEPS", () => {
   beforeEach(() => {
     generateMock.mockReset();

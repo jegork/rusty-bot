@@ -920,6 +920,209 @@ describe("runPrReview risk policy", () => {
       expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
     });
   });
+
+  describe("repo level rules", () => {
+    const rules = [
+      { level: "high", anyReason: ["authz"] },
+      { level: "high", any: { detectability: "silent", reversibility: "repair" } },
+      {
+        level: "low",
+        all: { scope: "one_user", detectability: "immediate", reversibility: "redeploy" },
+      },
+      { level: "medium" },
+    ];
+    const loudEveryone = {
+      ...lowAssessment,
+      scope: "everyone" as const,
+      reasons: ["infra"],
+      // stored under the bot's default rules
+      level: "high" as const,
+    };
+
+    it("hands the repo rules to the review", async () => {
+      const provider = riskProvider(["risk:medium"], {
+        ".rusty-bot.json": JSON.stringify({ risk: { rules } }),
+      });
+      await runPrReview(makePlatform(provider));
+      expect(mocks.runMultiCallReview.mock.calls[0][1].riskRules).toEqual(rules);
+    });
+
+    it("leaves the default rules in place when the repo sets none", async () => {
+      const provider = riskProvider(["risk:medium"], {
+        ".rusty-bot.json": JSON.stringify({ risk: {} }),
+      });
+      await runPrReview(makePlatform(provider));
+      expect(mocks.runMultiCallReview.mock.calls[0][1].riskRules).toBeUndefined();
+    });
+
+    it("re-derives the carried-forward level with the repo rules on an incremental review", async () => {
+      mocks.runMultiCallReview.mockResolvedValue({ ...review(), riskAssessment: lowAssessment });
+      const provider = riskProvider(["risk:medium"], {
+        ".rusty-bot.json": JSON.stringify({ risk: { rules } }),
+      });
+      provider.getLastReviewedSha.mockResolvedValue("old");
+      provider.getDiffSinceSha.mockResolvedValue([PATCH]);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: loudEveryone,
+      });
+      await runPrReview(makePlatform(provider));
+      expect(provider.postSummaryComment.mock.calls[0][0]).toContain("## Risk: Medium\n");
+    });
+
+    it("lets a reason carried from the prior pass trigger anyReason after the merge", async () => {
+      mocks.runMultiCallReview.mockResolvedValue({ ...review(), riskAssessment: lowAssessment });
+      const provider = riskProvider(["risk:high"], {
+        ".rusty-bot.json": JSON.stringify({ risk: { rules } }),
+      });
+      provider.getLastReviewedSha.mockResolvedValue("old");
+      provider.getDiffSinceSha.mockResolvedValue([PATCH]);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: { ...lowAssessment, reasons: ["AuthZ"] },
+      });
+      await runPrReview(makePlatform(provider));
+      expect(provider.postSummaryComment.mock.calls[0][0]).toContain("## Risk: High\n");
+    });
+  });
+
+  describe("onLevel required reviewers", () => {
+    const onLevel = {
+      medium: { requiredReviewers: ["tech-lead@example.com"] },
+      high: { requiredReviewers: ["security@example.com", "cto@example.com"] },
+    };
+    const mediumAssessment = {
+      ...lowAssessment,
+      scope: "one_feature" as const,
+      level: "medium" as const,
+    };
+
+    function gatedProvider(labels: string[], policy: Record<string, unknown> = { onLevel }) {
+      const provider = riskProvider(labels, {
+        ".rusty-bot.json": JSON.stringify({ risk: policy }),
+      }) as ReturnType<typeof riskProvider> & { addRequiredReviewers: ReturnType<typeof vi.fn> };
+      provider.addRequiredReviewers = vi
+        .fn()
+        .mockResolvedValue({ added: [], unchanged: [], skippedAuthor: [] });
+      return provider;
+    }
+
+    it("acts on the bot's level when it is higher than the author's", async () => {
+      const provider = gatedProvider(["risk:low"]);
+      await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
+    it("acts on the author's level when it is higher than the bot's", async () => {
+      mocks.runMultiCallReview.mockResolvedValue({ ...review(), riskAssessment: mediumAssessment });
+      const provider = gatedProvider(["risk:high"]);
+      await runPrReview(makePlatform(provider));
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
+    it("runs only the entry for the effective level, and nothing for a level without one", async () => {
+      mocks.runMultiCallReview.mockResolvedValue({ ...review(), riskAssessment: mediumAssessment });
+      const medium = gatedProvider(["risk:low"]);
+      await runPrReview(makePlatform(medium));
+      expect(medium.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "tech-lead@example.com",
+      ]);
+
+      mocks.runMultiCallReview.mockResolvedValue({ ...review(), riskAssessment: lowAssessment });
+      const low = gatedProvider(["risk:low"]);
+      await runPrReview(makePlatform(low));
+      expect(low.addRequiredReviewers).not.toHaveBeenCalled();
+    });
+
+    it("acts on the bot's level alone when the label is missing, and still fails the label gate", async () => {
+      const provider = gatedProvider([]);
+      await expect(runPrReview(makePlatform(provider))).resolves.toBe(1);
+      expect(provider.addRequiredReviewers).toHaveBeenCalledWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
+    it("does nothing when the policy is disabled", async () => {
+      const provider = gatedProvider(["risk:high"], { enabled: false, onLevel });
+      await runPrReview(makePlatform(provider));
+      expect(provider.addRequiredReviewers).not.toHaveBeenCalled();
+    });
+
+    it("fails the run when a reviewer cannot be added, after the review is posted", async () => {
+      const provider = gatedProvider(["risk:high"]);
+      provider.addRequiredReviewers.mockRejectedValue(
+        new Error('risk.onLevel: no active Azure DevOps identity matches "cto@example.com"'),
+      );
+      await expect(runPrReview(makePlatform(provider))).rejects.toThrow("cto@example.com");
+      expect(provider.postSummaryComment).toHaveBeenCalled();
+    });
+
+    it("warns and continues on a platform that cannot add reviewers", async () => {
+      const provider = riskProvider(["risk:high"], {
+        ".rusty-bot.json": JSON.stringify({ risk: { onLevel } }),
+      });
+      await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+      expect(mocks.logWarn).toHaveBeenCalledWith(
+        { level: "high", reviewers: ["security@example.com", "cto@example.com"] },
+        "risk.onLevel.requiredReviewers is not supported on this platform; skipping",
+      );
+    });
+
+    it("applies on the already-reviewed skip path from the label and the stored bot level", async () => {
+      const provider = gatedProvider(["risk:low"]);
+      provider.getLastReviewedSha.mockResolvedValue(HEAD);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: mediumAssessment,
+      });
+      await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+      expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "tech-lead@example.com",
+      ]);
+    });
+
+    it("applies on the skip path from the label alone when no prior level is stored", async () => {
+      const provider = gatedProvider(["risk:high"]);
+      provider.getLastReviewedSha.mockResolvedValue(HEAD);
+      await runPrReview(makePlatform(provider));
+      expect(provider.addRequiredReviewers).toHaveBeenCalledWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
+    it("applies when the incremental delta has nothing reviewable", async () => {
+      const provider = gatedProvider(["risk:low"]);
+      provider.getLastReviewedSha.mockResolvedValue("old");
+      provider.getDiffSinceSha.mockResolvedValue([]);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: assessment,
+      });
+      await runPrReview(makePlatform(provider));
+      expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+      expect(provider.addRequiredReviewers).toHaveBeenCalledWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+  });
 });
 
 describe("runPrReview repository skills", () => {

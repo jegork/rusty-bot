@@ -6,6 +6,7 @@ export const AdoPullRequestSchema = z.object({
   description: z.string().nullable().optional(),
   createdBy: z
     .object({
+      id: z.string().optional(),
       displayName: z.string().optional(),
       uniqueName: z.string().optional(),
     })
@@ -104,6 +105,25 @@ export const AdoItemsSchema = z.object({
       path: z.string(),
       gitObjectType: z.string().optional(),
       isFolder: z.boolean().optional(),
+    }),
+  ),
+});
+
+export const AdoReviewersSchema = z.object({
+  value: z.array(
+    z.object({
+      id: z.string(),
+      vote: z.number().default(0),
+      isRequired: z.boolean().optional(),
+    }),
+  ),
+});
+
+export const AdoIdentitiesSchema = z.object({
+  value: z.array(
+    z.object({
+      id: z.string(),
+      isActive: z.boolean().optional(),
     }),
   ),
 });

@@ -41,11 +41,25 @@ const uniqueFinding = makeFinding({
 });
 
 let callCount = 0;
-let mockBehavior: "default" | "no-findings-but-flagged" = "default";
+let mockBehavior: "default" | "no-findings-but-flagged" | "risk" = "default";
 
 vi.mock("../agent/review.js", () => ({
   runReview: vi.fn(async () => {
     const idx = callCount++;
+
+    if (mockBehavior === "risk") {
+      // each pass sees a different slice of the risk; the passes' own levels are ignored
+      return makeResult({
+        riskAssessment: {
+          justification: `pass ${idx}`,
+          reasons: idx === 0 ? ["infra"] : [],
+          scope: idx === 1 ? "everyone" : "one_user",
+          detectability: idx === 2 ? "monitored" : "immediate",
+          reversibility: "redeploy",
+          level: "low",
+        },
+      });
+    }
 
     if (mockBehavior === "no-findings-but-flagged") {
       return makeResult({
@@ -116,6 +130,30 @@ describe("runConsensusReview", () => {
       model: "anthropic/single-pass-model",
     });
     expect(calls[0][4]?.modelSettings).toEqual({ temperature: 0.2 });
+  });
+
+  it("merges the passes' risk answers and evaluates the repo rules once", async () => {
+    mockBehavior = "risk";
+    const consensusConfig = { ...config, consensusPasses: 3 };
+    const byDefault = await runConsensusReview([], consensusConfig, prMetadata, "diff content");
+    expect(byDefault.riskAssessment).toMatchObject({
+      scope: "everyone",
+      detectability: "monitored",
+      reasons: ["infra"],
+      level: "high",
+    });
+
+    callCount = 0;
+    const byRepo = await runConsensusReview(
+      [],
+      {
+        ...consensusConfig,
+        riskRules: [{ level: "high", anyReason: ["authz"] }, { level: "medium" }],
+      },
+      prMetadata,
+      "diff content",
+    );
+    expect(byRepo.riskAssessment?.level).toBe("medium");
   });
 
   it("runs N passes and filters by majority vote", async () => {

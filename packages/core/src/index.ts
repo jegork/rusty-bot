@@ -38,6 +38,7 @@ export type {
   RiskAxes,
   RiskAssessment,
   DirectoryEntry,
+  RequiredReviewersResult,
 } from "./types.js";
 
 export {
@@ -46,7 +47,9 @@ export {
   compareRiskLevels,
   mergeRiskAssessments,
   readRiskLabel,
+  DEFAULT_RISK_RULES,
   type RiskLabelResult,
+  type RiskRule,
 } from "./agent/risk.js";
 export { SearchUnavailableError, type SearchUnavailableReason } from "./agent/search-errors.js";
 export { logger, flushLogger } from "./logger.js";

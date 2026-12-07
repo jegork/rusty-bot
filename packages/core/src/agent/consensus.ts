@@ -482,7 +482,7 @@ export async function runConsensusReview(
   );
 
   const scopeCreep = mergeScopeCreep(results);
-  const riskAssessment = mergeRiskAssessments(results);
+  const riskAssessment = mergeRiskAssessments(results, config.riskRules);
   const summaries = results.map((r) => r.summary).filter(Boolean);
   const summary =
     summaries.length <= 1

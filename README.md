@@ -18,7 +18,7 @@ Built on the [AI SDK](https://ai-sdk.dev) (TypeScript).
 - **Multi-provider LLM** — OpenAI, Anthropic, Google, OpenRouter, Requesty, Azure OpenAI / AI Foundry, Ollama, or any OpenAI-compatible endpoint
 - **PR description generation** — optionally generate a structured PR description from the diff when the description is empty or a placeholder (off by default)
 - **Scope creep detection** — optionally list changes in the diff that fall outside the PR's stated intent (title, description, linked tickets) in a dedicated summary section (off by default; enable with `RUSTY_FLAG_SCOPE_CREEP=true`)
-- **Risk assessment** — optionally rate each PR low, medium or high from three answers (who is affected if it is wrong, how it would be noticed, whether a redeploy undoes it). The level is derived in code from the answers, shown in the summary, and compared with the author's `risk:` label on Azure DevOps: a higher bot rating opens an active thread with the reasoning; a missing label fails the task (off until a repo adds a `risk` section to `.rusty-bot.json`, which enables assessment and label enforcement together, or the pipeline sets `RUSTY_RISK_ASSESSMENT=true`)
+- **Risk assessment** — optionally rate each PR low, medium or high from three answers (who is affected if it is wrong, how it would be noticed, whether a redeploy undoes it). The level is derived in code from the answers, shown in the summary, and compared with the author's `risk:` label on Azure DevOps: a higher bot rating opens an active thread with the reasoning; a missing label fails the task (off until a repo adds a `risk` section to `.rusty-bot.json`, which enables assessment and label enforcement together, or the pipeline sets `RUSTY_RISK_ASSESSMENT=true`). The repo can also set its own [level rules](#risk-level-rules) and [required reviewers per level](#actions-per-level)
 - **Incremental review** — on subsequent pushes the bot reviews only the diff since the previously-reviewed state (commit on GitHub/GitLab, PR iteration on Azure DevOps) instead of the entire PR, cutting tokens on multi-commit PRs. The previous summary, recommendation, and surfaced findings are carried forward so the agent keeps PR-wide context without re-reading the full diff (on by default; opt out with `RUSTY_INCREMENTAL_REVIEW=false`)
 - **GitHub + GitLab + Azure DevOps + local CLI** — a drop-in GitHub Action, pipeline task for Azure DevOps, GitLab CI job, or a `rusty-bot` CLI that runs reviews against any local git repo
 
@@ -508,8 +508,17 @@ Check in `.rusty-bot.json` to carry repository policy with the code. Like the co
     "enabled": true,
     "labelPrefix": "risk:",
     "requireLabel": true,
-    "reasons": ["migration", "authz", "financial-figures", "external-contract", "resource", "prompt", "infra", "deps", "ui-only"],
-    "promptFile": ".rusty-bot/risk.md"
+    "reasons": ["migration", "authz", "tenant-scope", "financial-figures", "external-contract", "resource", "prompt", "infra", "deps", "ui-only"],
+    "promptFile": ".rusty-bot/risk.md",
+    "rules": [
+      { "level": "high", "anyReason": ["authz", "tenant-scope"] },
+      { "level": "high", "any": { "detectability": "silent", "reversibility": "repair" } },
+      { "level": "low",  "all": { "scope": "one_user", "detectability": "immediate", "reversibility": "redeploy" } },
+      { "level": "medium" }
+    ],
+    "onLevel": {
+      "high": { "requiredReviewers": ["tech-lead@example.com"] }
+    }
   }
 }
 ```
@@ -533,8 +542,62 @@ Intent does not lower risk: a refactor in a risky area is as risky as a feature 
 | `risk.requireLabel` | fail the run when the PR carries no (or more than one) risk label. Note that any `risk` section turns the policy on with this default, even one that only sets `reasons` or `promptFile` | `true` |
 | `risk.reasons` | fixed vocabulary for reason tags; free-form when omitted | unset |
 | `risk.promptFile` | repo-relative markdown rubric replacing the bot's default prose; the answer contract is always appended | bot default |
+| `risk.rules` | level policy: rules evaluated top to bottom, the first match sets the level. See [Risk level rules](#risk-level-rules) | bot default rules |
+| `risk.onLevel` | actions for the higher of the author's label level and the bot's level. See [Actions per level](#actions-per-level) | none |
 | `skills.enabled` | discover [repository skills](#repository-skills) on the target branch | `true` |
 | `skills.paths` | repo-relative folders searched for skills, in order; setting it replaces the defaults. Entries must be relative, without `..` or backslashes | `[".rusty-bot/skills", ".skills"]` |
+
+#### Risk level rules
+
+The model only answers the three questions; the level is always computed in code from those answers. `risk.rules` lets the repo decide how. Without it the bot uses its default, which is the same as:
+
+```json
+"rules": [
+  { "level": "high", "any": { "scope": "everyone", "detectability": "silent", "reversibility": "repair" } },
+  { "level": "low",  "all": { "scope": "one_user", "detectability": "immediate", "reversibility": "redeploy" } },
+  { "level": "medium" }
+]
+```
+
+That default makes any worst answer high. In a single-service product nearly every backend change reaches "everyone", so nearly every backend PR comes out high, even when a defect would be loud and a redeploy undoes it. The example in the config above instead keeps "everyone" alone at medium and reserves high for silent or unrepairable changes and for named reasons:
+
+| Answers (scope / detectability / reversibility) | Default rules | Example rules |
+|-----|-----|-----|
+| everyone / immediate / redeploy | high | medium |
+| everyone / monitored / rerun | high | medium |
+| one_feature / monitored / redeploy | medium | medium |
+| one_user / immediate / redeploy | low | low |
+| any answers, reason `authz` | depends on the answers | high |
+| one_user / silent / redeploy | high | high |
+
+Each rule has a `level` (`low`, `medium` or `high`) and zero or more conditions. When a rule has more than one condition, all of them must hold:
+
+- `any`: at least one listed axis has the listed value.
+- `all`: every listed axis has the listed value; axes that are not listed are not checked.
+- `anyReason`: at least one of the assessment's reason tags is listed. Tags are compared without case.
+
+An axis takes one value (`"scope": "everyone"`) or an array that means "any of these" (`"scope": ["one_feature", "everyone"]`). The rule without conditions is the catch-all.
+
+The file is checked before the review and the run fails with the rule index when a rule is invalid: an unknown level, axis or axis value; an empty condition; no catch-all, a second catch-all, or a catch-all that is not the last rule; or, when `risk.reasons` is set, an `anyReason` tag that is not in it.
+
+When a PR is reviewed in parts (consensus passes, diff chunks, or an incremental re-review merged with the previous one), the bot takes the worst answer per axis and the union of the reason tags, then evaluates the rules once on that result.
+
+#### Actions per level
+
+`risk.onLevel` maps a level to actions. The bot runs the entry for the higher of the author's `risk:` label and its own level, and only that entry: a reviewer who should see medium and high PRs must be listed under both. The only action today is `requiredReviewers`, a list of emails or unique names.
+
+```json
+"onLevel": {
+  "medium": { "requiredReviewers": ["tech-lead@example.com"] },
+  "high": { "requiredReviewers": ["tech-lead@example.com", "security@example.com"] }
+}
+```
+
+On Azure DevOps each address is resolved to an identity with the [Identities API](https://learn.microsoft.com/en-us/rest/api/azure/devops/ims/identities/read-identities) and added to the PR as a required reviewer with no vote. The bot never removes a reviewer and never changes a vote. A reviewer who is already required, or who has already voted, is left as they are, so a re-run adds nothing. The PR author is skipped. The actions also run when the bot skips an already-reviewed revision, using the author's label and the level stored with the previous review.
+
+This is a gate, so it fails closed: when an address matches no active identity or more than one, or Azure DevOps refuses a call, the run fails and the error names the address. Other platforms log a warning and continue.
+
+Permissions: the pipeline's build identity (`<Project> Build Service (<org>)`, or `Project Collection Build Service (<org>)` when the job authorization scope is the collection) needs **Contribute to pull requests** on the repository to add reviewers. The bot already needs this permission to post comments. It also reads the organization's identities to turn each address into an identity id. If that lookup fails with 401 or 403, the error says so; check that the build identity is allowed to read the organization's users.
 
 
 ### Repository skills

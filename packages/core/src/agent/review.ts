@@ -6,7 +6,7 @@ import {
   SkimReviewOutputSchema,
 } from "./schema.js";
 import { buildSystemPrompt, buildUserMessage, buildCachedSystemMessages } from "./prompts.js";
-import { deriveRiskLevel } from "./risk.js";
+import { deriveRiskLevel, type RiskRule } from "./risk.js";
 import {
   resolveModelConfig,
   resolveModelConfigWithOverride,
@@ -822,11 +822,12 @@ export async function runReview(
     ...("riskAssessment" in parsed && {
       riskAssessment: withRiskLevel(
         (parsed as Record<string, unknown>).riskAssessment as RiskAssessmentOutput,
+        config.riskRules,
       ),
     }),
   };
 }
 
-function withRiskLevel(output: RiskAssessmentOutput): RiskAssessment {
-  return { ...output, level: deriveRiskLevel(output) };
+function withRiskLevel(output: RiskAssessmentOutput, rules?: RiskRule[]): RiskAssessment {
+  return { ...output, level: deriveRiskLevel(output, rules) };
 }

@@ -752,6 +752,19 @@ describe("RUSTY_LLM_STRUCTURING_MODEL", () => {
     expect(structurerOpts.output).toBeDefined();
   });
 
+  it("tells the structuring model to copy the stated risk answers, not infer them", async () => {
+    process.env.RUSTY_LLM_STRUCTURING_MODEL = "azure-openai/gpt-5.4-mini";
+    generateMock.mockResolvedValueOnce({ text: "reviewer prose", usage: { totalTokens: 100 } });
+    generateTextMock.mockResolvedValueOnce(makeValidResponse());
+
+    await runReview(config, "diff", prMetadata);
+
+    const structurerOpts = generateTextMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(JSON.stringify(structurerOpts.system ?? structurerOpts.messages)).toContain(
+      "copy those three values into riskAssessment as written",
+    );
+  });
+
   it("evaluates jsonPromptInjection against the structuring model when set", async () => {
     process.env.RUSTY_LLM_STRUCTURING_MODEL = "azure-openai/gpt-5.4-mini";
     generateMock.mockResolvedValueOnce(makeValidResponse());

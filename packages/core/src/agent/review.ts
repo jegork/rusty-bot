@@ -340,7 +340,9 @@ interface StructurerRetryResult {
 
 const STRUCTURER_PROMPT =
   "Convert the following code review into the requested JSON structure. " +
-  "Preserve every finding, observation, and field exactly as written.";
+  "Preserve every finding, observation, and field exactly as written. " +
+  "When the review has a line such as `Risk: scope=..., detectability=..., reversibility=...`, " +
+  "copy those three values into riskAssessment as written; do not infer them from the rest of the text.";
 
 /**
  * reviewer writes prose with tools, then the structuring model turns it into

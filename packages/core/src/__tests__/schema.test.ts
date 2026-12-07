@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   ReviewOutputSchema,
   ScopeCreepReviewOutputSchema,
+  RiskAssessmentOutputSchema,
   RiskReviewOutputSchema,
   ScopeCreepRiskReviewOutputSchema,
   selectDeepReviewOutputSchema,
@@ -146,5 +147,13 @@ describe("risk assessment output schemas", () => {
       "reversibility",
       "scope",
     ]);
+  });
+
+  it("puts the justification and reasons before the three answers, in the JSON schema too", () => {
+    const expected = ["justification", "reasons", "scope", "detectability", "reversibility"];
+    expect(Object.keys(RiskAssessmentOutputSchema.shape)).toEqual(expected);
+    const props = (z.toJSONSchema(RiskReviewOutputSchema) as JsonSchemaObject).properties
+      ?.riskAssessment;
+    expect(Object.keys(props?.properties ?? {})).toEqual(expected);
   });
 });

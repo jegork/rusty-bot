@@ -4,6 +4,7 @@ import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
 import {
   compareRiskLevels,
+  deriveRiskLevel,
   maxRiskLevel,
   mergeRiskAssessments,
   readRiskLabel,
@@ -43,6 +44,7 @@ import type {
   ReviewConfig,
   ReviewResult,
   ReviewScope,
+  RiskAssessment,
   RiskLevel,
   TicketInfo,
   TicketProvider,
@@ -279,14 +281,17 @@ async function enforceRiskLabel(
 }
 
 // a gate, so it fails closed: a reviewer that cannot be added throws and fails
-// the run. only an unsupported platform is let through, with a warning
+// the run. only an unsupported platform is let through, with a warning. the
+// bot's level is derived here with the current rules, because on the skip paths
+// the assessment is the stored one and its level may come from older rules
 async function applyRiskLevelActions(
   provider: GitProvider,
   risk: RiskPolicy | undefined,
   authorLevel: RiskLevel | null,
-  botLevel: RiskLevel | undefined,
+  botAssessment: RiskAssessment | undefined,
 ): Promise<void> {
   if (!risk?.enabled || !risk.onLevel) return;
+  const botLevel = botAssessment ? deriveRiskLevel(botAssessment, risk.rules) : undefined;
   const level = maxRiskLevel(authorLevel, botLevel);
   if (!level) return;
   const reviewers = risk.onLevel[level]?.requiredReviewers;
@@ -494,7 +499,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
       provider,
       risk,
       authorLevelOf(authorRisk),
-      priorContext?.riskAssessment?.level,
+      priorContext?.riskAssessment,
     );
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
@@ -538,7 +543,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
       provider,
       risk,
       authorLevelOf(authorRisk),
-      priorContext?.riskAssessment?.level,
+      priorContext?.riskAssessment,
     );
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
@@ -653,7 +658,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
     );
   }
 
-  await applyRiskLevelActions(provider, risk, authorRiskLevel, review.riskAssessment?.level);
+  await applyRiskLevelActions(provider, risk, authorRiskLevel, review.riskAssessment);
   const labelOk = await enforceRiskLabel(provider, risk, authorRisk);
 
   if (platform.failOnCritical && criticalCount > 0) {

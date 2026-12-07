@@ -1095,6 +1095,70 @@ describe("runPrReview risk policy", () => {
       ]);
     });
 
+    it("re-derives a stale stored level with the current rules on the skip path", async () => {
+      // stored as low under older rules, but silent is high under the default rules today
+      const provider = gatedProvider(["risk:low"]);
+      provider.getLastReviewedSha.mockResolvedValue(HEAD);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: {
+          ...lowAssessment,
+          detectability: "silent" as const,
+          level: "low" as const,
+        },
+      });
+      await runPrReview(makePlatform(provider));
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
+    it("does not run the high entry when the current rules lower a stored high", async () => {
+      // stored as high under the default rules; the repo rules now keep everyone at medium
+      const provider = gatedProvider(["risk:low"], {
+        onLevel,
+        rules: [
+          { level: "high", any: { detectability: "silent", reversibility: "repair" } },
+          { level: "medium" },
+        ],
+      });
+      provider.getLastReviewedSha.mockResolvedValue("old");
+      provider.getDiffSinceSha.mockResolvedValue([]);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: { ...lowAssessment, scope: "everyone" as const, level: "high" as const },
+      });
+      await runPrReview(makePlatform(provider));
+      expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "tech-lead@example.com",
+      ]);
+    });
+
+    it("still takes the author's higher label over a re-derived stored level", async () => {
+      const provider = gatedProvider(["risk:high"], {
+        onLevel,
+        rules: [{ level: "high", anyReason: ["authz"] }, { level: "low" }],
+      });
+      provider.getLastReviewedSha.mockResolvedValue(HEAD);
+      provider.getPriorReviewContext.mockResolvedValue({
+        summary: "earlier",
+        recommendation: "looks_good",
+        findings: [],
+        riskAssessment: assessment,
+      });
+      await runPrReview(makePlatform(provider));
+      expect(provider.addRequiredReviewers).toHaveBeenCalledExactlyOnceWith([
+        "security@example.com",
+        "cto@example.com",
+      ]);
+    });
+
     it("applies on the skip path from the label alone when no prior level is stored", async () => {
       const provider = gatedProvider(["risk:high"]);
       provider.getLastReviewedSha.mockResolvedValue(HEAD);

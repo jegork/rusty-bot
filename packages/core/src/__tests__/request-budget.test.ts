@@ -25,10 +25,8 @@ function deferred<T = void>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-async function flushMicrotasks(turns = 4): Promise<void> {
-  for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
-  }
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 afterEach(() => {
@@ -62,6 +60,7 @@ describe("RequestBudget", () => {
   it("caps peak in-flight calls at capacity", async () => {
     const budget = new RequestBudget(3);
     const gates = Array.from({ length: 7 }, () => deferred<number>());
+    const milestones = Array.from({ length: 7 }, () => deferred());
     let inFlight = 0;
     let peak = 0;
     const started: number[] = [];
@@ -71,6 +70,7 @@ describe("RequestBudget", () => {
         started.push(i);
         inFlight += 1;
         peak = Math.max(peak, inFlight);
+        milestones[i].resolve();
         try {
           return await gate.promise;
         } finally {
@@ -79,14 +79,16 @@ describe("RequestBudget", () => {
       }),
     );
 
-    await flushMicrotasks();
+    await Promise.all([milestones[0].promise, milestones[1].promise, milestones[2].promise]);
+    await nextTurn();
     expect(started).toEqual([0, 1, 2]);
     expect(budget.activeCount).toBe(3);
     expect(budget.queuedCount).toBe(4);
 
     gates[0].resolve(0);
     gates[1].resolve(1);
-    await flushMicrotasks();
+    await Promise.all([milestones[3].promise, milestones[4].promise]);
+    await nextTurn();
     expect(started).toEqual([0, 1, 2, 3, 4]);
     expect(peak).toBe(3);
 
@@ -104,18 +106,24 @@ describe("RequestBudget", () => {
     const opt1 = deferred<string>();
     const opt2 = deferred<string>();
     const rev1 = deferred<string>();
+    const opt1Started = deferred();
+    const opt2Started = deferred();
+    const rev1Started = deferred();
     const started: string[] = [];
 
     const pOpt1 = budget.run("optional", async () => {
       started.push("opt1");
+      opt1Started.resolve();
       return opt1.promise;
     });
     const pOpt2 = budget.run("optional", async () => {
       started.push("opt2");
+      opt2Started.resolve();
       return opt2.promise;
     });
 
-    await flushMicrotasks();
+    await opt1Started.promise;
+    await nextTurn();
     // only 1 optional may run at capacity 2; the second slot stays reserved for review
     expect(started).toEqual(["opt1"]);
     expect(budget.activeCount).toBe(1);
@@ -123,15 +131,16 @@ describe("RequestBudget", () => {
 
     const pRev1 = budget.run("review", async () => {
       started.push("rev1");
+      rev1Started.resolve();
       return rev1.promise;
     });
 
-    await flushMicrotasks();
+    await rev1Started.promise;
     expect(started).toEqual(["opt1", "rev1"]);
     expect(budget.activeCount).toBe(2);
 
     opt1.resolve("o1");
-    await flushMicrotasks();
+    await opt2Started.promise;
     // once opt1 finishes, opt2 can run alongside rev1 (1 review + 1 optional)
     expect(started).toEqual(["opt1", "rev1", "opt2"]);
 
@@ -144,56 +153,75 @@ describe("RequestBudget", () => {
     const budget = new RequestBudget(2);
     const hold1 = deferred();
     const hold2 = deferred();
+    const hold1Started = deferred();
+    const hold2Started = deferred();
     const order: string[] = [];
 
-    const pHold1 = budget.run("review", () => hold1.promise);
-    const pHold2 = budget.run("review", () => hold2.promise);
-    await flushMicrotasks();
+    const pHold1 = budget.run("review", () => {
+      hold1Started.resolve();
+      return hold1.promise;
+    });
+    const pHold2 = budget.run("review", () => {
+      hold2Started.resolve();
+      return hold2.promise;
+    });
+    await Promise.all([hold1Started.promise, hold2Started.promise]);
 
     const opt1Gate = deferred();
     const opt2Gate = deferred();
     const rev1Gate = deferred();
     const rev2Gate = deferred();
+    const opt1Started = deferred();
+    const opt2Started = deferred();
+    const rev1Started = deferred();
+    const rev2Started = deferred();
 
     const pOpt1 = budget.run("optional", () => {
       order.push("opt1");
+      opt1Started.resolve();
       return opt1Gate.promise;
     });
     const pOpt2 = budget.run("optional", () => {
       order.push("opt2");
+      opt2Started.resolve();
       return opt2Gate.promise;
     });
     const pRev1 = budget.run("review", () => {
       order.push("rev1");
+      rev1Started.resolve();
       return rev1Gate.promise;
     });
     const pRev2 = budget.run("review", () => {
       order.push("rev2");
+      rev2Started.resolve();
       return rev2Gate.promise;
     });
 
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual([]);
 
     hold1.resolve();
-    await flushMicrotasks();
+    await rev1Started.promise;
+    await nextTurn();
     expect(order).toEqual(["rev1"]);
 
     hold2.resolve();
-    await flushMicrotasks();
+    await rev2Started.promise;
+    await nextTurn();
     expect(order).toEqual(["rev1", "rev2"]);
 
     rev1Gate.resolve();
-    await flushMicrotasks();
+    await opt1Started.promise;
+    await nextTurn();
     expect(order).toEqual(["rev1", "rev2", "opt1"]);
 
     // second optional stays queued while opt1 holds the single optional slot at cap=2
     rev2Gate.resolve();
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual(["rev1", "rev2", "opt1"]);
 
     opt1Gate.resolve();
-    await flushMicrotasks();
+    await opt2Started.promise;
     expect(order).toEqual(["rev1", "rev2", "opt1", "opt2"]);
 
     opt2Gate.resolve();
@@ -205,33 +233,40 @@ describe("RequestBudget", () => {
     const activeOpt = deferred<string>();
     const waitingOpt = deferred<string>();
     const waitingRev = deferred<string>();
+    const activeOptStarted = deferred();
+    const waitingOptStarted = deferred();
+    const waitingRevStarted = deferred();
     const order: string[] = [];
 
     const pActiveOpt = budget.run("optional", async () => {
       order.push("active-opt");
+      activeOptStarted.resolve();
       return activeOpt.promise;
     });
-    await flushMicrotasks();
+    await activeOptStarted.promise;
     expect(order).toEqual(["active-opt"]);
 
     const pWaitingOpt = budget.run("optional", async () => {
       order.push("waiting-opt");
+      waitingOptStarted.resolve();
       return waitingOpt.promise;
     });
     const pWaitingRev = budget.run("review", async () => {
       order.push("waiting-rev");
+      waitingRevStarted.resolve();
       return waitingRev.promise;
     });
-    await flushMicrotasks();
+    await nextTurn();
     // running optional call is never preempted
     expect(order).toEqual(["active-opt"]);
 
     activeOpt.resolve("a");
-    await flushMicrotasks();
+    await waitingRevStarted.promise;
+    await nextTurn();
     expect(order).toEqual(["active-opt", "waiting-rev"]);
 
     waitingRev.resolve("r");
-    await flushMicrotasks();
+    await waitingOptStarted.promise;
     expect(order).toEqual(["active-opt", "waiting-rev", "waiting-opt"]);
 
     waitingOpt.resolve("w");
@@ -255,14 +290,19 @@ describe("RequestBudget", () => {
     expect(budget.activeCount).toBe(0);
 
     const hold = deferred();
-    const pHold = budget.run("review", () => hold.promise);
-    await flushMicrotasks();
+    const holdStarted = deferred();
+    const pHold = budget.run("review", () => {
+      holdStarted.resolve();
+      return hold.promise;
+    });
+    await holdStarted.promise;
 
     const queuedController = new AbortController();
     const cancelledFn = vi.fn(async () => "cancelled");
     const pCancelled = budget.run("optional", cancelledFn, queuedController.signal);
     const pAfter = budget.run("optional", async () => "ran");
-    await flushMicrotasks();
+    await nextTurn();
+    expect(budget.queuedCount).toBe(2);
 
     queuedController.abort(new Error("timed out in queue"));
     await expect(pCancelled).rejects.toThrow("timed out in queue");
@@ -316,7 +356,7 @@ describe("RequestBudget", () => {
 
     await transportStarted.promise;
     controller.abort(new Error("abort in flight"));
-    await flushMicrotasks();
+    await nextTurn();
 
     // permit must stay held while transport is still settling
     expect(budget.activeCount).toBe(1);
@@ -331,10 +371,15 @@ describe("RequestBudget", () => {
   it("releases permits when a task rejects or throws synchronously", async () => {
     const budget = new RequestBudget(1);
     const failGate = deferred<never>();
+    const failStarted = deferred();
 
-    const pFail = budget.run("review", () => failGate.promise);
+    const pFail = budget.run("review", () => {
+      failStarted.resolve();
+      return failGate.promise;
+    });
     const pNext = budget.run("review", async () => "recovered");
-    await flushMicrotasks();
+    await failStarted.promise;
+    expect(budget.queuedCount).toBe(1);
 
     failGate.reject(new Error("boom"));
     await expect(pFail).rejects.toThrow("boom");
@@ -353,6 +398,8 @@ describe("RequestBudget", () => {
   it("isolates simultaneous runs via AsyncLocalStorage without leaking permits", async () => {
     const gateA = deferred<string>();
     const gateB = deferred<string>();
+    const startedA = deferred();
+    const startedB = deferred();
     const started: string[] = [];
 
     const runA = withRequestBudget(
@@ -361,6 +408,7 @@ describe("RequestBudget", () => {
         expect(budget).toBeDefined();
         return budget!.run("review", async () => {
           started.push("A");
+          startedA.resolve();
           return gateA.promise;
         });
       },
@@ -373,13 +421,14 @@ describe("RequestBudget", () => {
         expect(budget).toBeDefined();
         return budget!.run("review", async () => {
           started.push("B");
+          startedB.resolve();
           return gateB.promise;
         });
       },
       { concurrency: 1 },
     );
 
-    await flushMicrotasks();
+    await Promise.all([startedA.promise, startedB.promise]);
     // holding the sole permit in run A does not block run B
     expect(started).toEqual(["A", "B"]);
     expect(getActiveRequestBudget()).toBeUndefined();
@@ -403,8 +452,13 @@ describe("RequestBudget", () => {
     expect(applyRequestBudget(baseModel)).toBe(baseModel);
 
     const step1 = deferred<{ text: string }>();
+    const step1Started = deferred();
+    const toolStarted = deferred();
+    const toolDone = deferred();
     const other = deferred<{ text: string }>();
+    const otherStarted = deferred();
     const step2 = deferred<{ text: string }>();
+    const step2Started = deferred();
     const events: string[] = [];
 
     const budget = new RequestBudget(1);
@@ -415,6 +469,7 @@ describe("RequestBudget", () => {
       await wrapped.wrapGenerate!({
         doGenerate: async () => {
           events.push("step1-start");
+          step1Started.resolve();
           const r = await step1.promise;
           events.push("step1-end");
           return r as never;
@@ -426,11 +481,13 @@ describe("RequestBudget", () => {
 
       // simulated tool execution outside doGenerate: no permit held here
       events.push("tool-between-steps");
-      await flushMicrotasks();
+      toolStarted.resolve();
+      await toolDone.promise;
 
       await wrapped.wrapGenerate!({
         doGenerate: async () => {
           events.push("step2-start");
+          step2Started.resolve();
           const r = await step2.promise;
           events.push("step2-end");
           return r as never;
@@ -443,22 +500,28 @@ describe("RequestBudget", () => {
 
     const pOther = budget.run("review", async () => {
       events.push("other-start");
+      otherStarted.resolve();
       const r = await other.promise;
       events.push("other-end");
       return r;
     });
 
-    await flushMicrotasks();
+    await step1Started.promise;
+    await nextTurn();
     expect(events).toEqual(["step1-start"]);
 
     step1.resolve({ text: "call tool" });
-    await flushMicrotasks();
+    await Promise.all([toolStarted.promise, otherStarted.promise]);
     // permit was released immediately when step 1's doGenerate finished,
     // letting the queued request start while tool work runs between steps
     expect(events).toEqual(["step1-start", "step1-end", "other-start", "tool-between-steps"]);
 
+    toolDone.resolve();
+    await nextTurn();
+    expect(events).not.toContain("step2-start");
+
     other.resolve({ text: "other" });
-    await flushMicrotasks();
+    await step2Started.promise;
     expect(events).toEqual([
       "step1-start",
       "step1-end",

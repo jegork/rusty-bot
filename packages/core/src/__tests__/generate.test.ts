@@ -405,10 +405,8 @@ describe("request budget gating in baseCall", () => {
     return { promise, resolve, reject };
   }
 
-  async function flushMicrotasks(turns = 4) {
-    for (let i = 0; i < turns; i += 1) {
-      await Promise.resolve();
-    }
+  function nextTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
   }
 
   it("passes the resolved model unchanged outside a request budget", async () => {
@@ -428,11 +426,16 @@ describe("request budget gating in baseCall", () => {
 
   it("bounds generateStructured (native and injected) and generateProse through SDK middleware", async () => {
     const gates = [deferred(), deferred(), deferred()];
+    const milestones = [deferred(), deferred(), deferred()];
     const started: string[] = [];
     let inFlight = 0;
     let peak = 0;
 
-    function makeModel(label: string, gate: { promise: Promise<void> }) {
+    function makeModel(
+      label: string,
+      gate: { promise: Promise<void> },
+      onStart: { resolve: () => void },
+    ) {
       return {
         specificationVersion: "v3",
         provider: "test",
@@ -442,6 +445,7 @@ describe("request budget gating in baseCall", () => {
           started.push(label);
           inFlight += 1;
           peak = Math.max(peak, inFlight);
+          onStart.resolve();
           try {
             await gate.promise;
             return { label };
@@ -454,9 +458,9 @@ describe("request budget gating in baseCall", () => {
     }
 
     resolveModelMock
-      .mockReturnValueOnce(makeModel("native-structured", gates[0]))
-      .mockReturnValueOnce(makeModel("injected-structured", gates[1]))
-      .mockReturnValueOnce(makeModel("prose", gates[2]));
+      .mockReturnValueOnce(makeModel("native-structured", gates[0], milestones[0]))
+      .mockReturnValueOnce(makeModel("injected-structured", gates[1], milestones[1]))
+      .mockReturnValueOnce(makeModel("prose", gates[2], milestones[2]));
 
     generateText.mockImplementation(
       async (args: {
@@ -497,17 +501,19 @@ describe("request budget gating in baseCall", () => {
           priority: "review",
         });
 
-        await flushMicrotasks();
+        await milestones[0].promise;
+        await nextTurn();
         expect(started).toEqual(["native-structured"]);
         expect(peak).toBe(1);
 
         // releasing the first slot dispatches queued review (prose) before queued optional (injected)
         gates[0].resolve();
-        await flushMicrotasks();
+        await milestones[2].promise;
+        await nextTurn();
         expect(started).toEqual(["native-structured", "prose"]);
 
         gates[2].resolve();
-        await flushMicrotasks();
+        await milestones[1].promise;
         expect(started).toEqual(["native-structured", "prose", "injected-structured"]);
 
         gates[1].resolve();
@@ -524,9 +530,14 @@ describe("request budget gating in baseCall", () => {
   it("routes title and description generation through the optional lane and forwards abortSignal", async () => {
     vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
     const hold = deferred();
+    const activeStarted = deferred();
     const order: string[] = [];
 
-    function makeModel(label: string, gate?: { promise: Promise<void> }) {
+    function makeModel(
+      label: string,
+      gate?: { promise: Promise<void> },
+      onStart?: { resolve: () => void },
+    ) {
       return {
         specificationVersion: "v3",
         provider: "test",
@@ -534,6 +545,7 @@ describe("request budget gating in baseCall", () => {
         supportedUrls: {},
         doGenerate: vi.fn(async () => {
           order.push(label);
+          onStart?.resolve();
           if (gate) await gate.promise;
           return { label };
         }),
@@ -563,7 +575,7 @@ describe("request budget gating in baseCall", () => {
     const seenSignals: (AbortSignal | undefined)[] = [];
 
     resolveModelMock
-      .mockReturnValueOnce(makeModel("active-review", hold))
+      .mockReturnValueOnce(makeModel("active-review", hold, activeStarted))
       .mockReturnValueOnce(makeModel("title"))
       .mockReturnValueOnce(makeModel("description"))
       .mockReturnValueOnce(makeModel("queued-review"));
@@ -616,7 +628,8 @@ describe("request budget gating in baseCall", () => {
           settings: {},
         });
 
-        await flushMicrotasks();
+        await activeStarted.promise;
+        await nextTurn();
         expect(order).toEqual(["active-review"]);
 
         hold.resolve();

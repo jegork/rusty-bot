@@ -543,10 +543,30 @@ describe("runPrReview title and description", () => {
     return { promise, resolve, reject };
   }
 
-  async function flushMicrotasks(turns = 6) {
-    for (let i = 0; i < turns; i += 1) {
-      await Promise.resolve();
-    }
+  function nextTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  function trackSettlement<T>(promise: Promise<T>): {
+    readonly settled: boolean;
+    promise: Promise<T>;
+  } {
+    let settled = false;
+    // observe settlement without rethrowing so draining across setImmediate cannot trigger unhandled rejections
+    promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    return {
+      get settled() {
+        return settled;
+      },
+      promise,
+    };
   }
 
   it("posts the review summary without waiting for a pending writer, then joins before returning", async () => {
@@ -561,20 +581,14 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(makePlatform(provider, { generateDescription: true })).then(
-      (code) => {
-        settled = true;
-        return code;
-      },
-    );
+    const run = trackSettlement(runPrReview(makePlatform(provider, { generateDescription: true })));
 
     await summaryPosted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     // summary is already posted even though description drafting has not finished
     expect(provider.postSummaryComment).toHaveBeenCalledTimes(1);
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     descDraftGate.resolve({
       markdown: "<!-- rusty-bot-description -->\n\n## Summary\nDone",
@@ -582,7 +596,7 @@ describe("runPrReview title and description", () => {
       tokenCount: 1,
     });
 
-    await expect(runPromise).resolves.toBe(0);
+    await expect(run.promise).resolves.toBe(0);
     expect(provider.updatePRDescription).toHaveBeenCalledWith(
       "<!-- rusty-bot-description -->\n\n## Summary\nDone",
     );
@@ -695,12 +709,12 @@ describe("runPrReview title and description", () => {
     );
 
     await descDrafted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual([]);
 
     titleDraftGate.resolve({ title: "feat: rough title", modelUsed: "m", tokenCount: 1 });
     await titleWriteStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual(["title-start"]);
 
     titleWriteGate.resolve();
@@ -921,14 +935,14 @@ describe("runPrReview title and description", () => {
     );
 
     await reviewStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(observedCapacityAtReview).toBe(1);
     expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
 
     reviewGate.resolve(review());
     await designStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     // still deferred while design pass (required model work) is in flight
     expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
@@ -1028,20 +1042,18 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-        getLinkedTicketIds: vi.fn(() => {
-          ticketsStarted.resolve();
-          return ticketsGate.promise;
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          getLinkedTicketIds: vi.fn(() => {
+            ticketsStarted.resolve();
+            return ticketsGate.promise;
+          }),
         }),
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+      ),
+    );
 
     await Promise.all([
       ticketsStarted.promise,
@@ -1050,24 +1062,24 @@ describe("runPrReview title and description", () => {
       titleStarted.promise,
       titleAborted.promise,
     ]);
-    await flushMicrotasks();
+    await nextTurn();
 
     // invalid MCP config fails immediately -> optional title job is aborted,
     // yet runPrReview waits until all started inputs (tickets, opengrep, skills) and title drain
     expect(titleSignal?.aborted).toBe(true);
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     titleGate.reject(new Error("aborted title"));
     skillsGate.resolve(null);
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     openGrepGate.reject(new Error("secondary scan error"));
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     ticketsGate.resolve([]);
-    await expect(runPromise).rejects.toThrow(/mcp|json/i);
+    await expect(run.promise).rejects.toThrow(/mcp|json/i);
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
     expect(provider.updatePRTitle).not.toHaveBeenCalled();
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
@@ -1223,6 +1235,8 @@ describe("runPrReview title and description", () => {
   it("aborts pending optional jobs, prevents new writes, and drains started jobs without masking fatal review errors", async () => {
     const titleStarted = deferred();
     const descStarted = deferred();
+    const titleAborted = deferred();
+    const descAborted = deferred();
     const reviewStarted = deferred();
     const titleDrainGate = deferred<never>();
     const descDrainGate = deferred<{ markdown: string; modelUsed: string; tokenCount: number }>();
@@ -1233,6 +1247,7 @@ describe("runPrReview title and description", () => {
     mocks.generateConventionalTitle.mockImplementationOnce(
       (_patches: FilePatch[], _meta: PRMetadata, options?: { abortSignal?: AbortSignal }) => {
         titleSignal = options?.abortSignal;
+        titleSignal?.addEventListener("abort", () => titleAborted.resolve(), { once: true });
         titleStarted.resolve();
         return titleDrainGate.promise;
       },
@@ -1245,6 +1260,7 @@ describe("runPrReview title and description", () => {
         options?: { abortSignal?: AbortSignal },
       ) => {
         descSignal = options?.abortSignal;
+        descSignal?.addEventListener("abort", () => descAborted.resolve(), { once: true });
         descStarted.resolve();
         return descDrainGate.promise;
       },
@@ -1262,28 +1278,27 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+        }),
+      ),
+    );
 
     await Promise.all([titleStarted.promise, descStarted.promise, reviewStarted.promise]);
     expect(titleSignal?.aborted).toBe(false);
     expect(descSignal?.aborted).toBe(false);
 
     reviewGate.reject(new Error("fatal review boom"));
-    await flushMicrotasks();
+    await Promise.all([titleAborted.promise, descAborted.promise]);
+    await nextTurn();
 
     // pending optional jobs are aborted and runPrReview waits to drain them
     expect(titleSignal?.aborted).toBe(true);
     expect(descSignal?.aborted).toBe(true);
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     // even if a draining draft rejects or resolves after abort, no new provider write starts
     titleDrainGate.reject(new Error("secondary title error"));
@@ -1293,7 +1308,7 @@ describe("runPrReview title and description", () => {
       tokenCount: 1,
     });
 
-    await expect(runPromise).rejects.toThrow("fatal review boom");
+    await expect(run.promise).rejects.toThrow("fatal review boom");
     expect(provider.updatePRTitle).not.toHaveBeenCalled();
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
   });
@@ -1303,6 +1318,7 @@ describe("runPrReview title and description", () => {
     const titleWriteGate = deferred();
     const reviewStarted = deferred();
     const reviewGate = deferred<ReviewResult>();
+    const gateFailed = deferred();
 
     mocks.generateConventionalTitle.mockResolvedValueOnce({
       title: "feat: rough title",
@@ -1330,36 +1346,38 @@ describe("runPrReview title and description", () => {
         return titleWriteGate.promise;
       }),
       getLabels: vi.fn().mockResolvedValue(["risk:high"]),
-      addRequiredReviewers: vi.fn().mockRejectedValue(new Error("required reviewer missing")),
+      addRequiredReviewers: vi.fn(async () => {
+        gateFailed.resolve();
+        throw new Error("required reviewer missing");
+      }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-        riskPolicy: {
-          enabled: true,
-          labelPrefix: "risk:",
-          requireLabel: false,
-          onLevel: { high: { requiredReviewers: ["sec@example.com"] } },
-        },
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          riskPolicy: {
+            enabled: true,
+            labelPrefix: "risk:",
+            requireLabel: false,
+            onLevel: { high: { requiredReviewers: ["sec@example.com"] } },
+          },
+        }),
+      ),
+    );
 
     await Promise.all([titleWriteStarted.promise, reviewStarted.promise]);
     // title update is already transmitted before the fatal gate error occurs
     expect(provider.updatePRTitle).toHaveBeenCalledWith("feat: rough title");
 
     reviewGate.resolve(review());
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await gateFailed.promise;
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     titleWriteGate.resolve();
-    await expect(runPromise).rejects.toThrow("required reviewer missing");
+    await expect(run.promise).rejects.toThrow("required reviewer missing");
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
   });
 

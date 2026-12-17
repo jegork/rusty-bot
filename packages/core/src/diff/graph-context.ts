@@ -206,8 +206,12 @@ async function resolveImportPath(
   fromPath: string,
   specifier: string,
   fetchContent: FileContentFetcher,
+  retained: ReadonlyMap<string, { content: string }>,
 ): Promise<{ path: string; content: string } | null> {
   for (const candidate of importCandidates(fromPath, specifier)) {
+    // a body already kept as a candidate is reused, so a cache that let go of it is not read again
+    const kept = retained.get(candidate);
+    if (kept) return { path: candidate, content: kept.content };
     const content = await fetchContent(candidate);
     if (content !== null) {
       return { path: candidate, content };
@@ -288,7 +292,7 @@ export async function buildGraphRankedContext(
     changedContents.push(content);
 
     for (const specifier of extractImportSpecifiers(content)) {
-      const resolved = await resolveImportPath(changedPath, specifier, fetchContent);
+      const resolved = await resolveImportPath(changedPath, specifier, fetchContent, candidates);
       if (!resolved || changedPathSet.has(resolved.path) || !isJsTsPath(resolved.path)) continue;
 
       const existing = candidates.get(resolved.path);

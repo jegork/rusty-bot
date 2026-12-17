@@ -131,10 +131,11 @@ async function buildRankedContextForPatches(
 ): Promise<string | undefined> {
   if (!config.enabled || patches.length === 0) return undefined;
 
-  // both entry points resolve the run's cache first; a remote cache without a ref is the
-  // automatic HEAD fallback, which is not the PR head, so it never feeds ranked context
+  // both entry points resolve the run's cache first. a remote cache pinned to a commit is
+  // exact on its own; an unpinned one without a ref is the automatic HEAD fallback, not the PR head
   const { sourceRef, toolCache } = options;
-  if (!toolCache || (toolCache.scope === "remote" && !sourceRef)) return undefined;
+  if (!toolCache) return undefined;
+  if (toolCache.scope === "remote" && toolCache.approximate && !sourceRef) return undefined;
   const fetchFile = (path: string) => toolCache.getFileContent(path).then((r) => r.content);
   const result = await buildGraphRankedContext(patches, fetchFile, prMetadata, config);
 

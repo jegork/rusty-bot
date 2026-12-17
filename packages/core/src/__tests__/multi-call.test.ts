@@ -1047,6 +1047,40 @@ describe("runCascadeReview", () => {
     expect(readFile).toHaveBeenCalledWith("src/token.ts");
   });
 
+  it("reads graph-ranked context from an explicitly pinned remote cache without a sourceRef", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const files = new Map([
+      ["src/auth.ts", 'import { validateToken } from "./token";\nexport const a = validateToken;'],
+      ["src/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const getFileContent = vi.fn(async (path: string) => files.get(path) ?? null);
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+    const toolCache = new ToolCache(providerCodeSource(provider, "abc123", "commit"));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toContain("src/token.ts");
+    expect(getFileContent).toHaveBeenCalledWith("src/token.ts", "abc123", "commit");
+  });
+
+  it("skips graph-ranked context for an explicit unpinned HEAD cache without a sourceRef", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const getFileContent = vi.fn(async () => "export const x = 1;");
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+    const toolCache = new ToolCache(providerCodeSource(provider, "HEAD"));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toBeUndefined();
+    expect(getFileContent).not.toHaveBeenCalled();
+  });
+
   it("keeps a commit-pinned graph-ranked read for direct callers without a cache", async () => {
     process.env.RUSTY_GRAPH_CONTEXT = "true";
     const getFileContent = vi.fn(async () => null);

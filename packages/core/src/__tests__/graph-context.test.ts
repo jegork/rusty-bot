@@ -92,6 +92,29 @@ describe("buildGraphRankedContext", () => {
     expect(result.renderedContext).toContain("validateToken");
   });
 
+  it("reuses a retained candidate body when another changed file imports it again", async () => {
+    const files = new Map([
+      ["src/auth/login.ts", 'import { validateToken } from "./token";\nexport const a = 1;'],
+      ["src/auth/logout.ts", 'import { validateToken } from "./token";\nexport const b = 2;'],
+      ["src/auth/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const fetched: string[] = [];
+
+    const result = await buildGraphRankedContext(
+      [patch("src/auth/login.ts", "+a"), patch("src/auth/logout.ts", "+b")],
+      async (filePath) => {
+        fetched.push(filePath);
+        return files.get(filePath) ?? null;
+      },
+      metadata,
+      { enabled: true, tokenBudget: 500, maxCandidates: 8 },
+    );
+
+    expect(result.selections.map((s) => s.path)).toEqual(["src/auth/token.ts"]);
+    expect(result.renderedContext).toContain("imported by 2 changed files");
+    expect(fetched.filter((p) => p === "src/auth/token.ts")).toHaveLength(1);
+  });
+
   it("falls back from full content to signatures when the budget is tight", async () => {
     const files = new Map([
       ["src/service.ts", 'import { expensiveHelper } from "./helper";\nexport const value = 1;'],

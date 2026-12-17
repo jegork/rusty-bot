@@ -51,11 +51,17 @@ function withReviewDeadline(options: RunReviewOptions): RunReviewOptions {
   return { ...options, deadlineAt: Date.now() + deadlineMs };
 }
 
-// one index per review, shared by every pass and chunk; the caller disposes it
+// one index per review, shared by every pass and chunk. a borrowed index (injected,
+// or lent by the run's owner) comes back without a handle; only a local one is disposed here
 async function withCodeGraph(
   options: RunReviewOptions,
 ): Promise<{ options: RunReviewOptions; codeGraph: CodeGraphIndex | null }> {
-  if (options.codeGraph || !options.checkout) return { options, codeGraph: null };
+  if (options.codeGraph) return { options, codeGraph: null };
+  if (options.acquireGraph) {
+    const borrowed = await options.acquireGraph();
+    return { options: borrowed ? { ...options, codeGraph: borrowed } : options, codeGraph: null };
+  }
+  if (!options.checkout) return { options, codeGraph: null };
   const codeGraph = await prepareCodeGraph(options.checkout);
   return { options: codeGraph ? { ...options, codeGraph } : options, codeGraph };
 }

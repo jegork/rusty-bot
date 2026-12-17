@@ -1439,6 +1439,76 @@ describe("CodeGraph lifecycle", () => {
     expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBeUndefined();
   });
 
+  it("borrows the owner's index without preparing or disposing one", async () => {
+    const borrowed = { dispose: vi.fn(async () => undefined) } as any;
+    const acquireGraph = vi.fn(async () => borrowed);
+
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+    await runCascadeReview([], [makePatch("b.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).toHaveBeenCalledTimes(2);
+    expect(prepareCodeGraphMock).not.toHaveBeenCalled();
+    for (const call of runReviewMock.mock.calls) expect(call[4]?.codeGraph).toBe(borrowed);
+    expect(borrowed.dispose).not.toHaveBeenCalled();
+  });
+
+  it("does not dispose a borrowed index when the review throws", async () => {
+    const borrowed = { dispose: vi.fn(async () => undefined) } as any;
+    runReviewMock.mockRejectedValue(new Error("boom"));
+
+    await expect(
+      runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+        checkout,
+        acquireGraph: async () => borrowed,
+      }),
+    ).rejects.toThrow("boom");
+
+    expect(borrowed.dispose).not.toHaveBeenCalled();
+  });
+
+  it("prefers an injected index over the owner callback", async () => {
+    const injected = { dispose: vi.fn(async () => undefined) } as any;
+    const acquireGraph = vi.fn(async () => graph as any);
+
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      codeGraph: injected,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).not.toHaveBeenCalled();
+    expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBe(injected);
+    expect(injected.dispose).not.toHaveBeenCalled();
+  });
+
+  it("asks the owner for no index on a skim-only cascade", async () => {
+    const acquireGraph = vi.fn(async () => graph as any);
+
+    await runCascadeReview([makePatch("tests/a.test.ts", 20)], [], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).not.toHaveBeenCalled();
+    for (const call of runReviewMock.mock.calls) expect(call[4]?.codeGraph).toBeUndefined();
+  });
+
+  it("runs with the plain tools when the owner has no index", async () => {
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph: async () => null,
+    });
+
+    expect(prepareCodeGraphMock).not.toHaveBeenCalled();
+    expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBeUndefined();
+  });
+
   it("runs with the plain tools when indexing is unavailable", async () => {
     prepareCodeGraphMock.mockResolvedValue(null);
 

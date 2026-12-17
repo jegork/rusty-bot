@@ -522,6 +522,8 @@ export interface RunReviewOptions {
   checkout?: RepoCheckout;
   /** CodeGraph index of the PR head (RUSTY_CODEGRAPH); adds exploreCode and findSymbol to deep review. */
   codeGraph?: CodeGraphIndex;
+  /** lends the run's CodeGraph index on deep demand; the run that owns it disposes it, never the review */
+  acquireGraph?: () => Promise<CodeGraphIndex | null>;
   /** repository skills found on the target branch; adds loadSkill and the skills listing to deep review. */
   skills?: SkillIndex;
   /** target-branch history of a full-history checkout; adds gitHistory to deep review. */

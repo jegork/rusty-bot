@@ -958,7 +958,7 @@ RUSTY_CASCADE_ENABLED=false  # force off even if triage model is set
 
 ### PR Description Generation
 
-When a PR has an empty or placeholder description, Rusty Bot can generate a structured one from the diff before starting the review. This helps reviewers understand the PR at a glance and also gives the review agent better context (the generated description is visible to the reviewer in the same run).
+When a PR has an empty or placeholder description, Rusty Bot can generate a structured one from the diff for human reviewers. Generated descriptions are decoupled from the review: bot-written prose is not fed into the review prompt or ticket extraction on the same run or on subsequent runs, so machine-generated text cannot masquerade as author intent.
 
 Off by default. Enable via:
 
@@ -968,13 +968,13 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 **How it works:**
 
-1. Before the review starts, the bot checks the current PR description
-2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description, it proceeds
+1. At the start of the run, the bot snapshots the original PR metadata
+2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description, it drafts an update
 3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable)
-4. The description is updated on the PR via the platform API
-5. The review then runs with the generated description visible in the PR metadata
+4. The description is updated on the PR via the platform API independently of review publication
+5. The review and ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions, provider-linked tickets, and source branch matching remain intact
 
-**Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched. Bot-generated descriptions (identified by an HTML marker) can be regenerated on subsequent runs.
+**Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched. Bot-generated descriptions (identified by an HTML marker) can be regenerated on subsequent runs and are excluded from review intent.
 
 ### Scope Creep Detection
 
@@ -1010,7 +1010,7 @@ RUSTY_RENAME_TITLE_TO_CONVENTIONAL=true
 1. Before the review starts, the bot inspects the current PR title
 2. If the title already matches the Conventional Commits regex (`type(scope)?!?: subject`), it is left untouched
 3. Otherwise, a dedicated agent picks a `type` (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`), an optional `scope`, a cleaned subject line, and a breaking-change flag based on the diff and metadata
-4. The new title is written back to the PR via the platform API and used for the rest of the run
+4. The new title is written back to the PR via the platform API, while the review continues using the original PR title captured at the start of the run (on later runs, the incoming title is retained as-is since titles have no bot marker)
 
 **Safety:** Already-conventional titles are never modified. The agent reuses wording from the original title and only adjusts the prefix, scope, and casing. The rewrite is wrapped in a try/catch — failures are logged and the review continues with the original title.
 

@@ -11,7 +11,12 @@ import {
 } from "./agent/risk.js";
 import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
-import { generatePRDescription, shouldGenerateDescription } from "./description/generate.js";
+import {
+  generatePRDescription,
+  isBotGeneratedDescription,
+  shouldGenerateDescription,
+  type GenerateDescriptionResult,
+} from "./description/generate.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
 import { expandContext } from "./diff/context.js";
 import { filterFiles } from "./diff/filter.js";
@@ -32,7 +37,7 @@ import {
 import { discoverSkills } from "./skills.js";
 import { extractTicketRefs } from "./tickets/extract.js";
 import { resolveTicketsWithStatus } from "./tickets/resolve.js";
-import { generateConventionalTitle } from "./title/generate.js";
+import { generateConventionalTitle, type GenerateTitleResult } from "./title/generate.js";
 import { isConventionalTitle } from "./title/parse.js";
 import { isCascadeEnabled, runTriage, splitByClassification } from "./triage/triage.js";
 import type {
@@ -344,47 +349,83 @@ async function resolveRiskPolicy(
   return risk;
 }
 
-async function renameTitle(platform: ReviewPlatform, patches: FilePatch[], metadata: PRMetadata) {
-  const { label, provider } = platform;
+function buildReviewMetadata(original: PRMetadata): PRMetadata {
+  if (!isBotGeneratedDescription(original.description)) {
+    return { ...original };
+  }
+  // exclude bot-written descriptions from review prompts and ticket extraction
+  // so generated prose cannot act as author intent on reruns
+  return { ...original, description: "" };
+}
+
+async function draftTitle(
+  platform: ReviewPlatform,
+  patches: FilePatch[],
+  originalMetadata: PRMetadata,
+): Promise<GenerateTitleResult | null> {
+  if (!platform.renameTitleToConventional || isConventionalTitle(originalMetadata.title)) {
+    return null;
+  }
   try {
-    if (isConventionalTitle(metadata.title)) return;
-    const result = await generateConventionalTitle(patches, metadata);
-    await provider.updatePRTitle(result.title);
+    return await generateConventionalTitle(patches, originalMetadata);
+  } catch (err) {
+    log.warn({ err }, `failed to rename ${platform.label} title, continuing with review`);
+    return null;
+  }
+}
+
+async function publishTitle(
+  platform: ReviewPlatform,
+  originalTitle: string,
+  result: GenerateTitleResult,
+): Promise<void> {
+  try {
+    await platform.provider.updatePRTitle(result.title);
     log.info(
       {
-        originalTitle: metadata.title,
+        originalTitle,
         newTitle: result.title,
         model: result.modelUsed,
         tokens: result.tokenCount,
       },
-      `renamed ${label} title to conventional commit format`,
+      `renamed ${platform.label} title to conventional commit format`,
     );
-    metadata.title = result.title;
   } catch (err) {
-    log.warn({ err }, `failed to rename ${label} title, continuing with review`);
+    log.warn({ err }, `failed to rename ${platform.label} title, continuing with review`);
   }
 }
 
-async function generateDescription(
+async function draftDescription(
   platform: ReviewPlatform,
   patches: FilePatch[],
-  metadata: PRMetadata,
+  originalMetadata: PRMetadata,
   incremental: boolean,
-) {
-  const { label, provider } = platform;
+): Promise<GenerateDescriptionResult | null> {
+  if (!platform.generateDescription || !shouldGenerateDescription(originalMetadata.description)) {
+    return null;
+  }
   try {
-    if (!shouldGenerateDescription(metadata.description)) return;
-    const result = await generatePRDescription(patches, metadata, metadata.description, {
+    return await generatePRDescription(patches, originalMetadata, originalMetadata.description, {
       incremental,
     });
-    await provider.updatePRDescription(result.markdown);
-    metadata.description = result.markdown;
+  } catch (err) {
+    log.warn({ err }, `failed to generate ${platform.label} description, continuing with review`);
+    return null;
+  }
+}
+
+async function publishDescription(
+  platform: ReviewPlatform,
+  result: GenerateDescriptionResult,
+): Promise<void> {
+  try {
+    await platform.provider.updatePRDescription(result.markdown);
     log.info(
       { model: result.modelUsed, tokens: result.tokenCount },
-      `generated ${label} description`,
+      `generated ${platform.label} description`,
     );
   } catch (err) {
-    log.warn({ err }, `failed to generate ${label} description, continuing with review`);
+    log.warn({ err }, `failed to generate ${platform.label} description, continuing with review`);
   }
 }
 
@@ -445,38 +486,46 @@ async function postInlineFindings(
 export async function runPrReview(platform: ReviewPlatform): Promise<number> {
   const { label, provider, incremental } = platform;
 
-  const metadata = await provider.getPRMetadata();
+  const rawMetadata = await provider.getPRMetadata();
+  const originalMetadata: PRMetadata = Object.freeze({ ...rawMetadata });
+  const reviewMetadata: PRMetadata = Object.freeze(buildReviewMetadata(originalMetadata));
   log.info(
-    { prId: metadata.id, source: metadata.sourceBranch, target: metadata.targetBranch },
+    {
+      prId: originalMetadata.id,
+      source: originalMetadata.sourceBranch,
+      target: originalMetadata.targetBranch,
+    },
     `reviewing ${label}`,
   );
 
   const checkout = await resolveRepoCheckout({
     repoPath: platform.workspacePath,
-    headSha: metadata.headSha,
+    headSha: originalMetadata.headSha,
     fetchAuthHeader: platform.fetchAuthHeader,
   });
   const gitHistory = checkout
-    ? await GitHistory.resolve(checkout.repoPath, metadata.targetBranch)
+    ? await GitHistory.resolve(checkout.repoPath, originalMetadata.targetBranch)
     : null;
   const fetchSourceFile = (path: string) =>
-    checkout ? checkout.readFile(path) : provider.getFileContent(path, metadata.sourceBranch);
+    checkout
+      ? checkout.readFile(path)
+      : provider.getFileContent(path, originalMetadata.sourceBranch);
 
   const conventionFile = await fetchConventionFile(
     (path, ref) => provider.getFileContent(path, ref),
-    metadata.targetBranch,
+    originalMetadata.targetBranch,
   );
   const config: ReviewConfig = {
     ...platform.config,
     ...(conventionFile && { conventionFile }),
   };
-  const repoConfig = await fetchRepoConfig(strictReader(provider), metadata.targetBranch);
-  const risk = await resolveRiskPolicy(platform, metadata, config, repoConfig);
+  const repoConfig = await fetchRepoConfig(strictReader(provider), originalMetadata.targetBranch);
+  const risk = await resolveRiskPolicy(platform, originalMetadata, config, repoConfig);
   const authorRisk = await readAuthorRiskLabel(provider, risk);
 
   // read the marker and prior context before deleting old bot comments, which hold them
   const { lastReviewed, current } = await incremental.readState(
-    metadata,
+    originalMetadata,
     platform.incrementalReview,
   );
   let priorContext: PriorReviewContext | null = null;
@@ -508,7 +557,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
 
   const { scope, patches: rawPatches } = await resolveReviewScope(
     platform,
-    metadata,
+    originalMetadata,
     lastReviewed,
     current,
     priorContext,
@@ -548,14 +597,21 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
-  if (platform.renameTitleToConventional) {
-    await renameTitle(platform, reviewable, metadata);
+  const titleDraft = await draftTitle(platform, reviewable, originalMetadata);
+  if (titleDraft) {
+    await publishTitle(platform, originalMetadata.title, titleDraft);
   }
-  if (platform.generateDescription) {
-    await generateDescription(platform, reviewable, metadata, incrementalUsed);
+  const descriptionDraft = await draftDescription(
+    platform,
+    reviewable,
+    originalMetadata,
+    incrementalUsed,
+  );
+  if (descriptionDraft) {
+    await publishDescription(platform, descriptionDraft);
   }
 
-  const { tickets, status: ticketResolution } = await resolveTickets(platform, metadata);
+  const { tickets, status: ticketResolution } = await resolveTickets(platform, reviewMetadata);
 
   const languageSummary = summarizeLanguages(reviewable);
   const mcpServers = await loadMcpServerConfigsFromEnv();
@@ -573,18 +629,18 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
     log.info({ findingCount: openGrepResult.findings.length }, "opengrep pre-scan complete");
   }
 
-  const skills = await discoverSkills(provider, metadata.targetBranch, repoConfig?.skills);
+  const skills = await discoverSkills(provider, originalMetadata.targetBranch, repoConfig?.skills);
 
   let review = await runTriagedReview({
     patches: reviewable,
     config,
-    metadata,
+    metadata: reviewMetadata,
     tickets: tickets.length > 0 ? tickets : undefined,
     fetchSourceFile,
     options: {
       ...(skills && { skills }),
       provider,
-      sourceRef: metadata.sourceBranch,
+      sourceRef: originalMetadata.sourceBranch,
       checkout: checkout ?? undefined,
       ...(gitHistory && { gitHistory }),
       languageSummary,
@@ -597,7 +653,7 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
 
   // only a whole-PR review sees every file side by side; a delta would hide the other copies
   if (scope.mode === "full" && isDesignPassEnabled()) {
-    review = await applyDesignPass(review, reviewable, metadata, platform.maxTokens);
+    review = await applyDesignPass(review, reviewable, reviewMetadata, platform.maxTokens);
   }
   review.reviewScope = scope;
   review.openGrepStats = {

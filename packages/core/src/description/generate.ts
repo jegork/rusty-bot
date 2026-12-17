@@ -25,10 +25,14 @@ const PLACEHOLDER_PATTERNS = [
   /^(no\s+description|update|fix|changes?)\s*\.?$/i,
 ];
 
+export function isBotGeneratedDescription(description: string): boolean {
+  return description.includes(DESCRIPTION_MARKER);
+}
+
 export function shouldGenerateDescription(currentDescription: string): boolean {
   const trimmed = currentDescription.trim();
   if (trimmed.length === 0) return true;
-  if (trimmed.includes(DESCRIPTION_MARKER)) return true;
+  if (isBotGeneratedDescription(trimmed)) return true;
   if (trimmed.length < 20 && PLACEHOLDER_PATTERNS.some((p) => p.test(trimmed))) return true;
   return false;
 }

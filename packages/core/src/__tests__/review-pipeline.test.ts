@@ -330,7 +330,7 @@ describe("runPrReview incremental state", () => {
 });
 
 describe("runPrReview title and description", () => {
-  it("renames a non-conventional title and reviews under the new one", async () => {
+  it("renames a non-conventional title while reviewing under the original title", async () => {
     mocks.generateConventionalTitle.mockResolvedValue({
       title: "fix: new",
       modelUsed: "m",
@@ -343,7 +343,7 @@ describe("runPrReview title and description", () => {
     await runPrReview(makePlatform(provider, { renameTitleToConventional: true }));
 
     expect(provider.updatePRTitle).toHaveBeenCalledWith("fix: new");
-    expect(mocks.runMultiCallReview.mock.calls[0][2].title).toBe("fix: new");
+    expect(mocks.runMultiCallReview.mock.calls[0][2].title).toBe("stuff");
   });
 
   it("leaves a conventional title alone and continues when renaming throws", async () => {
@@ -380,6 +380,127 @@ describe("runPrReview title and description", () => {
     await expect(runPrReview(makePlatform(failing, { generateDescription: true }))).resolves.toBe(
       0,
     );
+  });
+
+  it("keeps generated #123 out of ticket extraction and the review prompt on the same run", async () => {
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nTouches diagram #123",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const buildTicketProviders = vi.fn(() => new Map());
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true, buildTicketProviders }));
+
+    expect(provider.updatePRDescription).toHaveBeenCalledWith(
+      "<!-- rusty-bot-description -->\n\n## Summary\nTouches diagram #123",
+    );
+    expect(buildTicketProviders).toHaveBeenCalledWith([]);
+    expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe("");
+  });
+
+  it.each([true, false])(
+    "excludes marked bot descriptions from review prompts and ticket extraction on reruns (generateDescription=%s)",
+    async (generateDescription) => {
+      const botBody = "<!-- rusty-bot-description -->\n\n## Summary\nDiagram #123";
+      mocks.generatePRDescription.mockResolvedValueOnce({
+        markdown: "<!-- rusty-bot-description -->\n\n## Summary\nUpdated #456",
+        modelUsed: "m",
+        tokenCount: 1,
+      });
+      const buildTicketProviders = vi.fn(() => new Map());
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({
+          ...METADATA,
+          description: botBody,
+          sourceBranch: "feature/789-branch-ticket",
+        }),
+      });
+
+      await runPrReview(
+        makePlatform(provider, {
+          generateDescription,
+          getLinkedTicketIds: vi.fn().mockResolvedValue(["999"]),
+          buildTicketProviders,
+        }),
+      );
+
+      // branch ticket (789) and provider-linked ticket (999) survive; generated #123 is excluded
+      const refs = buildTicketProviders.mock.calls[0] as unknown as [{ id: string }[]];
+      expect(refs[0].map((r) => r.id).sort()).toEqual(["789", "999"]);
+      expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe("");
+
+      if (generateDescription) {
+        expect(mocks.generatePRDescription).toHaveBeenCalledWith(
+          [PATCH],
+          expect.objectContaining({ description: botBody }),
+          botBody,
+          expect.objectContaining({ incremental: false }),
+        );
+        expect(provider.updatePRDescription).toHaveBeenCalled();
+      } else {
+        expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("preserves ordinary human descriptions for review prompts and ticket extraction", async () => {
+    const humanBody = "Fixes #42 — real author intent";
+    const buildTicketProviders = vi.fn(() => new Map());
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: humanBody }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true, buildTicketProviders }));
+
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    const refs = buildTicketProviders.mock.calls[0] as unknown as [{ id: string }[]];
+    expect(refs[0].map((r) => r.id)).toEqual(["42"]);
+    expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe(humanBody);
+  });
+
+  it("passes the original unmodified metadata snapshot to both title and description writers", async () => {
+    mocks.generateConventionalTitle.mockResolvedValueOnce({
+      title: "feat: rewritten title",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nGenerated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "WIP",
+      }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        renameTitleToConventional: true,
+        generateDescription: true,
+      }),
+    );
+
+    expect(mocks.generateConventionalTitle.mock.calls[0][1]).toMatchObject({
+      title: "rough title",
+      description: "WIP",
+    });
+    expect(mocks.generatePRDescription.mock.calls[0][1]).toMatchObject({
+      title: "rough title",
+      description: "WIP",
+    });
+    expect(mocks.generatePRDescription.mock.calls[0][2]).toBe("WIP");
+    expect(mocks.runMultiCallReview.mock.calls[0][2]).toMatchObject({
+      title: "rough title",
+      description: "WIP",
+    });
   });
 });
 

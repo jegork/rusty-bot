@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { z } from "zod";
 import { PRDescriptionOutputSchema } from "../description/schema.js";
-import { shouldGenerateDescription, formatDescription } from "../description/generate.js";
+import {
+  shouldGenerateDescription,
+  isBotGeneratedDescription,
+  formatDescription,
+} from "../description/generate.js";
 import { buildDescriptionUserMessage } from "../description/prompt.js";
 import type { PRMetadata } from "../types.js";
 
@@ -76,6 +80,19 @@ describe("PRDescriptionOutputSchema", () => {
     const jsonSchema = z.toJSONSchema(PRDescriptionOutputSchema) as JsonSchemaObject;
     const violations = collectViolations(jsonSchema);
     expect(violations, violations.join("\n")).toEqual([]);
+  });
+});
+
+describe("isBotGeneratedDescription", () => {
+  it("detects the bot description marker", () => {
+    expect(
+      isBotGeneratedDescription("<!-- rusty-bot-description -->\n\n## Summary\nGenerated text."),
+    ).toBe(true);
+  });
+
+  it("returns false for empty or human-written descriptions", () => {
+    expect(isBotGeneratedDescription("")).toBe(false);
+    expect(isBotGeneratedDescription("Fixes #42 — human description")).toBe(false);
   });
 });
 

@@ -1,8 +1,13 @@
 import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
+import { STRUCTURED_OUTPUT_VALIDATION_ERROR_ID } from "./agent/generate.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
-import { withRequestBudget } from "./agent/request-budget.js";
+import {
+  DEFAULT_MODEL_CONCURRENCY,
+  getActiveRequestBudget,
+  withRequestBudget,
+} from "./agent/request-budget.js";
 import {
   compareRiskLevels,
   deriveRiskLevel,
@@ -352,33 +357,108 @@ async function resolveRiskPolicy(
 
 const TITLE_GENERATION_TIMEOUT_MS = 30_000;
 const DESCRIPTION_GENERATION_TIMEOUT_MS = 60_000;
-const MAX_OPTIONAL_ERROR_MESSAGE_LENGTH = 500;
-const SECRET_AUTH_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi;
-const SECRET_QUERY_RE = /([?&](?:api[_-]?key|token|access_token|secret|key|auth)=)[^&\s]+/gi;
 
-function sanitizeOptionalError(err: unknown): Record<string, unknown> {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const redacted = rawMessage
-    .replace(SECRET_AUTH_RE, "$1 [redacted]")
-    .replace(SECRET_QUERY_RE, "$1[redacted]");
-  const error =
-    redacted.length > MAX_OPTIONAL_ERROR_MESSAGE_LENGTH
-      ? `${redacted.slice(0, MAX_OPTIONAL_ERROR_MESSAGE_LENGTH)}…`
-      : redacted;
-  if (err instanceof Error) {
-    const statusCode =
-      "statusCode" in err && typeof err.statusCode === "number" ? err.statusCode : undefined;
-    return {
-      errorName: err.name,
-      error,
-      ...(statusCode !== undefined && { statusCode }),
-    };
+type OptionalOperation =
+  "title-draft" | "title-publish" | "description-draft" | "description-publish";
+
+type OptionalErrorCategory = "timeout" | "aborted" | "validation" | "http" | "network" | "unknown";
+
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+const TIMEOUT_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function readNumericStatus(err: unknown): number | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const record = err as { statusCode?: unknown; status?: unknown };
+  for (const candidate of [record.statusCode, record.status]) {
+    if (
+      typeof candidate === "number" &&
+      Number.isInteger(candidate) &&
+      candidate >= 100 &&
+      candidate <= 599
+    ) {
+      return candidate;
+    }
   }
-  return { error };
+  return undefined;
+}
+
+function classifyOptionalError(
+  err: unknown,
+  statusCode: number | undefined,
+): OptionalErrorCategory {
+  if (typeof err === "object" && err !== null) {
+    const record = err as { name?: unknown; code?: unknown; id?: unknown };
+    const name = typeof record.name === "string" ? record.name : "";
+    const code = typeof record.code === "string" ? record.code : "";
+    if (name === "TimeoutError" || TIMEOUT_ERROR_CODES.has(code)) return "timeout";
+    if (name === "AbortError") return "aborted";
+    if (
+      name === "ZodError" ||
+      name === "AI_NoObjectGeneratedError" ||
+      name === "AI_NoOutputGeneratedError" ||
+      record.id === STRUCTURED_OUTPUT_VALIDATION_ERROR_ID
+    ) {
+      return "validation";
+    }
+    if (statusCode !== undefined) return "http";
+    if (NETWORK_ERROR_CODES.has(code)) return "network";
+  }
+  return "unknown";
+}
+
+// never copy upstream error messages or thrown strings into optional warnings:
+// platform SDKs embed raw response bodies (including private repo content) in Error.message
+function summarizeOptionalFailure(
+  operation: OptionalOperation,
+  err: unknown,
+): { operation: OptionalOperation; category: OptionalErrorCategory; statusCode?: number } {
+  const statusCode = readNumericStatus(err);
+  const category = classifyOptionalError(err, statusCode);
+  return {
+    operation,
+    category,
+    ...(statusCode !== undefined && { statusCode }),
+  };
 }
 
 function isSignalAborted(signal: AbortSignal): boolean {
   return signal.aborted;
+}
+
+function waitForGateOrAbort(gate: Promise<unknown>, abortSignal: AbortSignal): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (isSignalAborted(abortSignal)) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => resolve(false);
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+    gate.then(
+      () => {
+        abortSignal.removeEventListener("abort", onAbort);
+        resolve(!isSignalAborted(abortSignal));
+      },
+      () => {
+        abortSignal.removeEventListener("abort", onAbort);
+        resolve(false);
+      },
+    );
+  });
 }
 
 function createDeadlineSignal(
@@ -429,11 +509,24 @@ async function draftTitle(
   }
   const { signal, cleanup } = createDeadlineSignal(parentSignal, TITLE_GENERATION_TIMEOUT_MS);
   try {
-    return await generateConventionalTitle(patches, originalMetadata, { abortSignal: signal });
+    const result = await generateConventionalTitle(patches, originalMetadata, {
+      abortSignal: signal,
+    });
+    // discard late successful drafts if the child deadline or parent aborted in flight
+    if (isSignalAborted(signal)) {
+      if (!isSignalAborted(parentSignal)) {
+        log.warn(
+          summarizeOptionalFailure("title-draft", signal.reason),
+          `failed to rename ${platform.label} title, continuing with review`,
+        );
+      }
+      return null;
+    }
+    return result;
   } catch (err) {
     if (!isSignalAborted(parentSignal)) {
       log.warn(
-        sanitizeOptionalError(err),
+        summarizeOptionalFailure("title-draft", err),
         `failed to rename ${platform.label} title, continuing with review`,
       );
     }
@@ -461,7 +554,7 @@ async function publishTitle(
     );
   } catch (err) {
     log.warn(
-      sanitizeOptionalError(err),
+      summarizeOptionalFailure("title-publish", err),
       `failed to rename ${platform.label} title, continuing with review`,
     );
   }
@@ -483,14 +576,29 @@ async function draftDescription(
   }
   const { signal, cleanup } = createDeadlineSignal(parentSignal, DESCRIPTION_GENERATION_TIMEOUT_MS);
   try {
-    return await generatePRDescription(patches, originalMetadata, originalMetadata.description, {
-      incremental,
-      abortSignal: signal,
-    });
+    const result = await generatePRDescription(
+      patches,
+      originalMetadata,
+      originalMetadata.description,
+      {
+        incremental,
+        abortSignal: signal,
+      },
+    );
+    if (isSignalAborted(signal)) {
+      if (!isSignalAborted(parentSignal)) {
+        log.warn(
+          summarizeOptionalFailure("description-draft", signal.reason),
+          `failed to generate ${platform.label} description, continuing with review`,
+        );
+      }
+      return null;
+    }
+    return result;
   } catch (err) {
     if (!isSignalAborted(parentSignal)) {
       log.warn(
-        sanitizeOptionalError(err),
+        summarizeOptionalFailure("description-draft", err),
         `failed to generate ${platform.label} description, continuing with review`,
       );
     }
@@ -512,7 +620,7 @@ async function publishDescription(
     );
   } catch (err) {
     log.warn(
-      sanitizeOptionalError(err),
+      summarizeOptionalFailure("description-publish", err),
       `failed to generate ${platform.label} description, continuing with review`,
     );
   }
@@ -691,13 +799,16 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   }
 
   const optionalAbort = new AbortController();
-  const optionalWrites = { allowed: true };
-  const canWriteOptional = (): boolean =>
-    optionalWrites.allowed && !isSignalAborted(optionalAbort.signal);
+  const deferOptionalModelWork =
+    (getActiveRequestBudget()?.capacity ?? DEFAULT_MODEL_CONCURRENCY) === 1;
+  let releaseDeferredOptional!: () => void;
+  const requiredModelWorkDone = new Promise<void>((resolve) => {
+    releaseDeferredOptional = resolve;
+  });
 
   const languageSummary = summarizeLanguages(reviewable);
 
-  // start independent review inputs and eligible title drafting concurrently
+  // start independent review inputs concurrently
   const ticketsPromise = resolveTickets(platform, reviewMetadata);
   const mcpServersPromise = loadMcpServerConfigsFromEnv();
   const openGrepPromise = runOpenGrep(extractChangedFilePaths(reviewable), {
@@ -705,35 +816,27 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   });
   const skillsPromise = discoverSkills(provider, originalMetadata.targetBranch, repoConfig?.skills);
 
-  const titleDraftPromise = draftTitle(
-    platform,
-    reviewable,
-    originalMetadata,
-    optionalAbort.signal,
-  );
+  // at concurrency 1, defer optional model calls until required review model calls finish
+  // so a slow optional draft cannot consume the review pass timeout waiting on the sole slot
+  const titleEligible =
+    platform.renameTitleToConventional && !isConventionalTitle(originalMetadata.title);
+  const titleDraftPromise: Promise<GenerateTitleResult | null> = !titleEligible
+    ? Promise.resolve(null)
+    : deferOptionalModelWork
+      ? waitForGateOrAbort(requiredModelWorkDone, optionalAbort.signal).then((shouldStart) =>
+          shouldStart
+            ? draftTitle(platform, reviewable, originalMetadata, optionalAbort.signal)
+            : null,
+        )
+      : draftTitle(platform, reviewable, originalMetadata, optionalAbort.signal);
 
-  // start description drafting once tickets resolve without waiting on scan or skills
+  // start description drafting once tickets resolve (or after required model work at concurrency 1),
+  // without waiting on scan or skills
   const descriptionEligible =
     platform.generateDescription && shouldGenerateDescription(originalMetadata.description);
+  const descriptionGate = deferOptionalModelWork ? requiredModelWorkDone : ticketsPromise;
   const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionEligible
-    ? new Promise<boolean>((resolve) => {
-        if (isSignalAborted(optionalAbort.signal)) {
-          resolve(false);
-          return;
-        }
-        const onAbort = () => resolve(false);
-        optionalAbort.signal.addEventListener("abort", onAbort, { once: true });
-        ticketsPromise.then(
-          () => {
-            optionalAbort.signal.removeEventListener("abort", onAbort);
-            resolve(canWriteOptional());
-          },
-          () => {
-            optionalAbort.signal.removeEventListener("abort", onAbort);
-            resolve(false);
-          },
-        );
-      }).then((shouldStart) =>
+    ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
         shouldStart
           ? draftDescription(
               platform,
@@ -749,11 +852,11 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   // serialize optional PR writes (title then body) independently of review publication
   const optionalWorkPromise: Promise<void> = (async () => {
     const titleDraft = await titleDraftPromise;
-    if (titleDraft && canWriteOptional()) {
+    if (titleDraft && !isSignalAborted(optionalAbort.signal)) {
       await publishTitle(platform, originalMetadata.title, titleDraft);
     }
     const descriptionDraft = await descriptionDraftPromise;
-    if (descriptionDraft && canWriteOptional()) {
+    if (descriptionDraft && !isSignalAborted(optionalAbort.signal)) {
       await publishDescription(platform, descriptionDraft);
     }
   })();
@@ -798,6 +901,8 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     if (scope.mode === "full" && isDesignPassEnabled()) {
       review = await applyDesignPass(review, reviewable, reviewMetadata, platform.maxTokens);
     }
+    // all required model calls have finished; unblock concurrency-1 optional drafts
+    releaseDeferredOptional();
     review.reviewScope = scope;
     review.openGrepStats = {
       available: openGrepResult.available,
@@ -873,11 +978,19 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     }
     return 0;
   } catch (err) {
-    optionalWrites.allowed = false;
     optionalAbort.abort(err);
     throw err;
   } finally {
-    // join started optional work before returning to the CLI without masking review errors
-    await Promise.allSettled([titleDraftPromise, descriptionDraftPromise, optionalWorkPromise]);
+    // join all started required inputs and optional work before returning to the CLI
+    // without masking the original exception
+    await Promise.allSettled([
+      ticketsPromise,
+      mcpServersPromise,
+      openGrepPromise,
+      skillsPromise,
+      titleDraftPromise,
+      descriptionDraftPromise,
+      optionalWorkPromise,
+    ]);
   }
 }

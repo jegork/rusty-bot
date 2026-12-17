@@ -1056,6 +1056,143 @@ describe("AzureDevOpsProvider", () => {
     });
   });
 
+  describe("getDiffAtIteration", () => {
+    const ITERATIONS = [
+      { id: 1, sourceRefCommit: { commitId: "c1" }, commonRefCommit: { commitId: "base1" } },
+      { id: 2, sourceRefCommit: { commitId: "c2" }, commonRefCommit: { commitId: "base2" } },
+    ];
+
+    function routeFetch(iterations: unknown[]) {
+      fetchSpy.mockImplementation((url: string) => {
+        if (/\/iterations\/\d+\/changes/.test(url)) {
+          return mockFetchResponse({
+            changeEntries: [
+              { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
+            ],
+          });
+        }
+        if (url.includes("/iterations?")) return mockFetchResponse({ value: iterations });
+        if (url.includes("/items?")) {
+          return mockFileContentResponse(
+            url.includes("base") || url.includes("main") ? "old\n" : "new\n",
+          );
+        }
+        return mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        });
+      });
+    }
+
+    const urls = () => fetchSpy.mock.calls.map((c) => c[0] as string);
+    const itemUrls = () => urls().filter((u) => u.includes("/items?"));
+
+    it("reads the captured iteration at its source commit, not the latest one or the branch", async () => {
+      routeFetch(ITERATIONS);
+
+      const patches = await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+
+      expect(patches.map((p) => p.path)).toEqual(["src/a.ts"]);
+      expect(urls().some((u) => u.includes("/iterations/1/changes"))).toBe(true);
+      expect(urls().some((u) => u.includes("/iterations/2/changes"))).toBe(false);
+      const newSide = itemUrls().find((u) => u.includes("version=c1"));
+      expect(newSide).toContain("versionDescriptor.versionType=commit");
+      expect(itemUrls().some((u) => u.includes("version=feature"))).toBe(false);
+      expect(itemUrls().some((u) => u.includes("version=base1"))).toBe(true);
+    });
+
+    it("pins a plain getDiff to the latest iteration's source commit", async () => {
+      routeFetch(ITERATIONS);
+
+      await provider.getDiff();
+
+      expect(urls().some((u) => u.includes("/iterations/2/changes"))).toBe(true);
+      expect(
+        itemUrls().some((u) => u.includes("version=c2") && u.includes("versionType=commit")),
+      ).toBe(true);
+      expect(itemUrls().some((u) => u.includes("version=feature"))).toBe(false);
+    });
+
+    it("fails closed when the iteration's source commit is not the captured head", async () => {
+      routeFetch(ITERATIONS);
+
+      await expect(
+        provider.getDiffAtIteration({ iterationId: "2", headSha: "c1" }),
+      ).rejects.toThrow(/iteration 2 .*c2.* captured head c1/);
+      expect(itemUrls()).toEqual([]);
+    });
+
+    it("fails closed when a known head cannot be associated with the iteration", async () => {
+      routeFetch([{ id: 1, commonRefCommit: { commitId: "base1" } }]);
+
+      await expect(
+        provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" }),
+      ).rejects.toThrow(/no source commit/);
+      expect(itemUrls()).toEqual([]);
+    });
+
+    it("fails closed when the captured iteration is gone", async () => {
+      routeFetch(ITERATIONS);
+
+      await expect(provider.getDiffAtIteration({ iterationId: "9" })).rejects.toThrow(
+        /iteration 9/,
+      );
+    });
+
+    it("keeps the branch read when no head sha was ever available", async () => {
+      routeFetch([{ id: 1, commonRefCommit: { commitId: "base1" } }]);
+
+      await provider.getDiffAtIteration({ iterationId: "1" });
+
+      expect(
+        itemUrls().some((u) => u.includes("version=feature") && u.includes("versionType=branch")),
+      ).toBe(true);
+    });
+  });
+
+  describe("getDiffSinceIteration at the captured iteration", () => {
+    const ITERATIONS = [
+      { id: 5, sourceRefCommit: { commitId: "sha5" } },
+      { id: 7, sourceRefCommit: { commitId: "sha7" } },
+      { id: 9, sourceRefCommit: { commitId: "sha9" } },
+    ];
+
+    it("diffs up to the captured iteration even when a newer one exists", async () => {
+      fetchSpy.mockImplementation((url: string) => {
+        if (url.includes("/changes")) {
+          return mockFetchResponse({
+            changeEntries: [
+              { changeType: "edit", item: { path: "/src/foo.ts", gitObjectType: "blob" } },
+            ],
+          });
+        }
+        if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+        return mockFileContentResponse(url.includes("sha7") ? "a\nb2\n" : "a\nb\n");
+      });
+
+      const patches = await provider.getDiffSinceIteration("5", "7");
+
+      expect(patches).toHaveLength(1);
+      const calls = fetchSpy.mock.calls.map((c) => c[0] as string);
+      expect(calls.some((u) => u.includes("/iterations/7/changes?$compareTo=5"))).toBe(true);
+      expect(calls.some((u) => u.includes("sha9") || u.includes("/iterations/9/"))).toBe(false);
+    });
+
+    it("is empty when the captured iteration is the reviewed one, whatever is latest", async () => {
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value: ITERATIONS }));
+
+      await expect(provider.getDiffSinceIteration("7", "7")).resolves.toEqual([]);
+    });
+
+    it("cannot compute a delta to a captured iteration that is gone", async () => {
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value: ITERATIONS }));
+
+      await expect(provider.getDiffSinceIteration("5", "11")).resolves.toBeNull();
+    });
+  });
+
   describe("targetMergedSinceIteration", () => {
     function iterations(value: unknown[]) {
       fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value }));

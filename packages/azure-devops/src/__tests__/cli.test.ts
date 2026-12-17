@@ -128,6 +128,43 @@ describe("buildPlatform", () => {
       expect(incremental.marker("7")).toEqual({ lastReviewedIteration: "7" });
     });
 
+    it("diffs only up to the captured iteration", async () => {
+      const getDiffSinceIteration = vi.fn().mockResolvedValue([]);
+      useProvider({ getDiffSinceIteration });
+
+      await platform().incremental.getDiffSince("6", "7");
+
+      expect(getDiffSinceIteration).toHaveBeenCalledWith("6", "7");
+    });
+
+    it("reads the full diff at the captured iteration and head", async () => {
+      const getDiffAtIteration = vi.fn().mockResolvedValue([]);
+      useProvider({ getDiffAtIteration });
+      const { incremental } = platform();
+
+      await incremental.getFullDiff?.("7", { ...METADATA, headSha: "abc" });
+      await incremental.getFullDiff?.(null, METADATA);
+
+      expect(getDiffAtIteration).toHaveBeenNthCalledWith(1, { iterationId: "7", headSha: "abc" });
+      expect(getDiffAtIteration).toHaveBeenNthCalledWith(2, {});
+    });
+
+    it("is still current only while the captured iteration is the latest", async () => {
+      const getLatestIterationId = vi
+        .fn()
+        .mockResolvedValueOnce("7")
+        .mockResolvedValueOnce("8")
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("api down"));
+      useProvider({ getLatestIterationId });
+      const { incremental } = platform();
+
+      await expect(incremental.isStillCurrent?.("7")).resolves.toBe(true);
+      await expect(incremental.isStillCurrent?.("7")).resolves.toBe(false);
+      await expect(incremental.isStillCurrent?.("7")).resolves.toBe(false);
+      await expect(incremental.isStillCurrent?.("7")).rejects.toThrow("api down");
+    });
+
     it("checks for a target merge between the two iterations", async () => {
       const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
       useProvider({ targetMergedSinceIteration });

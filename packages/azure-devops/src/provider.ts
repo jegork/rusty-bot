@@ -292,7 +292,11 @@ export class AzureDevOpsProvider implements GitProvider {
     return before && after ? before !== after : null;
   }
 
-  async getDiffSinceIteration(sinceIterationId: string): Promise<FilePatch[] | null> {
+  /** the delta up to `currentIterationId` when given (the one captured with the marker), else the latest */
+  async getDiffSinceIteration(
+    sinceIterationId: string,
+    currentIterationId?: string,
+  ): Promise<FilePatch[] | null> {
     const sinceId = parseInt(sinceIterationId, 10);
     if (Number.isNaN(sinceId)) return null;
 
@@ -304,8 +308,10 @@ export class AzureDevOpsProvider implements GitProvider {
       if (iterations.value.length === 0) return null;
 
       const sinceIteration = iterations.value.find((it) => it.id === sinceId);
-      const latestIteration = iterations.value[iterations.value.length - 1];
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard against schema changes
+      const latestIteration =
+        currentIterationId === undefined
+          ? iterations.value[iterations.value.length - 1]
+          : iterations.value.find((it) => String(it.id) === currentIterationId);
       if (!sinceIteration || !latestIteration) return null;
       if (sinceIteration.id === latestIteration.id) return [];
 
@@ -365,6 +371,16 @@ export class AzureDevOpsProvider implements GitProvider {
   }
 
   async getDiff(): Promise<FilePatch[]> {
+    return this.getDiffAtIteration({});
+  }
+
+  /**
+   * the whole PR at one iteration (the latest when no id is given), its new side read at that
+   * iteration's source commit rather than the moving branch. when the run captured a head sha
+   * the iteration must carry that commit, or this throws instead of mixing revisions; the
+   * branch read survives only for an iteration without a commit when no sha was ever known.
+   */
+  async getDiffAtIteration(pin: { iterationId?: string; headSha?: string }): Promise<FilePatch[]> {
     this.fileLineCache.clear();
 
     const pr = await this.request(
@@ -380,10 +396,30 @@ export class AzureDevOpsProvider implements GitProvider {
       AdoIterationsSchema,
     );
 
-    if (iterations.value.length === 0) return [];
-    const lastIteration = iterations.value[iterations.value.length - 1];
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard against schema changes
-    if (!lastIteration) return [];
+    if (iterations.value.length === 0 && pin.iterationId === undefined) return [];
+    const lastIteration =
+      pin.iterationId === undefined
+        ? iterations.value[iterations.value.length - 1]
+        : iterations.value.find((it) => String(it.id) === pin.iterationId);
+    if (!lastIteration) {
+      if (pin.iterationId === undefined) return [];
+      throw new Error(`iteration ${pin.iterationId} is no longer on the pull request`);
+    }
+    const sourceCommit = lastIteration.sourceRefCommit?.commitId;
+    if (pin.headSha && !sourceCommit) {
+      throw new Error(
+        `iteration ${lastIteration.id} has no source commit to match the captured head ${pin.headSha}`,
+      );
+    }
+    if (pin.headSha && sourceCommit !== pin.headSha) {
+      throw new Error(
+        `iteration ${lastIteration.id} is at ${sourceCommit} rather than the captured head ${pin.headSha}`,
+      );
+    }
+    const readNew = (path: string) =>
+      sourceCommit
+        ? this.getFileContentByCommit(path, sourceCommit)
+        : this.getFileContentByVersion(path, sourceRef);
     // the old side is the merge base, not the target tip: once the target moves
     // on, its tip would show the target's newer commits as this PR's deletions
     const mergeBase = lastIteration.commonRefCommit?.commitId;
@@ -416,7 +452,7 @@ export class AzureDevOpsProvider implements GitProvider {
 
       try {
         const [newContent, oldContent] = await Promise.all([
-          this.getFileContentByVersion(filePath, sourceRef),
+          readNew(filePath),
           isAdd ? Promise.resolve(null) : readOld(oldPath),
         ]);
 

@@ -97,10 +97,20 @@ export function iterationIncremental(provider: AzureDevOpsProvider): Incremental
         return { lastReviewed: null, current: null };
       }
     },
-    getDiffSince: (lastReviewed) => provider.getDiffSinceIteration(lastReviewed),
+    // the delta stops at the iteration captured with the marker, not whatever is latest now
+    getDiffSince: (lastReviewed, current) =>
+      current
+        ? provider.getDiffSinceIteration(lastReviewed, current)
+        : provider.getDiffSinceIteration(lastReviewed),
     marker: (current) => ({ lastReviewedIteration: current }),
     targetMergedSince: (lastReviewed, current) =>
       provider.targetMergedSinceIteration(lastReviewed, current),
+    getFullDiff: (current, metadata) =>
+      provider.getDiffAtIteration({
+        ...(current && { iterationId: current }),
+        ...(metadata.headSha && { headSha: metadata.headSha }),
+      }),
+    isStillCurrent: async (current) => (await provider.getLatestIterationId()) === current,
   };
 }
 

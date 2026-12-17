@@ -165,6 +165,129 @@ describe("ToolCache search unavailability", () => {
   });
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeGraph() {
+  return {
+    dir: "/tmp/graph",
+    explore: vi.fn<(query: string) => Promise<string | null>>(),
+    node: vi.fn<(symbol: string) => Promise<string | null>>(),
+    dispose: vi.fn(async () => undefined),
+  };
+}
+
+describe("ToolCache in-flight reads", () => {
+  it("shares one pending file read between callers that arrive before it settles", async () => {
+    const pending = deferred<string | null>();
+    const getFileContent = vi.fn(() => pending.promise);
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    const first = cache.getFileContent("a.ts");
+    const second = cache.getFileContent("a.ts");
+    expect(second).toBe(first);
+    expect(getFileContent).toHaveBeenCalledTimes(1);
+
+    pending.resolve("body");
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { content: "body" },
+      { content: "body" },
+    ]);
+  });
+
+  it("retries a file read after a rejection instead of replaying it", async () => {
+    const getFileContent = vi
+      .fn<(path: string, ref: string) => Promise<string | null>>()
+      .mockRejectedValueOnce(new Error("502"))
+      .mockResolvedValueOnce("body");
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    await expect(cache.getFileContent("a.ts")).rejects.toThrow("502");
+    await expect(cache.getFileContent("a.ts")).resolves.toEqual({ content: "body" });
+    await expect(cache.getFileContent("a.ts")).resolves.toEqual({ content: "body" });
+    expect(getFileContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects every caller of a failed shared read and keeps a later replacement", async () => {
+    const failing = deferred<string | null>();
+    const getFileContent = vi
+      .fn<(path: string, ref: string) => Promise<string | null>>()
+      .mockReturnValueOnce(failing.promise)
+      .mockResolvedValueOnce("fresh");
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    const first = cache.getFileContent("a.ts");
+    const second = cache.getFileContent("a.ts");
+    failing.reject(new Error("timeout"));
+    await expect(first).rejects.toThrow("timeout");
+    await expect(second).rejects.toThrow("timeout");
+
+    const retry = cache.getFileContent("a.ts");
+    await expect(retry).resolves.toEqual({ content: "fresh" });
+    expect(cache.getFileContent("a.ts")).toBe(retry);
+    expect(getFileContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a resolved null rather than reading a missing file again", async () => {
+    const getFileContent = vi.fn(async () => null);
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    await cache.getFileContent("gone.ts");
+    await expect(cache.getFileContent("gone.ts")).resolves.toEqual({ content: null });
+    expect(getFileContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares pending graph queries and evicts failed ones for exploreCode and findSymbol", async () => {
+    const graph = makeGraph();
+    const explore = deferred<string | null>();
+    graph.explore.mockReturnValueOnce(explore.promise).mockResolvedValueOnce("explored");
+    graph.node.mockRejectedValueOnce(new Error("killed")).mockResolvedValueOnce("symbol");
+    const cache = new ToolCache(providerCodeSource(makeProvider() as any, "main"));
+
+    const a = cache.exploreCode(graph, "q");
+    const b = cache.exploreCode(graph, "q");
+    expect(b).toBe(a);
+    explore.reject(new Error("codegraph crashed"));
+    await expect(a).rejects.toThrow("codegraph crashed");
+    await expect(cache.exploreCode(graph, "q")).resolves.toEqual({ content: "explored" });
+    expect(graph.explore).toHaveBeenCalledTimes(2);
+
+    const [x, y] = [cache.findSymbol(graph, "Foo"), cache.findSymbol(graph, "Foo")];
+    expect(y).toBe(x);
+    await expect(x).rejects.toThrow("killed");
+    await expect(cache.findSymbol(graph, "Foo")).resolves.toEqual({ content: "symbol" });
+    expect(graph.node).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the search cooldown and rate-limit eviction alongside file retries", async () => {
+    const searchCode = vi
+      .fn()
+      .mockRejectedValueOnce(new SearchUnavailableError("rate_limited", 60_000));
+    const getFileContent = vi.fn(async () => "body");
+    const cache = new ToolCache(providerCodeSource({ searchCode, getFileContent } as any, "main"));
+
+    await expect(cache.searchCode("q")).rejects.toThrow(SearchUnavailableError);
+    await expect(cache.searchCode("q")).rejects.toThrow(SearchUnavailableError);
+    expect(searchCode).toHaveBeenCalledTimes(1);
+    await expect(cache.getFileContent("a.ts")).resolves.toEqual({ content: "body" });
+  });
+
+  it("caches a target-branch skill read apart from a same-path source read", async () => {
+    const getFileContent = vi.fn(async () => "source body");
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    await expect(cache.loadSkillFile("a.md", async () => "skill body")).resolves.toBe("skill body");
+    await expect(cache.getFileContent("a.md")).resolves.toEqual({ content: "source body" });
+  });
+});
+
 describe("ToolCache over a checkout source", () => {
   const dirs: string[] = [];
 

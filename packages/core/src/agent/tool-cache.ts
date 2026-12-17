@@ -78,19 +78,11 @@ export class ToolCache {
   }
 
   getFileContent(path: string) {
-    const existing = this.fileCache.get(path);
-    if (existing) return existing;
-    const p = this.source.getFileContent(path).then((content) => ({ content }));
-    this.fileCache.set(path, p);
-    return p;
+    return shareRead(this.fileCache, path, () => this.source.getFileContent(path));
   }
 
   exploreCode(graph: CodeGraphIndex, query: string) {
-    const existing = this.exploreCache.get(query);
-    if (existing) return existing;
-    const p = graph.explore(query).then((content) => ({ content }));
-    this.exploreCache.set(query, p);
-    return p;
+    return shareRead(this.exploreCache, query, () => graph.explore(query));
   }
 
   /** skill files come from the target branch, not this cache's source, so the caller supplies the read */
@@ -103,10 +95,27 @@ export class ToolCache {
   }
 
   findSymbol(graph: CodeGraphIndex, name: string) {
-    const existing = this.symbolCache.get(name);
-    if (existing) return existing;
-    const p = graph.node(name).then((content) => ({ content }));
-    this.symbolCache.set(name, p);
-    return p;
+    return shareRead(this.symbolCache, name, () => graph.node(name));
   }
+}
+
+// one in-flight read per key, shared by every caller and never cancelled by any
+// one of them; a resolved null is kept, a rejection is evicted so a retry can succeed
+function shareRead(
+  cache: Map<string, Promise<{ content: string | null }>>,
+  key: string,
+  read: () => Promise<string | null>,
+): Promise<{ content: string | null }> {
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const p: Promise<{ content: string | null }> = read().then(
+    (content) => ({ content }),
+    (err: unknown) => {
+      // a later caller may already have replaced this entry with a fresh read
+      if (cache.get(key) === p) cache.delete(key);
+      throw err;
+    },
+  );
+  cache.set(key, p);
+  return p;
 }

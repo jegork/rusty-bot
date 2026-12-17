@@ -25,10 +25,15 @@ const PLACEHOLDER_PATTERNS = [
   /^(no\s+description|update|fix|changes?)\s*\.?$/i,
 ];
 
+export function isBotGeneratedDescription(description: string): boolean {
+  const firstLine = description.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return firstLine === DESCRIPTION_MARKER;
+}
+
 export function shouldGenerateDescription(currentDescription: string): boolean {
   const trimmed = currentDescription.trim();
   if (trimmed.length === 0) return true;
-  if (trimmed.includes(DESCRIPTION_MARKER)) return true;
+  if (isBotGeneratedDescription(trimmed)) return true;
   if (trimmed.length < 20 && PLACEHOLDER_PATTERNS.some((p) => p.test(trimmed))) return true;
   return false;
 }
@@ -111,6 +116,7 @@ export interface GeneratePRDescriptionOptions {
    * skips the <details>"Original description" wrap on output. Only meaningful
    * when an existingDescription is provided. */
   incremental?: boolean;
+  abortSignal?: AbortSignal;
 }
 
 export async function generatePRDescription(
@@ -136,6 +142,8 @@ export async function generatePRDescription(
     prompt: userMessage,
     schema: PRDescriptionOutputSchema,
     settings: modelSettings,
+    priority: "optional",
+    ...(options?.abortSignal && { abortSignal: options.abortSignal }),
   });
 
   const parsed = response.object;

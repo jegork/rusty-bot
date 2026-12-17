@@ -16,6 +16,7 @@ import {
   type ModelSettings,
 } from "./model.js";
 import type { CachedSystemMessage } from "./prompts.js";
+import { applyRequestBudget, type RequestPriority } from "./request-budget.js";
 
 export const STRUCTURED_OUTPUT_VALIDATION_ERROR_ID = "STRUCTURED_OUTPUT_SCHEMA_VALIDATION_FAILED";
 
@@ -31,6 +32,8 @@ export interface StructuredCall<T> {
   prepareStep?: PrepareStepFunction;
   onStepFinish?: (step: unknown) => void;
   abortSignal?: AbortSignal;
+  /** defaults to "review" */
+  priority?: RequestPriority;
 }
 
 type GenerateTextResult = Awaited<ReturnType<typeof generateText>>;
@@ -97,7 +100,7 @@ function toProseResult(r: GenerateTextResult): ProseResult {
 
 function baseCall(call: Omit<StructuredCall<unknown>, "schema">, system: CachedSystemMessage[]) {
   return {
-    model: resolveModel(call.modelConfig),
+    model: applyRequestBudget(resolveModel(call.modelConfig), call.priority ?? "review"),
     system,
     prompt: call.prompt,
     providerOptions: resolveProviderOptions(call.modelConfig),

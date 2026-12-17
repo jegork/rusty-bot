@@ -1,9 +1,9 @@
 ---
 title: PR title rewriting
-description: Automatically rewrite non-conventional PR titles into Conventional Commits format before the review runs.
+description: Automatically rewrite non-conventional PR titles into Conventional Commits format alongside the review.
 ---
 
-Off by default. When enabled, Rusty Bot rewrites the PR title into [Conventional Commits](https://www.conventionalcommits.org/) format (`type(scope)?!?: subject`) before the review runs — useful when squash-merging into a repo that derives changelog or release notes from PR titles.
+Off by default. When enabled, Rusty Bot rewrites the PR title into [Conventional Commits](https://www.conventionalcommits.org/) format (`type(scope)?!?: subject`) concurrently alongside the review (deferred until required model calls finish when `RUSTY_MODEL_CONCURRENCY=1`) — useful when squash-merging into a repo that derives changelog or release notes from PR titles.
 
 ## Enabling it
 
@@ -13,10 +13,10 @@ RUSTY_RENAME_TITLE_TO_CONVENTIONAL=true
 
 ## How it works
 
-1. Before the review starts, the bot inspects the current PR title
+1. At the start of the run, the bot snapshots and inspects the current PR title
 2. If the title already matches the Conventional Commits regex (`type(scope)?!?: subject`), it is left untouched
 3. Otherwise, a dedicated agent picks a `type` (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`), an optional `scope`, a cleaned subject line, and a breaking-change flag based on the diff and metadata
-4. The new title is written back to the PR via the platform API and used for the rest of the run
+4. The new title is written back to the PR via the platform API independently of review publication, while the review continues using the original PR title captured at the start of the run (on later runs, the incoming title is retained as-is since titles have no bot marker)
 
 ## Length handling
 

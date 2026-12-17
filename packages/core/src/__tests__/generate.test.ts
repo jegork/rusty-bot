@@ -11,9 +11,11 @@ vi.mock("ai", async (importOriginal) => {
   return { ...actual, generateText };
 });
 
+const resolveModelMock = vi.fn<() => unknown>(() => ({ modelId: "fake" }));
+
 vi.mock("../agent/model.js", async (importOriginal) => {
   const actual = await importOriginal<typeof ModelModule>();
-  return { ...actual, resolveModel: vi.fn(() => ({ modelId: "fake" })) };
+  return { ...actual, resolveModel: resolveModelMock };
 });
 
 const { NoObjectGeneratedError, NoOutputGeneratedError } = await import("ai");
@@ -23,6 +25,9 @@ const {
   extractJsonObject,
   STRUCTURED_OUTPUT_VALIDATION_ERROR_ID,
 } = await import("../agent/generate.js");
+const { withRequestBudget } = await import("../agent/request-budget.js");
+const { generateConventionalTitle } = await import("../title/generate.js");
+const { generatePRDescription } = await import("../description/generate.js");
 
 const schema = z.object({ verdict: z.enum(["keep", "drop"]), score: z.number() });
 
@@ -57,6 +62,8 @@ function lastCall(): Record<string, unknown> {
 
 beforeEach(() => {
   generateText.mockReset();
+  resolveModelMock.mockReset();
+  resolveModelMock.mockReturnValue({ modelId: "fake" });
   vi.unstubAllEnvs();
 });
 
@@ -384,5 +391,256 @@ describe("extractJsonObject", () => {
 
   it("spans from the first opening to the last closing brace", () => {
     expect(extractJsonObject('a {"x":{"y":1}} b')).toEqual({ x: { y: 1 } });
+  });
+});
+
+describe("request budget gating in baseCall", () => {
+  function deferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function nextTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  it("passes the resolved model unchanged outside a request budget", async () => {
+    const rawModel = { modelId: "direct" };
+    resolveModelMock.mockReturnValueOnce(rawModel);
+    generateText.mockResolvedValueOnce(fakeResult({ text: "ok" }));
+
+    await generateProse({
+      modelConfig: nativeConfig,
+      system: "sys",
+      prompt: "p",
+      settings: {},
+    });
+
+    expect(lastCall().model).toBe(rawModel);
+  });
+
+  it("bounds generateStructured (native and injected) and generateProse through SDK middleware", async () => {
+    const gates = [deferred(), deferred(), deferred()];
+    const milestones = [deferred(), deferred(), deferred()];
+    const started: string[] = [];
+    let inFlight = 0;
+    let peak = 0;
+
+    function makeModel(
+      label: string,
+      gate: { promise: Promise<void> },
+      onStart: { resolve: () => void },
+    ) {
+      return {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: label,
+        supportedUrls: {},
+        doGenerate: vi.fn(async () => {
+          started.push(label);
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          onStart.resolve();
+          try {
+            await gate.promise;
+            return { label };
+          } finally {
+            inFlight -= 1;
+          }
+        }),
+        doStream: vi.fn(),
+      };
+    }
+
+    resolveModelMock
+      .mockReturnValueOnce(makeModel("native-structured", gates[0], milestones[0]))
+      .mockReturnValueOnce(makeModel("injected-structured", gates[1], milestones[1]))
+      .mockReturnValueOnce(makeModel("prose", gates[2], milestones[2]));
+
+    generateText.mockImplementation(
+      async (args: {
+        model: { doGenerate: (params: { abortSignal?: AbortSignal }) => Promise<unknown> };
+        abortSignal?: AbortSignal;
+        output?: unknown;
+      }) => {
+        await args.model.doGenerate({ abortSignal: args.abortSignal });
+        if (args.output) {
+          return fakeResult({ output: { verdict: "keep", score: 1 } });
+        }
+        return fakeResult({ text: '{"verdict":"keep","score":2}' });
+      },
+    );
+
+    await withRequestBudget(
+      async () => {
+        const pNative = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "p1",
+          schema,
+          settings: {},
+        });
+        const pInjected = generateStructured({
+          modelConfig: injectedConfig,
+          system: "s",
+          prompt: "p2",
+          schema,
+          settings: {},
+          priority: "optional",
+        });
+        const pProse = generateProse({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "p3",
+          settings: {},
+          priority: "review",
+        });
+
+        await milestones[0].promise;
+        await nextTurn();
+        expect(started).toEqual(["native-structured"]);
+        expect(peak).toBe(1);
+
+        // releasing the first slot dispatches queued review (prose) before queued optional (injected)
+        gates[0].resolve();
+        await milestones[2].promise;
+        await nextTurn();
+        expect(started).toEqual(["native-structured", "prose"]);
+
+        gates[2].resolve();
+        await milestones[1].promise;
+        expect(started).toEqual(["native-structured", "prose", "injected-structured"]);
+
+        gates[1].resolve();
+        const [rNative, rInjected, rProse] = await Promise.all([pNative, pInjected, pProse]);
+        expect(rNative.object).toEqual({ verdict: "keep", score: 1 });
+        expect(rInjected.object).toEqual({ verdict: "keep", score: 2 });
+        expect(rProse.text).toBe('{"verdict":"keep","score":2}');
+        expect(peak).toBe(1);
+      },
+      { concurrency: 1 },
+    );
+  });
+
+  it("routes title and description generation through the optional lane and forwards abortSignal", async () => {
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const hold = deferred();
+    const activeStarted = deferred();
+    const order: string[] = [];
+
+    function makeModel(
+      label: string,
+      gate?: { promise: Promise<void> },
+      onStart?: { resolve: () => void },
+    ) {
+      return {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: label,
+        supportedUrls: {},
+        doGenerate: vi.fn(async () => {
+          order.push(label);
+          onStart?.resolve();
+          if (gate) await gate.promise;
+          return { label };
+        }),
+        doStream: vi.fn(),
+      };
+    }
+
+    const patch = {
+      path: "src/a.ts",
+      hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, content: "+x" }],
+      additions: 1,
+      deletions: 0,
+      isBinary: false,
+    };
+    const meta = {
+      id: "1",
+      title: "rough title",
+      description: "",
+      author: "dev",
+      sourceBranch: "feat/x",
+      targetBranch: "main",
+      url: "https://example.test/pr/1",
+    };
+
+    const titleAbort = new AbortController();
+    const descAbort = new AbortController();
+    const seenSignals: (AbortSignal | undefined)[] = [];
+
+    resolveModelMock
+      .mockReturnValueOnce(makeModel("active-review", hold, activeStarted))
+      .mockReturnValueOnce(makeModel("title"))
+      .mockReturnValueOnce(makeModel("description"))
+      .mockReturnValueOnce(makeModel("queued-review"));
+
+    generateText.mockImplementation(
+      async (args: {
+        model: {
+          modelId?: string;
+          doGenerate: (params: { abortSignal?: AbortSignal }) => Promise<unknown>;
+        };
+        abortSignal?: AbortSignal;
+      }) => {
+        seenSignals.push(args.abortSignal);
+        await args.model.doGenerate({ abortSignal: args.abortSignal });
+        if (args.model.modelId === "title") {
+          return fakeResult({
+            output: { type: "feat", scope: null, subject: "add x", isBreaking: false },
+          });
+        }
+        if (args.model.modelId === "description") {
+          return fakeResult({
+            output: {
+              summary: "Adds x.",
+              fileChanges: [],
+              breakingChanges: [],
+              migrationNotes: null,
+            },
+          });
+        }
+        return fakeResult({ output: { verdict: "keep", score: 1 } });
+      },
+    );
+
+    await withRequestBudget(
+      async () => {
+        const pHold = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "hold",
+          schema,
+          settings: {},
+        });
+        const pTitle = generateConventionalTitle([patch], meta, { abortSignal: titleAbort.signal });
+        const pDesc = generatePRDescription([patch], meta, "", { abortSignal: descAbort.signal });
+        const pReview = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "review",
+          schema,
+          settings: {},
+        });
+
+        await activeStarted.promise;
+        await nextTurn();
+        expect(order).toEqual(["active-review"]);
+
+        hold.resolve();
+        await Promise.all([pHold, pTitle, pDesc, pReview]);
+
+        // queued review runs ahead of optional title and description calls
+        expect(order).toEqual(["active-review", "queued-review", "title", "description"]);
+        expect(seenSignals[1]).toBe(titleAbort.signal);
+        expect(seenSignals[2]).toBe(descAbort.signal);
+      },
+      { concurrency: 1 },
+    );
   });
 });

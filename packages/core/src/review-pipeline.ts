@@ -2,6 +2,7 @@ import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
+import { withRequestBudget } from "./agent/request-budget.js";
 import {
   compareRiskLevels,
   deriveRiskLevel,
@@ -484,6 +485,10 @@ async function postInlineFindings(
 
 /** reviews one PR end to end and returns the process exit code. */
 export async function runPrReview(platform: ReviewPlatform): Promise<number> {
+  return withRequestBudget(() => runPrReviewWithBudget(platform));
+}
+
+async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> {
   const { label, provider, incremental } = platform;
 
   const rawMetadata = await provider.getPRMetadata();

@@ -38,6 +38,7 @@ export async function generateConventionalTitle(
     prompt: userMessage,
     schema: ConventionalTitleOutputSchema,
     settings: modelSettings,
+    priority: "optional",
   });
 
   const parsed = response.object;

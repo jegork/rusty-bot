@@ -11,9 +11,11 @@ vi.mock("ai", async (importOriginal) => {
   return { ...actual, generateText };
 });
 
+const resolveModelMock = vi.fn<() => unknown>(() => ({ modelId: "fake" }));
+
 vi.mock("../agent/model.js", async (importOriginal) => {
   const actual = await importOriginal<typeof ModelModule>();
-  return { ...actual, resolveModel: vi.fn(() => ({ modelId: "fake" })) };
+  return { ...actual, resolveModel: resolveModelMock };
 });
 
 const { NoObjectGeneratedError, NoOutputGeneratedError } = await import("ai");
@@ -23,6 +25,7 @@ const {
   extractJsonObject,
   STRUCTURED_OUTPUT_VALIDATION_ERROR_ID,
 } = await import("../agent/generate.js");
+const { withRequestBudget } = await import("../agent/request-budget.js");
 
 const schema = z.object({ verdict: z.enum(["keep", "drop"]), score: z.number() });
 
@@ -57,6 +60,8 @@ function lastCall(): Record<string, unknown> {
 
 beforeEach(() => {
   generateText.mockReset();
+  resolveModelMock.mockReset();
+  resolveModelMock.mockReturnValue({ modelId: "fake" });
   vi.unstubAllEnvs();
 });
 
@@ -384,5 +389,133 @@ describe("extractJsonObject", () => {
 
   it("spans from the first opening to the last closing brace", () => {
     expect(extractJsonObject('a {"x":{"y":1}} b')).toEqual({ x: { y: 1 } });
+  });
+});
+
+describe("request budget gating in baseCall", () => {
+  function deferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function flushMicrotasks(turns = 4) {
+    for (let i = 0; i < turns; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  it("passes the resolved model unchanged outside a request budget", async () => {
+    const rawModel = { modelId: "direct" };
+    resolveModelMock.mockReturnValueOnce(rawModel);
+    generateText.mockResolvedValueOnce(fakeResult({ text: "ok" }));
+
+    await generateProse({
+      modelConfig: nativeConfig,
+      system: "sys",
+      prompt: "p",
+      settings: {},
+    });
+
+    expect(lastCall().model).toBe(rawModel);
+  });
+
+  it("bounds generateStructured (native and injected) and generateProse through SDK middleware", async () => {
+    const gates = [deferred(), deferred(), deferred()];
+    const started: string[] = [];
+    let inFlight = 0;
+    let peak = 0;
+
+    function makeModel(label: string, gate: { promise: Promise<void> }) {
+      return {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: label,
+        supportedUrls: {},
+        doGenerate: vi.fn(async () => {
+          started.push(label);
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          try {
+            await gate.promise;
+            return { label };
+          } finally {
+            inFlight -= 1;
+          }
+        }),
+        doStream: vi.fn(),
+      };
+    }
+
+    resolveModelMock
+      .mockReturnValueOnce(makeModel("native-structured", gates[0]))
+      .mockReturnValueOnce(makeModel("injected-structured", gates[1]))
+      .mockReturnValueOnce(makeModel("prose", gates[2]));
+
+    generateText.mockImplementation(
+      async (args: {
+        model: { doGenerate: (params: { abortSignal?: AbortSignal }) => Promise<unknown> };
+        abortSignal?: AbortSignal;
+        output?: unknown;
+      }) => {
+        await args.model.doGenerate({ abortSignal: args.abortSignal });
+        if (args.output) {
+          return fakeResult({ output: { verdict: "keep", score: 1 } });
+        }
+        return fakeResult({ text: '{"verdict":"keep","score":2}' });
+      },
+    );
+
+    await withRequestBudget(
+      async () => {
+        const pNative = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "p1",
+          schema,
+          settings: {},
+        });
+        const pInjected = generateStructured({
+          modelConfig: injectedConfig,
+          system: "s",
+          prompt: "p2",
+          schema,
+          settings: {},
+          priority: "optional",
+        });
+        const pProse = generateProse({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "p3",
+          settings: {},
+          priority: "review",
+        });
+
+        await flushMicrotasks();
+        expect(started).toEqual(["native-structured"]);
+        expect(peak).toBe(1);
+
+        // releasing the first slot dispatches queued review (prose) before queued optional (injected)
+        gates[0].resolve();
+        await flushMicrotasks();
+        expect(started).toEqual(["native-structured", "prose"]);
+
+        gates[2].resolve();
+        await flushMicrotasks();
+        expect(started).toEqual(["native-structured", "prose", "injected-structured"]);
+
+        gates[1].resolve();
+        const [rNative, rInjected, rProse] = await Promise.all([pNative, pInjected, pProse]);
+        expect(rNative.object).toEqual({ verdict: "keep", score: 1 });
+        expect(rInjected.object).toEqual({ verdict: "keep", score: 2 });
+        expect(rProse.text).toBe('{"verdict":"keep","score":2}');
+        expect(peak).toBe(1);
+      },
+      { concurrency: 1 },
+    );
   });
 });

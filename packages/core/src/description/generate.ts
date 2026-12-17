@@ -140,6 +140,7 @@ export async function generatePRDescription(
     prompt: userMessage,
     schema: PRDescriptionOutputSchema,
     settings: modelSettings,
+    priority: "optional",
   });
 
   const parsed = response.object;

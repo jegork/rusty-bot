@@ -46,7 +46,8 @@ vi.mock("../repo/codegraph.js", () => ({ prepareCodeGraph: prepareCodeGraphMock 
 const { runMultiCallReview, runCascadeReview, filterObservationsForPrFiles, mergeResults } =
   await import("../agent/multi-call.js");
 const { runReview } = await import("../agent/review.js");
-const { ToolCache, providerCodeSource } = await import("../agent/tool-cache.js");
+const { ToolCache, checkoutCodeSource, providerCodeSource } =
+  await import("../agent/tool-cache.js");
 const runReviewMock = vi.mocked(runReview);
 
 function makePatch(path: string, contentSize: number): FilePatch {
@@ -1024,6 +1025,26 @@ describe("runCascadeReview", () => {
     expect(getFileContent.mock.calls.filter(([path]) => path === "src/token.ts")).toHaveLength(1);
     for (const call of getFileContent.mock.calls)
       expect(call).toEqual([call[0], "abc123", "commit"]);
+  });
+
+  it("reads graph-ranked context from a provided checkout-backed cache alone", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const files = new Map([
+      ["src/auth.ts", 'import { validateToken } from "./token";\nexport const a = validateToken;'],
+      ["src/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const readFile = vi.fn(async (path: string) => files.get(path) ?? null);
+    const exactCheckout = { approximate: false, grep: vi.fn(), readFile } as any;
+    const toolCache = new ToolCache(checkoutCodeSource(exactCheckout));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toContain("src/token.ts");
+    expect(deepCalls[0][4]?.checkout).toBeUndefined();
+    expect(readFile).toHaveBeenCalledWith("src/token.ts");
   });
 
   it("keeps a commit-pinned graph-ranked read for direct callers without a cache", async () => {

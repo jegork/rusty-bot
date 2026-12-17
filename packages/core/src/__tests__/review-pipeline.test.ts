@@ -472,6 +472,23 @@ describe("runPrReview title and description", () => {
     expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe(humanBody);
   });
 
+  it("neither excludes nor overwrites a human description that quotes the bot marker further down", async () => {
+    const humanQuotingMarker =
+      "Fixes #42 — handle marker parsing.\n\nExample marker:\n<!-- rusty-bot-description -->";
+    const buildTicketProviders = vi.fn(() => new Map());
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: humanQuotingMarker }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true, buildTicketProviders }));
+
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    const refs = buildTicketProviders.mock.calls[0] as unknown as [{ id: string }[]];
+    expect(refs[0].map((r) => r.id)).toEqual(["42"]);
+    expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe(humanQuotingMarker);
+  });
+
   it("passes the original unmodified metadata snapshot to both title and description writers", async () => {
     mocks.generateConventionalTitle.mockResolvedValueOnce({
       title: "feat: rewritten title",

@@ -84,19 +84,34 @@ describe("PRDescriptionOutputSchema", () => {
 });
 
 describe("isBotGeneratedDescription", () => {
-  it("detects the bot description marker", () => {
+  it("detects the bot description marker when it is its own first line", () => {
     expect(
       isBotGeneratedDescription("<!-- rusty-bot-description -->\n\n## Summary\nGenerated text."),
     ).toBe(true);
+    expect(
+      isBotGeneratedDescription("<!-- rusty-bot-description -->\r\n\r\n## Summary\r\nCRLF text."),
+    ).toBe(true);
+    expect(isBotGeneratedDescription("  <!-- rusty-bot-description -->  \n## Summary")).toBe(true);
   });
 
-  it("returns false for empty or human-written descriptions", () => {
+  it("returns false for empty or human-written descriptions, including ones quoting the marker", () => {
     expect(isBotGeneratedDescription("")).toBe(false);
     expect(isBotGeneratedDescription("Fixes #42 — human description")).toBe(false);
+    expect(
+      isBotGeneratedDescription("Fixes #42\n\nQuotes <!-- rusty-bot-description --> further down."),
+    ).toBe(false);
+    expect(
+      isBotGeneratedDescription("Fixes #42 — mentions <!-- rusty-bot-description --> inline"),
+    ).toBe(false);
   });
 });
 
 describe("shouldGenerateDescription", () => {
+  it("returns false for a human description quoting the bot marker further down", () => {
+    const humanQuotingMarker =
+      "Fixes #42\n\nDocument the <!-- rusty-bot-description --> HTML comment format.";
+    expect(shouldGenerateDescription(humanQuotingMarker)).toBe(false);
+  });
   it("returns true for empty string", () => {
     expect(shouldGenerateDescription("")).toBe(true);
   });

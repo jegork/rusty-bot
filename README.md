@@ -282,7 +282,7 @@ The CLI reads the same env vars as the other harnesses — `RUSTY_LLM_MODEL`, th
 | `RUSTY_LLM_MAX_STEPS` | cap on multi-step tool-using trajectories per review pass. The final allowed step is forced to `toolChoice: "none"` so the model has to emit text (and therefore structured output), which avoids tool-happy models — Anthropic in particular — terminating with `finishReason: "tool-calls"` and zero text. Unset, empty or invalid = 20. The cap is the only bound on the tool loop, so there is always one. | `20` |
 | `RUSTY_REVIEW_PASS_TIMEOUT_MS` | wall-clock budget in milliseconds for one review pass, including its retries. A pass that runs out of time is aborted and counts as failed, so consensus continues with the surviving passes. Unset, empty, non-numeric or below `1` = `480000` (8 minutes). | `480000` |
 | `RUSTY_REVIEW_DEADLINE_MS` | optional review-wide budget in milliseconds, measured from the start of the review. Every pass gets at most the time remaining; skim files whose pass hit the deadline are reported as not reviewed instead of being promoted to the deep tier. Unset or invalid = no deadline. | unset |
-| `RUSTY_MODEL_CONCURRENCY` | max concurrent in-flight LLM requests per review run (integers `1`–`32`; empty or invalid = `4`). When greater than `1`, one slot is reserved for review work so optional title and description generation never crowd out review calls; waiting review calls dispatch ahead of optional ones. | `4` |
+| `RUSTY_MODEL_CONCURRENCY` | max concurrent in-flight LLM requests per review run (integers `1`–`32`; empty or invalid = `4`). When greater than `1`, one slot is reserved for review work so optional title and description generation never crowd out review calls; waiting review calls dispatch ahead of optional ones. At `1`, optional title and description model calls are deferred until required review model work finishes so they cannot eat into the review timeout. | `4` |
 | `RUSTY_LLM_STRUCTURING_MODEL` | model id for a separate structuring pass (e.g. `azure-openai/gpt-5.4-mini`). When set, the review model writes freeform prose with tools available and no schema pressure, and a cheap structuring model translates the prose into the required JSON. Eliminates the entire class of "model terminates with tool-calls and zero text" failures since the review model is no longer on the schema-output path. Adds one cheap LLM call per review pass. | — |
 | `RUSTY_LLM_JSON_PROMPT_INJECTION` | comma-separated model IDs (or `prefix*` wildcards) to force-on prompt-injected JSON output, overriding the auto-detected default | — |
 | `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT` | comma-separated model IDs (or `prefix*` wildcards) to force-on native `json_schema` structured output, overriding the auto-detected default | — |
@@ -756,7 +756,7 @@ The HTTP timeouts above bound a single request, but a review pass is a multi-ste
 
 - `RUSTY_REVIEW_PASS_TIMEOUT_MS` (default `480000`) caps one review pass, retries included. When it expires the in-flight call is aborted and the pass fails like any other failed pass: consensus lowers its threshold to the surviving passes and the summary footer reports `(N failed)` and `degraded`.
 - `RUSTY_REVIEW_DEADLINE_MS` (default unset) caps the whole review. Set it a couple of minutes below your CI job's timeout so the review posts what it has instead of being killed. Passes started late only get the time that remains.
-- `RUSTY_MODEL_CONCURRENCY` (default `4`, integers `1`–`32`, invalid falls back to `4`) bounds concurrent in-flight LLM requests per review run. When above `1`, one slot stays reserved for review calls and waiting review calls dispatch ahead of optional title/description calls.
+- `RUSTY_MODEL_CONCURRENCY` (default `4`, integers `1`–`32`, invalid falls back to `4`) bounds concurrent in-flight LLM requests per review run. When above `1`, one slot stays reserved for review calls and waiting review calls dispatch ahead of optional title/description calls; at `1`, optional title/description drafting waits until required review model calls finish.
 
 An aborted request is still billed for the tokens it already generated.
 
@@ -971,12 +971,12 @@ RUSTY_GENERATE_DESCRIPTION=true
 **How it works:**
 
 1. At the start of the run, the bot snapshots the original PR metadata
-2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description, it drafts an update
+2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
 3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable)
-4. The description is updated on the PR via the platform API independently of review publication
-5. The review and ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions, provider-linked tickets, and source branch matching remain intact
+4. The description is updated on the PR via the platform API independently of review publication (after any title update)
+5. The review and description-based ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
 
-**Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched. Bot-generated descriptions (identified by an HTML marker) can be regenerated on subsequent runs and are excluded from review intent.
+**Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched, including human descriptions that quote the bot HTML marker further down. Bot-generated descriptions are identified only when the HTML marker appears as its own first line, so they can be regenerated on subsequent runs and excluded from review intent.
 
 ### Scope Creep Detection
 
@@ -999,7 +999,7 @@ Scope creep is informational only: it is not posted as inline comments, does not
 
 ### Conventional Commit Title Rewriting
 
-When a PR title does not already follow the [Conventional Commits](https://www.conventionalcommits.org/) spec (e.g. `feat: add login`, `fix(auth): handle expired tokens`), Rusty Bot can rewrite it into one before the review starts. Useful when squash-merging into a repo that derives changelog/release notes from PR titles.
+When a PR title does not already follow the [Conventional Commits](https://www.conventionalcommits.org/) spec (e.g. `feat: add login`, `fix(auth): handle expired tokens`), Rusty Bot can rewrite it concurrently alongside the review (deferred until required model calls finish when `RUSTY_MODEL_CONCURRENCY=1`). Useful when squash-merging into a repo that derives changelog/release notes from PR titles.
 
 Off by default. Enable via:
 
@@ -1009,10 +1009,10 @@ RUSTY_RENAME_TITLE_TO_CONVENTIONAL=true
 
 **How it works:**
 
-1. Before the review starts, the bot inspects the current PR title
+1. At the start of the run, the bot snapshots and inspects the current PR title
 2. If the title already matches the Conventional Commits regex (`type(scope)?!?: subject`), it is left untouched
 3. Otherwise, a dedicated agent picks a `type` (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`), an optional `scope`, a cleaned subject line, and a breaking-change flag based on the diff and metadata
-4. The new title is written back to the PR via the platform API, while the review continues using the original PR title captured at the start of the run (on later runs, the incoming title is retained as-is since titles have no bot marker)
+4. The new title is written back to the PR via the platform API independently of review publication, while the review continues using the original PR title captured at the start of the run (on later runs, the incoming title is retained as-is since titles have no bot marker)
 
 **Safety:** Already-conventional titles are never modified. The agent reuses wording from the original title and only adjusts the prefix, scope, and casing. The rewrite is wrapped in a try/catch — failures are logged and the review continues with the original title.
 

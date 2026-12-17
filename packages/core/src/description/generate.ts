@@ -26,7 +26,8 @@ const PLACEHOLDER_PATTERNS = [
 ];
 
 export function isBotGeneratedDescription(description: string): boolean {
-  return description.includes(DESCRIPTION_MARKER);
+  const firstLine = description.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return firstLine === DESCRIPTION_MARKER;
 }
 
 export function shouldGenerateDescription(currentDescription: string): boolean {

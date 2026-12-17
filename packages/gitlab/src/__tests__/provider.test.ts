@@ -338,6 +338,89 @@ describe("GitLabProvider", () => {
     });
   });
 
+  describe("checkRevisionUnchanged", () => {
+    const MR = {
+      iid: 42,
+      title: "t",
+      description: null,
+      source_branch: "feature",
+      target_branch: "main",
+      sha: "H1",
+      diff_refs: { base_sha: "B1", start_sha: "S1", head_sha: "H1" },
+    };
+    const CAPTURED = { headSha: "H1", targetBranch: "main" };
+    const finding: Finding = {
+      file: "src/a.ts",
+      line: 5,
+      endLine: null,
+      severity: "warning",
+      category: "bugs",
+      message: "be careful",
+      suggestedFix: null,
+    };
+
+    async function captured() {
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+      await provider.getPRMetadata();
+    }
+
+    it("reports no drift when head, target and diff refs are unchanged", async () => {
+      await captured();
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toBeNull();
+      expect(fetchSpy).toHaveBeenLastCalledWith(MR_BASE, expect.any(Object));
+    });
+
+    it("detects changed diff refs under the same head and keeps the captured anchors", async () => {
+      await captured();
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse({ ...MR, diff_refs: { base_sha: "B2", start_sha: "S2", head_sha: "H1" } }),
+      );
+
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(/diff refs changed/);
+
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "discussion-1" }));
+      await provider.postInlineComments([finding]);
+      const body = JSON.parse((fetchSpy.mock.calls[2]?.[1] as { body: string }).body) as {
+        position: Record<string, unknown>;
+      };
+      expect(body.position).toMatchObject({ base_sha: "B1", start_sha: "S1", head_sha: "H1" });
+    });
+
+    it("detects a retargeted MR under the same head", async () => {
+      await captured();
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ ...MR, target_branch: "release" }));
+
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(
+        /target changed from main to release/,
+      );
+    });
+
+    it("detects a moved or vanished head", async () => {
+      await captured();
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ ...MR, sha: "H2" }));
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(
+        /head moved from H1 to H2/,
+      );
+
+      const { sha: _omitted, ...withoutSha } = MR;
+      fetchSpy.mockResolvedValueOnce(jsonResponse(withoutSha));
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(
+        /head sha disappeared/,
+      );
+    });
+
+    it("detects diff refs that appeared after a capture without any", async () => {
+      const { diff_refs: _omitted, ...withoutRefs } = MR;
+      fetchSpy.mockResolvedValueOnce(jsonResponse(withoutRefs));
+      await provider.getPRMetadata();
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+
+      await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(/diff refs changed/);
+    });
+  });
+
   describe("postInlineComments", () => {
     it("posts a discussion with diff position when refs are cached", async () => {
       // first call: getPRMetadata to populate diff_refs

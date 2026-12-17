@@ -296,8 +296,20 @@ export interface DirectoryEntry {
 
 export type GitRefKind = "branch" | "commit";
 
+/** the revision a run captured from getPRMetadata and the diff it then read */
+export interface CapturedRevision {
+  headSha: string;
+  targetBranch: string;
+}
+
 export interface GitProvider {
   getDiff(): Promise<FilePatch[]>;
+  /**
+   * side-effect-free recheck of the captured revision after the diff was read: resolves a
+   * drift reason, or null when unchanged. must not update state later writes rely on, such
+   * as inline-comment anchors. without it the pipeline compares a fresh getPRMetadata.
+   */
+  checkRevisionUnchanged?(captured: CapturedRevision): Promise<string | null>;
   getPRMetadata(): Promise<PRMetadata>;
   getFileContent(path: string, ref: string, refKind?: GitRefKind): Promise<string | null>;
   searchCode(query: string): Promise<CodeSearchResult[]>;

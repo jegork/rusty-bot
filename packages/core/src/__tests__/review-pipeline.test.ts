@@ -1641,6 +1641,76 @@ describe("runPrReview head drift", () => {
     expectNoWrites(provider);
   });
 
+  it("never keeps an upstream error body in the stale-run error or the logs", async () => {
+    const SENTINEL = "SENTINEL-upstream-body-7f3a";
+    const metadata = { ...METADATA, title: "add stuff", description: "" };
+    const upstream = Object.assign(new Error(`GitLab API error 502: Bad Gateway - ${SENTINEL}`), {
+      status: 502,
+      body: SENTINEL,
+    });
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValueOnce(metadata).mockRejectedValue(upstream),
+    });
+
+    const err = (await runPrReview(draftingPlatform(provider)).catch((e: unknown) => e)) as Error;
+
+    expect(err.message).toMatch(/could not recheck the PR head/);
+    expect(err.cause).toBeUndefined();
+    expect(JSON.stringify({ message: err.message, stack: err.stack })).not.toContain(SENTINEL);
+    expect(JSON.stringify(Object.entries(err))).not.toContain(SENTINEL);
+    const logged = JSON.stringify(
+      [...mocks.logWarn.mock.calls, ...mocks.logInfo.mock.calls],
+      (_k, v: unknown) =>
+        v instanceof Error ? { message: v.message, stack: v.stack, cause: String(v.cause) } : v,
+    );
+    expect(logged).not.toContain(SENTINEL);
+    expectNoWrites(provider);
+  });
+
+  it("uses the provider's side-effect-free revision check instead of refetching metadata", async () => {
+    const metadata = { ...METADATA, title: "add stuff", description: "" };
+    const checkRevisionUnchanged = vi
+      .fn()
+      .mockResolvedValue("the MR diff refs changed (base, start or head)");
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue(metadata),
+      checkRevisionUnchanged,
+    });
+
+    await expect(runPrReview(draftingPlatform(provider))).rejects.toThrow(/diff refs changed/);
+
+    expect(checkRevisionUnchanged).toHaveBeenCalledWith({ headSha: HEAD, targetBranch: "main" });
+    expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+    expectNoWrites(provider);
+  });
+
+  it("redacts a failing provider revision check too", async () => {
+    const SENTINEL = "SENTINEL-gitlab-body-91c2";
+    const provider = makeProvider({
+      checkRevisionUnchanged: vi.fn().mockRejectedValue(new Error(SENTINEL)),
+    });
+
+    const err = (await runPrReview(makePlatform(provider)).catch((e: unknown) => e)) as Error;
+
+    expect(err.message).toMatch(/could not recheck the PR head/);
+    expect(`${err.message}${err.stack}${String(err.cause)}`).not.toContain(SENTINEL);
+    expectNoWrites(provider);
+  });
+
+  it("stops when the target branch changed under the same head", async () => {
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValueOnce({ ...METADATA })
+        .mockResolvedValue({ ...METADATA, targetBranch: "release" }),
+    });
+
+    await expect(runPrReview(makePlatform(provider))).rejects.toThrow(
+      /target changed from main to release/,
+    );
+    expectNoWrites(provider);
+  });
+
   it("rechecks a stable head after the full diff and before deleting comments", async () => {
     const order: string[] = [];
     const provider = makeProvider({

@@ -49,6 +49,7 @@ import { generateConventionalTitle, type GenerateTitleResult } from "./title/gen
 import { isConventionalTitle } from "./title/parse.js";
 import { isCascadeEnabled, runTriage, splitByClassification } from "./triage/triage.js";
 import type {
+  CapturedRevision,
   FilePatch,
   GitProvider,
   PostSummaryCommentOptions,
@@ -241,29 +242,38 @@ export class StaleRevisionError extends Error {
 }
 
 // detects drift between metadata capture and the full diff; not an atomic snapshot
-async function assertHeadUnchanged(provider: GitProvider, expected: string): Promise<void> {
-  let fresh: string | undefined;
+async function assertHeadUnchanged(provider: GitProvider, captured: PRMetadata): Promise<void> {
+  const expected = { headSha: captured.headSha ?? "", targetBranch: captured.targetBranch };
+  let reason: string | null;
   try {
-    fresh = (await provider.getPRMetadata()).headSha;
-  } catch (err) {
+    reason = provider.checkRevisionUnchanged
+      ? await provider.checkRevisionUnchanged(expected)
+      : describeMetadataDrift(expected, await provider.getPRMetadata());
+  } catch {
+    // the upstream error can carry a response body, so it is dropped, not attached as a cause
     throw new StaleRevisionError(
-      `could not recheck the PR head after reading the diff (expected ${expected}); ` +
-        "stopping instead of reviewing a possibly stale revision",
-      { cause: err },
-    );
-  }
-  if (!fresh) {
-    throw new StaleRevisionError(
-      `the PR head sha disappeared after reading the diff (expected ${expected}); ` +
+      `could not recheck the PR head after reading the diff (expected ${expected.headSha}); ` +
         "stopping instead of reviewing a possibly stale revision",
     );
   }
-  if (fresh !== expected) {
+  if (reason) {
     throw new StaleRevisionError(
-      `the PR head moved from ${expected} to ${fresh} while the diff was read; ` +
-        "stopping so a run for the new head can review it",
+      `${reason}; stopping so a run for the current revision can review it`,
     );
   }
+}
+
+function describeMetadataDrift(expected: CapturedRevision, fresh: PRMetadata): string | null {
+  if (!fresh.headSha) {
+    return `the PR head sha disappeared after reading the diff (expected ${expected.headSha})`;
+  }
+  if (fresh.headSha !== expected.headSha) {
+    return `the PR head moved from ${expected.headSha} to ${fresh.headSha} while the diff was read`;
+  }
+  if (fresh.targetBranch !== expected.targetBranch) {
+    return `the PR target changed from ${expected.targetBranch} to ${fresh.targetBranch} while the diff was read`;
+  }
+  return null;
 }
 
 /** everything that differs between one CI platform and another. */
@@ -798,7 +808,7 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   // with the pinned reads below; detect that before any remote write. pinned incremental
   // deltas and runs that never knew the head keep their existing handling
   if (scope.mode === "full" && originalMetadata.headSha) {
-    await assertHeadUnchanged(provider, originalMetadata.headSha);
+    await assertHeadUnchanged(provider, originalMetadata);
   }
 
   await provider.deleteExistingBotComments();

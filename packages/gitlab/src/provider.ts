@@ -203,6 +203,33 @@ export class GitLabProvider implements GitProvider {
     };
   }
 
+  /**
+   * rereads the MR without touching cachedDiffRefs, so inline anchors stay on the diff this
+   * run captured. a moved head, a retarget or new base/start/head refs all count as drift.
+   */
+  async checkRevisionUnchanged(captured: {
+    headSha: string;
+    targetBranch: string;
+  }): Promise<string | null> {
+    const data = await this.request(this.mrBase, GitLabMergeRequestSchema);
+    if (!data.sha) return `the MR head sha disappeared (expected ${captured.headSha})`;
+    if (data.sha !== captured.headSha) {
+      return `the MR head moved from ${captured.headSha} to ${data.sha}`;
+    }
+    if (data.target_branch !== captured.targetBranch) {
+      return `the MR target changed from ${captured.targetBranch} to ${data.target_branch}`;
+    }
+    const fresh = data.diff_refs;
+    const kept = this.cachedDiffRefs;
+    const freshComplete = Boolean(fresh?.base_sha && fresh.start_sha && fresh.head_sha);
+    const same = kept
+      ? fresh?.base_sha === kept.base_sha &&
+        fresh.start_sha === kept.start_sha &&
+        fresh.head_sha === kept.head_sha
+      : !freshComplete;
+    return same ? null : "the MR diff refs changed (base, start or head) since the diff was read";
+  }
+
   async getDiff(): Promise<FilePatch[]> {
     // /merge_requests/:iid/diffs (paginated, flat array). The deprecated
     // /changes endpoint is removed in API v5 — use this instead. unidiff=true

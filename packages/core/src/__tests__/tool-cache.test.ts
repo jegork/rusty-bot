@@ -3,12 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import {
-  MAX_RETAINED_FILE_CHARS,
-  ToolCache,
-  checkoutCodeSource,
-  providerCodeSource,
-} from "../agent/tool-cache.js";
+import { ToolCache, checkoutCodeSource, providerCodeSource } from "../agent/tool-cache.js";
 import { RepoCheckout } from "../repo/checkout.js";
 import { gitEnv } from "../repo/git-env.js";
 import { SearchUnavailableError } from "../agent/search-errors.js";
@@ -305,8 +300,65 @@ describe("ToolCache retained file bodies", () => {
     };
   }
 
-  it("caps retained bodies at 8 Mi UTF-16 code units", () => {
-    expect(MAX_RETAINED_FILE_CHARS).toBe(8 * MI);
+  it("retains exactly 8 Mi UTF-16 code units and lets go one unit past it", async () => {
+    // astral characters are two code units each, so the budget counts string.length, not characters
+    const bodies: Record<string, string> = { "astral.ts": "😀".repeat(4 * MI), "one.ts": "x" };
+    const getFileContent = vi.fn(async (path: string) => bodies[path] ?? null);
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    const astral = await cache.getFileContent("astral.ts");
+    expect(astral.content).toHaveLength(8 * MI);
+    await cache.getFileContent("astral.ts");
+    expect(getFileContent).toHaveBeenCalledTimes(1);
+
+    await expect(cache.getFileContent("one.ts")).resolves.toEqual({ content: "x" });
+    await cache.getFileContent("one.ts");
+    await cache.getFileContent("astral.ts");
+    expect(getFileContent.mock.calls.map(([path]) => path)).toEqual([
+      "astral.ts",
+      "one.ts",
+      "one.ts",
+    ]);
+  });
+
+  it("does not retain a single body one unit over the budget", async () => {
+    const getFileContent = vi.fn(async () => "😀".repeat(4 * MI) + "x");
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+
+    await expect(cache.getFileContent("big.ts")).resolves.toEqual({
+      content: "😀".repeat(4 * MI) + "x",
+    });
+    await cache.getFileContent("big.ts");
+    expect(getFileContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("caps completed skill bodies within the same allowance, apart from source reads", async () => {
+    const getFileContent = vi.fn(async () => "x".repeat(5 * MI));
+    const cache = new ToolCache(providerCodeSource({ getFileContent } as any, "main"));
+    const readSkill = vi.fn(async () => "s".repeat(4 * MI));
+
+    await cache.getFileContent("SKILL.md");
+    await expect(cache.loadSkillFile("SKILL.md", readSkill)).resolves.toHaveLength(4 * MI);
+    await cache.loadSkillFile("SKILL.md", readSkill);
+    expect(readSkill).toHaveBeenCalledTimes(2);
+
+    // the source read is still retained and never served from the skill map
+    await cache.getFileContent("SKILL.md");
+    expect(getFileContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains a skill body that fits and keeps resolved null skills", async () => {
+    const cache = new ToolCache(providerCodeSource(makeProvider() as any, "main"));
+    const readSkill = vi.fn(async () => "skill");
+    const readMissing = vi.fn(async () => null);
+
+    await cache.loadSkillFile("a.md", readSkill);
+    await cache.loadSkillFile("a.md", readSkill);
+    await cache.loadSkillFile("gone.md", readMissing);
+    await cache.loadSkillFile("gone.md", readMissing);
+
+    expect(readSkill).toHaveBeenCalledTimes(1);
+    expect(readMissing).toHaveBeenCalledTimes(1);
   });
 
   it("returns an entry that overflows the aggregate budget, then reads it again", async () => {

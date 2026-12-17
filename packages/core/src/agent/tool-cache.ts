@@ -4,8 +4,8 @@ import type { CodeSearchResult, GitProvider, GitRefKind } from "../types.js";
 import { SearchUnavailableError } from "./search-errors.js";
 
 const DEFAULT_SEARCH_COOLDOWN_MS = 60_000;
-/** completed file bodies one cache may retain, in UTF-16 code units (string.length) */
-export const MAX_RETAINED_FILE_CHARS = 8 * 1024 * 1024;
+// completed file and skill bodies one cache may retain, in UTF-16 code units (string.length)
+const MAX_RETAINED_FILE_CHARS = 8 * 1024 * 1024;
 
 // "pr-head" searches the PR's own code on disk; "remote" goes through the
 // platform API, whose search only indexes the default branch.
@@ -94,22 +94,23 @@ export class ToolCache {
     if (existing) return existing;
     const p = shareRead(this.fileCache, path, () => this.source.getFileContent(path));
     p.then(
-      ({ content }) => this.retainFileBody(path, p, content),
+      ({ content }) => this.retainBody(this.fileCache, path, p, content),
       () => undefined,
     );
     return p;
   }
 
   // every caller of the read still gets the whole body; only the cache lets go of it
-  private retainFileBody(
-    path: string,
-    p: Promise<{ content: string | null }>,
+  private retainBody<T>(
+    cache: Map<string, Promise<T>>,
+    key: string,
+    p: Promise<T>,
     content: string | null,
   ) {
-    if (this.fileCache.get(path) !== p) return;
+    if (cache.get(key) !== p) return;
     const size = content?.length ?? 0;
     if (this.retainedFileChars + size > MAX_RETAINED_FILE_CHARS) {
-      this.fileCache.delete(path);
+      cache.delete(key);
       return;
     }
     this.retainedFileChars += size;
@@ -125,6 +126,10 @@ export class ToolCache {
     if (existing) return existing;
     const p = read();
     this.skillCache.set(path, p);
+    p.then(
+      (content) => this.retainBody(this.skillCache, path, p, content),
+      () => undefined,
+    );
     return p;
   }
 

@@ -3,7 +3,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { ToolCache, checkoutCodeSource, providerCodeSource } from "../agent/tool-cache.js";
+import {
+  MAX_RETAINED_FILE_CHARS,
+  ToolCache,
+  checkoutCodeSource,
+  providerCodeSource,
+} from "../agent/tool-cache.js";
 import { RepoCheckout } from "../repo/checkout.js";
 import { gitEnv } from "../repo/git-env.js";
 import { SearchUnavailableError } from "../agent/search-errors.js";
@@ -285,6 +290,85 @@ describe("ToolCache in-flight reads", () => {
 
     await expect(cache.loadSkillFile("a.md", async () => "skill body")).resolves.toBe("skill body");
     await expect(cache.getFileContent("a.md")).resolves.toEqual({ content: "source body" });
+  });
+});
+
+describe("ToolCache retained file bodies", () => {
+  const MI = 1024 * 1024;
+
+  function sizedProvider(sizes: Record<string, number>) {
+    return {
+      searchCode: vi.fn(async () => []),
+      getFileContent: vi.fn(async (path: string) =>
+        path in sizes ? "x".repeat(sizes[path]) : null,
+      ),
+    };
+  }
+
+  it("caps retained bodies at 8 Mi UTF-16 code units", () => {
+    expect(MAX_RETAINED_FILE_CHARS).toBe(8 * MI);
+  });
+
+  it("returns an entry that overflows the aggregate budget, then reads it again", async () => {
+    const provider = sizedProvider({ "a.ts": 5 * MI, "b.ts": 4 * MI });
+    const cache = new ToolCache(providerCodeSource(provider as any, "main"));
+
+    await cache.getFileContent("a.ts");
+    const b = await cache.getFileContent("b.ts");
+    expect(b.content).toHaveLength(4 * MI);
+
+    await cache.getFileContent("b.ts");
+    await cache.getFileContent("a.ts");
+    expect(provider.getFileContent.mock.calls.map(([path]) => path)).toEqual([
+      "a.ts",
+      "b.ts",
+      "b.ts",
+    ]);
+  });
+
+  it("returns one oversized body in full without spending the budget on it", async () => {
+    const provider = sizedProvider({ "huge.ts": 9 * MI, "big.ts": 7 * MI });
+    const cache = new ToolCache(providerCodeSource(provider as any, "main"));
+
+    const huge = await cache.getFileContent("huge.ts");
+    expect(huge.content).toHaveLength(9 * MI);
+    await cache.getFileContent("big.ts");
+    await cache.getFileContent("big.ts");
+    await cache.getFileContent("huge.ts");
+
+    expect(provider.getFileContent.mock.calls.map(([path]) => path)).toEqual([
+      "huge.ts",
+      "big.ts",
+      "huge.ts",
+    ]);
+  });
+
+  it("gives simultaneous callers of an oversized read one full shared result", async () => {
+    const provider = sizedProvider({ "huge.ts": 9 * MI });
+    const cache = new ToolCache(providerCodeSource(provider as any, "main"));
+
+    const [a, b] = await Promise.all([
+      cache.getFileContent("huge.ts"),
+      cache.getFileContent("huge.ts"),
+    ]);
+
+    expect(a.content).toHaveLength(9 * MI);
+    expect(b).toBe(a);
+    expect(provider.getFileContent).toHaveBeenCalledTimes(1);
+    await cache.getFileContent("huge.ts");
+    expect(provider.getFileContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps resolved nulls once the budget is spent", async () => {
+    const provider = sizedProvider({ "full.ts": 8 * MI });
+    const cache = new ToolCache(providerCodeSource(provider as any, "main"));
+
+    await cache.getFileContent("full.ts");
+    await cache.getFileContent("missing.ts");
+    await cache.getFileContent("missing.ts");
+    await cache.getFileContent("full.ts");
+
+    expect(provider.getFileContent).toHaveBeenCalledTimes(2);
   });
 });
 

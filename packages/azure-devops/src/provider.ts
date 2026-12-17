@@ -466,7 +466,14 @@ export class AzureDevOpsProvider implements GitProvider {
     };
   }
 
-  async getFileContent(path: string, ref: string): Promise<string | null> {
+  async getFileContent(
+    path: string,
+    ref: string,
+    refKind: "branch" | "commit" = "branch",
+  ): Promise<string | null> {
+    if (refKind === "commit") {
+      return this.getFileContentByCommit(path, ref);
+    }
     try {
       const url =
         `${this.baseUrl}/items?path=${encodeURIComponent(path)}` +

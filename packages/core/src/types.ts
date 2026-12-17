@@ -294,10 +294,12 @@ export interface DirectoryEntry {
   type: "file" | "dir";
 }
 
+export type GitRefKind = "branch" | "commit";
+
 export interface GitProvider {
   getDiff(): Promise<FilePatch[]>;
   getPRMetadata(): Promise<PRMetadata>;
-  getFileContent(path: string, ref: string): Promise<string | null>;
+  getFileContent(path: string, ref: string, refKind?: GitRefKind): Promise<string | null>;
   searchCode(query: string): Promise<CodeSearchResult[]>;
   postSummaryComment(markdown: string, options?: PostSummaryCommentOptions): Promise<void>;
   postInlineComments(findings: Finding[]): Promise<void>;

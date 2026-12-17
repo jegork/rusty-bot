@@ -1587,6 +1587,53 @@ describe("AzureDevOpsProvider risk label support", () => {
       await expect(provider.getFileContent(".rusty-bot.json", "main")).resolves.toBeNull();
     });
   });
+
+  describe("getFileContent", () => {
+    const SHA_LIKE = "0123456789abcdef0123456789abcdef01234567";
+
+    it("reads at a pinned commit when refKind is commit", async () => {
+      fetchSpy.mockResolvedValueOnce(mockFileContentResponse("export const pinned = true;\n"));
+
+      await expect(provider.getFileContent("src/a.ts", SHA_LIKE, "commit")).resolves.toBe(
+        "export const pinned = true;\n",
+      );
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const url = fetchSpy.mock.calls[0]?.[0] as string;
+      expect(url).toContain(`path=${encodeURIComponent("/src/a.ts")}`);
+      expect(url).toContain(`versionDescriptor.version=${SHA_LIKE}`);
+      expect(url).toContain("versionDescriptor.versionType=commit");
+    });
+
+    it("keeps branch semantics when refKind is omitted even for a SHA-shaped ref", async () => {
+      fetchSpy.mockResolvedValueOnce(mockFileContentResponse("branch content"));
+
+      await expect(provider.getFileContent("src/a.ts", SHA_LIKE)).resolves.toBe("branch content");
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const url = fetchSpy.mock.calls[0]?.[0] as string;
+      expect(url).toContain(`versionDescriptor.version=${SHA_LIKE}`);
+      expect(url).toContain("versionDescriptor.versionType=branch");
+    });
+
+    it("returns null on a missing commit read without retrying against a moving branch", async () => {
+      fetchSpy.mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        statusText: "Not Found",
+        text: () => Promise.resolve(""),
+        json: () => Promise.resolve({}),
+        headers: new Headers(),
+      });
+
+      await expect(
+        provider.getFileContent("src/missing.ts", SHA_LIKE, "commit"),
+      ).resolves.toBeNull();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const url = fetchSpy.mock.calls[0]?.[0] as string;
+      expect(url).toContain("versionDescriptor.versionType=commit");
+    });
+  });
 });
 
 describe("identitiesBaseUrl", () => {

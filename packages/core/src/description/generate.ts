@@ -9,6 +9,7 @@ import { generateStructured } from "../agent/generate.js";
 import { PRDescriptionOutputSchema, type PRDescriptionOutput } from "./schema.js";
 import { buildDescriptionSystemPrompt, buildDescriptionUserMessage } from "./prompt.js";
 import type { FilePatch, PRMetadata } from "../types.js";
+import type { CodeGraphIndex } from "../repo/codegraph.js";
 
 const DESCRIPTION_MARKER = "<!-- rusty-bot-description -->";
 const MAX_DESCRIPTION_TOKENS = 30_000;
@@ -117,6 +118,15 @@ export interface GeneratePRDescriptionOptions {
    * when an existingDescription is provided. */
   incremental?: boolean;
   abortSignal?: AbortSignal;
+  /** read-only view of the run's shared investigation resources; never closes or indexes anything */
+  investigation?: DescriptionInvestigationView;
+}
+
+export interface DescriptionInvestigationView {
+  /** reads a PR-head file through the run's shared cache */
+  getFileContent(path: string): Promise<string | null>;
+  /** the run's CodeGraph index only if already built; never starts or waits for indexing */
+  peekGraph(): Pick<CodeGraphIndex, "explore" | "node"> | null;
 }
 
 export async function generatePRDescription(

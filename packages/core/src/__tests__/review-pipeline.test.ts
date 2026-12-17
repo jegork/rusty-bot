@@ -9,6 +9,7 @@ import type * as TriageModule from "../triage/triage.js";
 import type * as OpenGrepModule from "../opengrep/runner.js";
 import type * as TitleModule from "../title/generate.js";
 import type * as DescriptionModule from "../description/generate.js";
+import type * as CodeGraphModule from "../repo/codegraph.js";
 
 const mocks = vi.hoisted(() => ({
   runCascadeReview: vi.fn(),
@@ -21,6 +22,12 @@ const mocks = vi.hoisted(() => ({
   logWarn: vi.fn(),
   logInfo: vi.fn(),
   applyDesignPass: vi.fn(),
+  prepareCodeGraph: vi.fn(),
+}));
+
+vi.mock("../repo/codegraph.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof CodeGraphModule>()),
+  prepareCodeGraph: mocks.prepareCodeGraph,
 }));
 
 vi.mock("../agent/multi-call.js", () => ({
@@ -157,6 +164,8 @@ beforeEach(() => {
   mocks.runTriage.mockReset();
   mocks.isCascadeEnabled.mockReset();
   mocks.applyDesignPass.mockReset();
+  mocks.prepareCodeGraph.mockReset();
+  mocks.prepareCodeGraph.mockResolvedValue(null);
   vi.stubEnv("RUSTY_MCP_CONFIG", "/nonexistent/mcp-servers.json");
   vi.stubEnv("RUSTY_MODEL_CONCURRENCY", "");
   vi.stubEnv("RUSTY_SKILLS", "true");
@@ -1502,14 +1511,31 @@ describe("runPrReview checkout", () => {
     return { path, headSha: git(["rev-parse", "HEAD"]) };
   }
 
-  it("uses provider-backed tools and the source branch when there is no workspace", async () => {
+  it("uses provider-backed tools pinned to the head sha when there is no workspace", async () => {
     const provider = makeProvider();
 
     await runPrReview(makePlatform(provider));
 
-    expect(mocks.runMultiCallReview.mock.calls[0][4].checkout).toBeUndefined();
-    expect(mocks.runMultiCallReview.mock.calls[0][4].provider).toBeDefined();
-    expect(provider.getFileContent).toHaveBeenCalledWith(PATCH.path, "feature/x");
+    const options = mocks.runMultiCallReview.mock.calls[0][4];
+    expect(options.checkout).toBeUndefined();
+    expect(options.provider).toBeDefined();
+    expect(options.sourceRef).toBe(HEAD);
+    expect(options.sourceRefKind).toBe("commit");
+    expect(provider.getFileContent).toHaveBeenCalledWith(PATCH.path, HEAD, "commit");
+  });
+
+  it("falls back to an unpinned source branch read when the head sha is unknown", async () => {
+    const { headSha: _omitted, ...withoutHead } = METADATA;
+    const provider = makeProvider({ getPRMetadata: vi.fn().mockResolvedValue(withoutHead) });
+
+    await runPrReview(makePlatform(provider));
+
+    const options = mocks.runMultiCallReview.mock.calls[0][4];
+    expect(options.sourceRef).toBe("feature/x");
+    expect(options).not.toHaveProperty("sourceRefKind");
+    expect(options.toolCache.approximate).toBe(true);
+    const sourceReads = provider.getFileContent.mock.calls.filter(([path]) => path === PATCH.path);
+    expect(sourceReads).toEqual([[PATCH.path, "feature/x"]]);
   });
 
   it("falls back to provider tools when the workspace is not a git repo", async () => {
@@ -1551,6 +1577,159 @@ describe("runPrReview checkout", () => {
   it("offers no history without a checkout", async () => {
     await runPrReview(makePlatform(makeProvider()));
     expect(mocks.runMultiCallReview.mock.calls[0][4]).not.toHaveProperty("gitHistory");
+  });
+});
+
+describe("runPrReview shared investigation context", () => {
+  async function setupRepo(): Promise<{ path: string; headSha: string }> {
+    const path = await mkdtemp(join(tmpdir(), "rusty-pipeline-ctx-"));
+    tempDirs.push(path);
+    const env = gitEnv({
+      GIT_AUTHOR_NAME: "Test User",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test User",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    });
+    const git = (args: string[]) => execFileSync("git", args, { cwd: path, env }).toString().trim();
+    git(["init", "--initial-branch=main", "--quiet"]);
+    git(["config", "commit.gpgsign", "false"]);
+    await writeFile(join(path, "index.ts"), "export const fromCheckout = 1;\n");
+    git(["add", "."]);
+    git(["commit", "-m", "head", "--quiet"]);
+    return { path, headSha: git(["rev-parse", "HEAD"]) };
+  }
+
+  function makeGraph() {
+    return {
+      dir: "/tmp/graph",
+      explore: vi.fn(async () => "explored"),
+      node: vi.fn(async () => "node"),
+      dispose: vi.fn(async () => undefined),
+    };
+  }
+
+  function emptyDescriptionPlatform(provider: ReturnType<typeof makeProvider>, extra = {}) {
+    return makePlatform(provider, { generateDescription: true, ...extra });
+  }
+
+  it("reads a source file from the provider once across review and description", async () => {
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      getFileContent: vi.fn(async (path: string) => (path === PATCH.path ? "body" : null)),
+    });
+    let reviewRead: string | null | undefined;
+    mocks.runMultiCallReview.mockImplementationOnce(async (...args: any[]) => {
+      reviewRead = (await args[4].toolCache.getFileContent(PATCH.path)).content;
+      return review();
+    });
+    let descriptionRead: string | null | undefined;
+    mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
+      descriptionRead = await args[3].investigation.getFileContent(PATCH.path);
+      return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
+    });
+
+    await runPrReview(emptyDescriptionPlatform(provider));
+
+    expect(reviewRead).toBe("body");
+    expect(descriptionRead).toBe("body");
+    const sourceReads = provider.getFileContent.mock.calls.filter(([path]) => path === PATCH.path);
+    expect(sourceReads).toEqual([[PATCH.path, HEAD, "commit"]]);
+  });
+
+  it("hands the description a read-only view that never starts indexing", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
+    });
+    let peeked: unknown = "unset";
+    mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
+      peeked = args[3].investigation.peekGraph();
+      expect(Object.keys(args[3].investigation).sort()).toEqual(["getFileContent", "peekGraph"]);
+      return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
+    });
+
+    await runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path }));
+
+    expect(peeked).toBeNull();
+    expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
+  });
+
+  it("keeps a borrowed index alive until the review settles, then disposes it once", async () => {
+    const repo = await setupRepo();
+    const graph = makeGraph();
+    mocks.prepareCodeGraph.mockResolvedValue(graph);
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: repo.headSha }),
+    });
+    let disposedDuringReview: boolean | undefined;
+    mocks.runMultiCallReview.mockImplementationOnce(async (...args: any[]) => {
+      const borrowed = await args[4].acquireGraph();
+      await borrowed.dispose();
+      await borrowed.explore("flow");
+      disposedDuringReview = graph.dispose.mock.calls.length > 0;
+      return review();
+    });
+
+    await runPrReview(makePlatform(provider, { workspacePath: repo.path }));
+
+    expect(disposedDuringReview).toBe(false);
+    expect(mocks.prepareCodeGraph).toHaveBeenCalledTimes(1);
+    expect(graph.explore).toHaveBeenCalledWith("flow");
+    expect(graph.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not index a run whose review never asks for the graph", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: repo.headSha }),
+    });
+
+    await runPrReview(makePlatform(provider, { workspacePath: repo.path }));
+
+    expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
+  });
+
+  it("disposes after a thrown review and a cancelled writer, keeping the review error", async () => {
+    const repo = await setupRepo();
+    const graph = makeGraph();
+    graph.dispose.mockRejectedValue(new Error("rm failed"));
+    mocks.prepareCodeGraph.mockResolvedValue(graph);
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
+    });
+    let writerSettled = false;
+    let disposedBeforeWriterSettled: boolean | undefined;
+    mocks.generatePRDescription.mockImplementationOnce(
+      (...args: any[]) =>
+        new Promise((_resolve, reject) => {
+          args[3].abortSignal.addEventListener("abort", () => {
+            setTimeout(() => {
+              disposedBeforeWriterSettled = graph.dispose.mock.calls.length > 0;
+              writerSettled = true;
+              reject(new Error("aborted"));
+            }, 5);
+          });
+        }),
+    );
+    mocks.runMultiCallReview.mockImplementationOnce(async (...args: any[]) => {
+      await args[4].acquireGraph();
+      // let the ticket gate open so the writer is in flight when the review fails
+      await new Promise((r) => setTimeout(r, 5));
+      throw new Error("review boom");
+    });
+
+    await expect(
+      runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path })),
+    ).rejects.toThrow("review boom");
+
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    expect(writerSettled).toBe(true);
+    expect(disposedBeforeWriterSettled).toBe(false);
+    expect(graph.dispose).toHaveBeenCalledTimes(1);
   });
 });
 

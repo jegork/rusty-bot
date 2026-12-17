@@ -1,5 +1,6 @@
 import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { STRUCTURED_OUTPUT_VALIDATION_ERROR_ID } from "./agent/generate.js";
+import { createInvestigationContext } from "./agent/investigation-context.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
@@ -21,6 +22,7 @@ import {
   generatePRDescription,
   isBotGeneratedDescription,
   shouldGenerateDescription,
+  type DescriptionInvestigationView,
   type GenerateDescriptionResult,
 } from "./description/generate.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
@@ -565,6 +567,7 @@ async function draftDescription(
   patches: FilePatch[],
   originalMetadata: PRMetadata,
   incremental: boolean,
+  investigation: DescriptionInvestigationView,
   parentSignal: AbortSignal,
 ): Promise<GenerateDescriptionResult | null> {
   if (
@@ -583,6 +586,7 @@ async function draftDescription(
       {
         incremental,
         abortSignal: signal,
+        investigation,
       },
     );
     if (isSignalAborted(signal)) {
@@ -707,11 +711,6 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   const gitHistory = checkout
     ? await GitHistory.resolve(checkout.repoPath, originalMetadata.targetBranch)
     : null;
-  const fetchSourceFile = (path: string) =>
-    checkout
-      ? checkout.readFile(path)
-      : provider.getFileContent(path, originalMetadata.sourceBranch);
-
   const conventionFile = await fetchConventionFile(
     (path, ref) => provider.getFileContent(path, ref),
     originalMetadata.targetBranch,
@@ -798,6 +797,22 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
+  // one owner for this run's revision-scoped reads and index, shared by the review and the
+  // description writer; disposed in the outer finally once both have settled
+  const investigation = createInvestigationContext({
+    provider,
+    headSha: originalMetadata.headSha,
+    sourceBranch: originalMetadata.sourceBranch,
+    checkout,
+    gitHistory,
+  });
+  const fetchSourceFile = (path: string) =>
+    investigation.toolCache.getFileContent(path).then((r) => r.content);
+  const descriptionView: DescriptionInvestigationView = {
+    getFileContent: fetchSourceFile,
+    peekGraph: () => investigation.peekGraph(),
+  };
+
   const optionalAbort = new AbortController();
   const deferOptionalModelWork =
     (getActiveRequestBudget()?.capacity ?? DEFAULT_MODEL_CONCURRENCY) === 1;
@@ -843,6 +858,7 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
               reviewable,
               originalMetadata,
               incrementalUsed,
+              descriptionView,
               optionalAbort.signal,
             )
           : null,
@@ -886,9 +902,12 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
       options: {
         ...(skills && { skills }),
         provider,
-        sourceRef: originalMetadata.sourceBranch,
-        checkout: checkout ?? undefined,
-        ...(gitHistory && { gitHistory }),
+        sourceRef: investigation.sourceRef,
+        ...(investigation.sourceRefKind && { sourceRefKind: investigation.sourceRefKind }),
+        checkout: investigation.checkout,
+        ...(investigation.gitHistory && { gitHistory: investigation.gitHistory }),
+        toolCache: investigation.toolCache,
+        acquireGraph: investigation.acquireGraph,
         languageSummary,
         mcpServers,
         maxTokens: platform.maxTokens,
@@ -992,5 +1011,11 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
       descriptionDraftPromise,
       optionalWorkPromise,
     ]);
+    // after every borrower settled; a failed release must not replace the run's own outcome
+    try {
+      await investigation.dispose();
+    } catch (err) {
+      log.warn({ err }, "failed to release investigation resources");
+    }
   }
 }

@@ -21,7 +21,8 @@ export interface InvestigationContextInput {
 /**
  * the revision-scoped resources of one review run, shared by the review and the
  * optional writer. borrowers read through it and never close anything; only the
- * run that created it calls dispose, after every borrower has settled.
+ * run that created it calls dispose, after every borrower has settled. members are
+ * closures, so they can be handed out detached.
  */
 export interface InvestigationContext {
   readonly toolCache: ToolCache;
@@ -31,11 +32,11 @@ export interface InvestigationContext {
   /** "commit" when sourceRef is the pinned head sha, undefined for the branch fallback */
   readonly sourceRefKind: GitRefKind | undefined;
   /** builds the CodeGraph index on first call; later calls share that outcome, null included */
-  acquireGraph(): Promise<CodeGraphIndex | null>;
+  readonly acquireGraph: () => Promise<CodeGraphIndex | null>;
   /** the index if it is already built; never starts or waits for indexing */
-  peekGraph(): CodeGraphIndex | null;
+  readonly peekGraph: () => CodeGraphIndex | null;
   /** waits for indexing and in-flight graph queries, then releases the index once */
-  dispose(): Promise<void>;
+  readonly dispose: () => Promise<void>;
 }
 
 export function createInvestigationContext(input: InvestigationContextInput): InvestigationContext {

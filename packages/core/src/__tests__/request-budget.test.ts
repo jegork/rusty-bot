@@ -275,6 +275,59 @@ describe("RequestBudget", () => {
     expect(budget.queuedCount).toBe(0);
   });
 
+  it("does not run fn or leak a permit when aborted in the same tick after permit release", async () => {
+    const budget = new RequestBudget(1);
+    const releaseFirst = await budget.acquire("review");
+
+    const controller = new AbortController();
+    const abortedFn = vi.fn(async () => "should-not-run");
+    const pAborted = budget.run("review", abortedFn, controller.signal);
+    const pNext = budget.run("review", async () => "next-ran");
+
+    // same tick: release hands the permit to pAborted's queued continuation, then abort fires
+    // before that continuation resumes inside RequestBudget.run
+    releaseFirst();
+    controller.abort(new Error("aborted after handoff"));
+
+    await expect(pAborted).rejects.toThrow("aborted after handoff");
+    expect(abortedFn).not.toHaveBeenCalled();
+    await expect(pNext).resolves.toBe("next-ran");
+    expect(budget.activeCount).toBe(0);
+    expect(budget.queuedCount).toBe(0);
+  });
+
+  it("keeps the permit held until the underlying transport settles after abort", async () => {
+    const budget = new RequestBudget(1);
+    const transportSettled = deferred<never>();
+    const transportStarted = deferred();
+    const controller = new AbortController();
+
+    const pInFlight = budget.run(
+      "review",
+      async () => {
+        transportStarted.resolve();
+        return transportSettled.promise;
+      },
+      controller.signal,
+    );
+
+    const nextStarted = vi.fn(async () => "next");
+    const pNext = budget.run("review", nextStarted);
+
+    await transportStarted.promise;
+    controller.abort(new Error("abort in flight"));
+    await flushMicrotasks();
+
+    // permit must stay held while transport is still settling
+    expect(budget.activeCount).toBe(1);
+    expect(nextStarted).not.toHaveBeenCalled();
+
+    transportSettled.reject(new Error("transport aborted"));
+    await expect(pInFlight).rejects.toThrow("transport aborted");
+    await expect(pNext).resolves.toBe("next");
+    expect(budget.activeCount).toBe(0);
+  });
+
   it("releases permits when a task rejects or throws synchronously", async () => {
     const budget = new RequestBudget(1);
     const failGate = deferred<never>();

@@ -1,10 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { DefaultAzureCredential } from "@azure/identity";
-import type { JSONValue } from "ai";
+import { wrapLanguageModel, type JSONValue } from "ai";
 import { createOllama } from "ai-sdk-ollama";
 
 // the values openrouter's reasoning.effort accepts
@@ -330,6 +331,25 @@ function resolveRouterModel(config: Extract<ModelConfig, { type: "router" }>): R
 // every factory below returns the ai-sdk-v6 LanguageModelV3 shape
 type ResolvedModel = ReturnType<ReturnType<typeof createAzure>>;
 
+// ai-sdk-ollama does not thread per-call abortSignal into client.chat; carry
+// it across the call via AsyncLocalStorage into the custom fetch wrapper.
+const ollamaCallSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+
+function tokenOptionsFromInit(
+  init?: Record<string, unknown>,
+): { abortSignal: AbortSignal } | undefined {
+  const signal = init?.signal;
+  return signal instanceof AbortSignal ? { abortSignal: signal } : undefined;
+}
+
+export function combineAbortSignals(
+  existing: AbortSignal | null | undefined,
+  extra: AbortSignal | null | undefined,
+): AbortSignal | undefined {
+  if (existing && extra) return existing === extra ? existing : AbortSignal.any([existing, extra]);
+  return existing ?? extra ?? undefined;
+}
+
 export function resolveModel(config: ModelConfig): ResolvedModel {
   switch (config.type) {
     case "router":
@@ -348,7 +368,7 @@ export function resolveModel(config: ModelConfig): ResolvedModel {
       const scope = "https://cognitiveservices.azure.com/.default";
 
       const azureFetch = (async (input: unknown, init?: Record<string, unknown>) => {
-        const token = await credential.getToken(scope);
+        const token = await credential.getToken(scope, tokenOptionsFromInit(init));
         const headers = new Headers(init?.headers as ConstructorParameters<typeof Headers>[0]);
         // strip the placeholder api-key header set by @ai-sdk/azure's
         // getHeaders before swapping in the Entra bearer token. azure
@@ -389,7 +409,7 @@ export function resolveModel(config: ModelConfig): ResolvedModel {
       const disableThinking = resolveDisableThinking(config);
 
       const azureFetch = (async (input: unknown, init?: Record<string, unknown>) => {
-        const token = await credential.getToken(scope);
+        const token = await credential.getToken(scope, tokenOptionsFromInit(init));
         const headers = new Headers(init?.headers as ConstructorParameters<typeof Headers>[0]);
         // same api-key strip + Bearer swap as azure-managed-identity above
         headers.delete("api-key");
@@ -422,7 +442,7 @@ export function resolveModel(config: ModelConfig): ResolvedModel {
       const scope = "https://cognitiveservices.azure.com/.default";
 
       const anthropicFetch = (async (input: unknown, init?: Record<string, unknown>) => {
-        const token = await credential.getToken(scope);
+        const token = await credential.getToken(scope, tokenOptionsFromInit(init));
         const headers = new Headers(init?.headers as ConstructorParameters<typeof Headers>[0]);
         headers.delete("x-api-key");
         headers.set("Authorization", `Bearer ${token.token}`);
@@ -447,11 +467,34 @@ export function resolveModel(config: ModelConfig): ResolvedModel {
       })(config.model);
 
     case "ollama": {
+      const ollamaFetch = (async (input: unknown, init?: RequestInit) => {
+        const signal = combineAbortSignals(init?.signal, ollamaCallSignal.getStore());
+        if (signal?.aborted) {
+          const reason =
+            signal.reason instanceof Error
+              ? signal.reason
+              : new DOMException("The operation was aborted.", "AbortError");
+          throw reason;
+        }
+        const nextInit = signal ? { ...init, signal } : init;
+        return globalThis.fetch(input as Parameters<typeof fetch>[0], nextInit);
+      }) as typeof globalThis.fetch;
+
       const ollama = createOllama({
         ...(config.baseUrl && { baseURL: config.baseUrl }),
         ...(config.apiKey && { apiKey: config.apiKey }),
+        fetch: ollamaFetch,
       });
-      return ollama(config.model);
+      return wrapLanguageModel({
+        model: ollama(config.model),
+        middleware: {
+          specificationVersion: "v3",
+          wrapGenerate: ({ doGenerate, params }) =>
+            ollamaCallSignal.run(params.abortSignal, () => doGenerate()),
+          wrapStream: ({ doStream, params }) =>
+            ollamaCallSignal.run(params.abortSignal, () => doStream()),
+        },
+      });
     }
   }
 }

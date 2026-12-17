@@ -180,6 +180,9 @@ export class RequestBudget {
   ): Promise<T> {
     const release = await this.acquire(priority, abortSignal);
     try {
+      if (abortSignal?.aborted) {
+        throw abortReason(abortSignal);
+      }
       return await fn();
     } finally {
       release();

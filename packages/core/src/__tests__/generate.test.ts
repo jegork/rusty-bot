@@ -26,6 +26,8 @@ const {
   STRUCTURED_OUTPUT_VALIDATION_ERROR_ID,
 } = await import("../agent/generate.js");
 const { withRequestBudget } = await import("../agent/request-budget.js");
+const { generateConventionalTitle } = await import("../title/generate.js");
+const { generatePRDescription } = await import("../description/generate.js");
 
 const schema = z.object({ verdict: z.enum(["keep", "drop"]), score: z.number() });
 
@@ -514,6 +516,116 @@ describe("request budget gating in baseCall", () => {
         expect(rInjected.object).toEqual({ verdict: "keep", score: 2 });
         expect(rProse.text).toBe('{"verdict":"keep","score":2}');
         expect(peak).toBe(1);
+      },
+      { concurrency: 1 },
+    );
+  });
+
+  it("routes title and description generation through the optional lane and forwards abortSignal", async () => {
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const hold = deferred();
+    const order: string[] = [];
+
+    function makeModel(label: string, gate?: { promise: Promise<void> }) {
+      return {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: label,
+        supportedUrls: {},
+        doGenerate: vi.fn(async () => {
+          order.push(label);
+          if (gate) await gate.promise;
+          return { label };
+        }),
+        doStream: vi.fn(),
+      };
+    }
+
+    const patch = {
+      path: "src/a.ts",
+      hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, content: "+x" }],
+      additions: 1,
+      deletions: 0,
+      isBinary: false,
+    };
+    const meta = {
+      id: "1",
+      title: "rough title",
+      description: "",
+      author: "dev",
+      sourceBranch: "feat/x",
+      targetBranch: "main",
+      url: "https://example.test/pr/1",
+    };
+
+    const titleAbort = new AbortController();
+    const descAbort = new AbortController();
+    const seenSignals: (AbortSignal | undefined)[] = [];
+
+    resolveModelMock
+      .mockReturnValueOnce(makeModel("active-review", hold))
+      .mockReturnValueOnce(makeModel("title"))
+      .mockReturnValueOnce(makeModel("description"))
+      .mockReturnValueOnce(makeModel("queued-review"));
+
+    generateText.mockImplementation(
+      async (args: {
+        model: {
+          modelId?: string;
+          doGenerate: (params: { abortSignal?: AbortSignal }) => Promise<unknown>;
+        };
+        abortSignal?: AbortSignal;
+      }) => {
+        seenSignals.push(args.abortSignal);
+        await args.model.doGenerate({ abortSignal: args.abortSignal });
+        if (args.model.modelId === "title") {
+          return fakeResult({
+            output: { type: "feat", scope: null, subject: "add x", isBreaking: false },
+          });
+        }
+        if (args.model.modelId === "description") {
+          return fakeResult({
+            output: {
+              summary: "Adds x.",
+              fileChanges: [],
+              breakingChanges: [],
+              migrationNotes: null,
+            },
+          });
+        }
+        return fakeResult({ output: { verdict: "keep", score: 1 } });
+      },
+    );
+
+    await withRequestBudget(
+      async () => {
+        const pHold = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "hold",
+          schema,
+          settings: {},
+        });
+        const pTitle = generateConventionalTitle([patch], meta, { abortSignal: titleAbort.signal });
+        const pDesc = generatePRDescription([patch], meta, "", { abortSignal: descAbort.signal });
+        const pReview = generateStructured({
+          modelConfig: nativeConfig,
+          system: "s",
+          prompt: "review",
+          schema,
+          settings: {},
+        });
+
+        await flushMicrotasks();
+        expect(order).toEqual(["active-review"]);
+
+        hold.resolve();
+        await Promise.all([pHold, pTitle, pDesc, pReview]);
+
+        // queued review runs ahead of optional title and description calls
+        expect(order).toEqual(["active-review", "queued-review", "title", "description"]);
+        expect(seenSignals[1]).toBe(titleAbort.signal);
+        expect(seenSignals[2]).toBe(descAbort.signal);
       },
       { concurrency: 1 },
     );

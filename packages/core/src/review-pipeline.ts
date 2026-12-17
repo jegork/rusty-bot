@@ -350,6 +350,61 @@ async function resolveRiskPolicy(
   return risk;
 }
 
+const TITLE_GENERATION_TIMEOUT_MS = 30_000;
+const DESCRIPTION_GENERATION_TIMEOUT_MS = 60_000;
+const MAX_OPTIONAL_ERROR_MESSAGE_LENGTH = 500;
+const SECRET_AUTH_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi;
+const SECRET_QUERY_RE = /([?&](?:api[_-]?key|token|access_token|secret|key|auth)=)[^&\s]+/gi;
+
+function sanitizeOptionalError(err: unknown): Record<string, unknown> {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const redacted = rawMessage
+    .replace(SECRET_AUTH_RE, "$1 [redacted]")
+    .replace(SECRET_QUERY_RE, "$1[redacted]");
+  const error =
+    redacted.length > MAX_OPTIONAL_ERROR_MESSAGE_LENGTH
+      ? `${redacted.slice(0, MAX_OPTIONAL_ERROR_MESSAGE_LENGTH)}…`
+      : redacted;
+  if (err instanceof Error) {
+    const statusCode =
+      "statusCode" in err && typeof err.statusCode === "number" ? err.statusCode : undefined;
+    return {
+      errorName: err.name,
+      error,
+      ...(statusCode !== undefined && { statusCode }),
+    };
+  }
+  return { error };
+}
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+function createDeadlineSignal(
+  parent: AbortSignal,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup?: () => void } {
+  const controller = new AbortController();
+  if (parent.aborted) {
+    controller.abort(parent.reason);
+    return { signal: controller.signal };
+  }
+  const onParentAbort = () => controller.abort(parent.reason);
+  parent.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`timed out after ${timeoutMs}ms`, "TimeoutError"));
+  }, timeoutMs);
+  timer.unref();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
 function buildReviewMetadata(original: PRMetadata): PRMetadata {
   if (!isBotGeneratedDescription(original.description)) {
     return { ...original };
@@ -363,15 +418,28 @@ async function draftTitle(
   platform: ReviewPlatform,
   patches: FilePatch[],
   originalMetadata: PRMetadata,
+  parentSignal: AbortSignal,
 ): Promise<GenerateTitleResult | null> {
-  if (!platform.renameTitleToConventional || isConventionalTitle(originalMetadata.title)) {
+  if (
+    !platform.renameTitleToConventional ||
+    isConventionalTitle(originalMetadata.title) ||
+    parentSignal.aborted
+  ) {
     return null;
   }
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, TITLE_GENERATION_TIMEOUT_MS);
   try {
-    return await generateConventionalTitle(patches, originalMetadata);
+    return await generateConventionalTitle(patches, originalMetadata, { abortSignal: signal });
   } catch (err) {
-    log.warn({ err }, `failed to rename ${platform.label} title, continuing with review`);
+    if (!isSignalAborted(parentSignal)) {
+      log.warn(
+        sanitizeOptionalError(err),
+        `failed to rename ${platform.label} title, continuing with review`,
+      );
+    }
     return null;
+  } finally {
+    cleanup?.();
   }
 }
 
@@ -392,7 +460,10 @@ async function publishTitle(
       `renamed ${platform.label} title to conventional commit format`,
     );
   } catch (err) {
-    log.warn({ err }, `failed to rename ${platform.label} title, continuing with review`);
+    log.warn(
+      sanitizeOptionalError(err),
+      `failed to rename ${platform.label} title, continuing with review`,
+    );
   }
 }
 
@@ -401,17 +472,31 @@ async function draftDescription(
   patches: FilePatch[],
   originalMetadata: PRMetadata,
   incremental: boolean,
+  parentSignal: AbortSignal,
 ): Promise<GenerateDescriptionResult | null> {
-  if (!platform.generateDescription || !shouldGenerateDescription(originalMetadata.description)) {
+  if (
+    !platform.generateDescription ||
+    !shouldGenerateDescription(originalMetadata.description) ||
+    parentSignal.aborted
+  ) {
     return null;
   }
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, DESCRIPTION_GENERATION_TIMEOUT_MS);
   try {
     return await generatePRDescription(patches, originalMetadata, originalMetadata.description, {
       incremental,
+      abortSignal: signal,
     });
   } catch (err) {
-    log.warn({ err }, `failed to generate ${platform.label} description, continuing with review`);
+    if (!isSignalAborted(parentSignal)) {
+      log.warn(
+        sanitizeOptionalError(err),
+        `failed to generate ${platform.label} description, continuing with review`,
+      );
+    }
     return null;
+  } finally {
+    cleanup?.();
   }
 }
 
@@ -426,7 +511,10 @@ async function publishDescription(
       `generated ${platform.label} description`,
     );
   } catch (err) {
-    log.warn({ err }, `failed to generate ${platform.label} description, continuing with review`);
+    log.warn(
+      sanitizeOptionalError(err),
+      `failed to generate ${platform.label} description, continuing with review`,
+    );
   }
 }
 
@@ -602,133 +690,194 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
-  const titleDraft = await draftTitle(platform, reviewable, originalMetadata);
-  if (titleDraft) {
-    await publishTitle(platform, originalMetadata.title, titleDraft);
-  }
-  const descriptionDraft = await draftDescription(
+  const optionalAbort = new AbortController();
+  const optionalWrites = { allowed: true };
+  const canWriteOptional = (): boolean =>
+    optionalWrites.allowed && !isSignalAborted(optionalAbort.signal);
+
+  const languageSummary = summarizeLanguages(reviewable);
+
+  // start independent review inputs and eligible title drafting concurrently
+  const ticketsPromise = resolveTickets(platform, reviewMetadata);
+  const mcpServersPromise = loadMcpServerConfigsFromEnv();
+  const openGrepPromise = runOpenGrep(extractChangedFilePaths(reviewable), {
+    config: process.env.RUSTY_OPENGREP_RULES ?? "auto",
+  });
+  const skillsPromise = discoverSkills(provider, originalMetadata.targetBranch, repoConfig?.skills);
+
+  const titleDraftPromise = draftTitle(
     platform,
     reviewable,
     originalMetadata,
-    incrementalUsed,
-  );
-  if (descriptionDraft) {
-    await publishDescription(platform, descriptionDraft);
-  }
-
-  const { tickets, status: ticketResolution } = await resolveTickets(platform, reviewMetadata);
-
-  const languageSummary = summarizeLanguages(reviewable);
-  const mcpServers = await loadMcpServerConfigsFromEnv();
-
-  const openGrepResult = await runOpenGrep(extractChangedFilePaths(reviewable), {
-    config: process.env.RUSTY_OPENGREP_RULES ?? "auto",
-  });
-  const openGrepFindings = openGrepResult.findings.length > 0 ? openGrepResult.findings : undefined;
-  if (openGrepResult.error) {
-    log.warn(
-      { error: openGrepResult.error },
-      "opengrep pre-scan failed, review will proceed without its findings",
-    );
-  } else if (openGrepResult.available) {
-    log.info({ findingCount: openGrepResult.findings.length }, "opengrep pre-scan complete");
-  }
-
-  const skills = await discoverSkills(provider, originalMetadata.targetBranch, repoConfig?.skills);
-
-  let review = await runTriagedReview({
-    patches: reviewable,
-    config,
-    metadata: reviewMetadata,
-    tickets: tickets.length > 0 ? tickets : undefined,
-    fetchSourceFile,
-    options: {
-      ...(skills && { skills }),
-      provider,
-      sourceRef: originalMetadata.sourceBranch,
-      checkout: checkout ?? undefined,
-      ...(gitHistory && { gitHistory }),
-      languageSummary,
-      mcpServers,
-      maxTokens: platform.maxTokens,
-      openGrepFindings,
-      priorContext: incrementalUsed && priorContext ? priorContext : undefined,
-    },
-  });
-
-  // only a whole-PR review sees every file side by side; a delta would hide the other copies
-  if (scope.mode === "full" && isDesignPassEnabled()) {
-    review = await applyDesignPass(review, reviewable, reviewMetadata, platform.maxTokens);
-  }
-  review.reviewScope = scope;
-  review.openGrepStats = {
-    available: openGrepResult.available,
-    findingCount: openGrepResult.rawCount,
-    ...(openGrepResult.error ? { error: openGrepResult.error } : {}),
-  };
-
-  // an incremental pass only saw the new diff; the PR stays as risky as its riskiest part
-  if (incrementalUsed && priorContext?.riskAssessment) {
-    const merged = mergeRiskAssessments(
-      [{ ...review, riskAssessment: priorContext.riskAssessment }, review],
-      config.riskRules,
-    );
-    if (merged) review.riskAssessment = merged;
-  }
-  const authorRiskLevel = authorLevelOf(authorRisk);
-
-  const criticalCount = review.findings.filter((f) => f.severity === "critical").length;
-  log.info(
-    {
-      findings: review.findings.length,
-      critical: criticalCount,
-      warnings: review.findings.filter((f) => f.severity === "warning").length,
-      recommendation: review.recommendation,
-      riskLevel: review.riskAssessment?.level,
-      authorRiskLevel,
-    },
-    "review complete",
+    optionalAbort.signal,
   );
 
-  await provider.postSummaryComment(
-    formatSummaryComment(review, { ticketResolution, authorRiskLevel }),
-    current
-      ? {
-          ...incremental.marker(current),
-          priorContext: buildPriorContextFromReview(review, incrementalUsed ? priorContext : null),
+  // start description drafting once tickets resolve without waiting on scan or skills
+  const descriptionEligible =
+    platform.generateDescription && shouldGenerateDescription(originalMetadata.description);
+  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionEligible
+    ? new Promise<boolean>((resolve) => {
+        if (isSignalAborted(optionalAbort.signal)) {
+          resolve(false);
+          return;
         }
-      : undefined,
-  );
-  await postInlineFindings(provider, review, reviewable);
+        const onAbort = () => resolve(false);
+        optionalAbort.signal.addEventListener("abort", onAbort, { once: true });
+        ticketsPromise.then(
+          () => {
+            optionalAbort.signal.removeEventListener("abort", onAbort);
+            resolve(canWriteOptional());
+          },
+          () => {
+            optionalAbort.signal.removeEventListener("abort", onAbort);
+            resolve(false);
+          },
+        );
+      }).then((shouldStart) =>
+        shouldStart
+          ? draftDescription(
+              platform,
+              reviewable,
+              originalMetadata,
+              incrementalUsed,
+              optionalAbort.signal,
+            )
+          : null,
+      )
+    : Promise.resolve(null);
 
-  // a higher bot rating is an argument, not a verdict: it opens a thread the
-  // author has to answer or act on, and leaves the exit code alone
-  if (
-    risk &&
-    review.riskAssessment &&
-    authorRiskLevel &&
-    compareRiskLevels(review.riskAssessment.level, authorRiskLevel) > 0
-  ) {
-    await provider.postStandaloneComment?.(
-      formatRiskDisagreementComment(authorRiskLevel, review.riskAssessment, risk.labelPrefix),
-      { tag: RISK_DISAGREEMENT_TAG },
-    );
+  // serialize optional PR writes (title then body) independently of review publication
+  const optionalWorkPromise: Promise<void> = (async () => {
+    const titleDraft = await titleDraftPromise;
+    if (titleDraft && canWriteOptional()) {
+      await publishTitle(platform, originalMetadata.title, titleDraft);
+    }
+    const descriptionDraft = await descriptionDraftPromise;
+    if (descriptionDraft && canWriteOptional()) {
+      await publishDescription(platform, descriptionDraft);
+    }
+  })();
+  optionalWorkPromise.catch(() => undefined);
+
+  try {
+    const [{ tickets, status: ticketResolution }, mcpServers, openGrepResult, skills] =
+      await Promise.all([ticketsPromise, mcpServersPromise, openGrepPromise, skillsPromise]);
+
+    const openGrepFindings =
+      openGrepResult.findings.length > 0 ? openGrepResult.findings : undefined;
+    if (openGrepResult.error) {
+      log.warn(
+        { error: openGrepResult.error },
+        "opengrep pre-scan failed, review will proceed without its findings",
+      );
+    } else if (openGrepResult.available) {
+      log.info({ findingCount: openGrepResult.findings.length }, "opengrep pre-scan complete");
+    }
+
+    let review = await runTriagedReview({
+      patches: reviewable,
+      config,
+      metadata: reviewMetadata,
+      tickets: tickets.length > 0 ? tickets : undefined,
+      fetchSourceFile,
+      options: {
+        ...(skills && { skills }),
+        provider,
+        sourceRef: originalMetadata.sourceBranch,
+        checkout: checkout ?? undefined,
+        ...(gitHistory && { gitHistory }),
+        languageSummary,
+        mcpServers,
+        maxTokens: platform.maxTokens,
+        openGrepFindings,
+        priorContext: incrementalUsed && priorContext ? priorContext : undefined,
+      },
+    });
+
+    // only a whole-PR review sees every file side by side; a delta would hide the other copies
+    if (scope.mode === "full" && isDesignPassEnabled()) {
+      review = await applyDesignPass(review, reviewable, reviewMetadata, platform.maxTokens);
+    }
+    review.reviewScope = scope;
+    review.openGrepStats = {
+      available: openGrepResult.available,
+      findingCount: openGrepResult.rawCount,
+      ...(openGrepResult.error ? { error: openGrepResult.error } : {}),
+    };
+
+    // an incremental pass only saw the new diff; the PR stays as risky as its riskiest part
+    if (incrementalUsed && priorContext?.riskAssessment) {
+      const merged = mergeRiskAssessments(
+        [{ ...review, riskAssessment: priorContext.riskAssessment }, review],
+        config.riskRules,
+      );
+      if (merged) review.riskAssessment = merged;
+    }
+    const authorRiskLevel = authorLevelOf(authorRisk);
+
+    const criticalCount = review.findings.filter((f) => f.severity === "critical").length;
     log.info(
-      { authorRiskLevel, botRiskLevel: review.riskAssessment.level },
-      "posted risk label disagreement",
+      {
+        findings: review.findings.length,
+        critical: criticalCount,
+        warnings: review.findings.filter((f) => f.severity === "warning").length,
+        recommendation: review.recommendation,
+        riskLevel: review.riskAssessment?.level,
+        authorRiskLevel,
+      },
+      "review complete",
     );
-  }
 
-  await applyRiskLevelActions(provider, risk, authorRiskLevel, review.riskAssessment);
-  const labelOk = await enforceRiskLabel(provider, risk, authorRisk);
+    await provider.postSummaryComment(
+      formatSummaryComment(review, { ticketResolution, authorRiskLevel }),
+      current
+        ? {
+            ...incremental.marker(current),
+            priorContext: buildPriorContextFromReview(
+              review,
+              incrementalUsed ? priorContext : null,
+            ),
+          }
+        : undefined,
+    );
+    await postInlineFindings(provider, review, reviewable);
 
-  if (platform.failOnCritical && criticalCount > 0) {
-    log.warn({ criticalCount }, "failing due to critical issues");
-    return 1;
+    // a higher bot rating is an argument, not a verdict: it opens a thread the
+    // author has to answer or act on, and leaves the exit code alone
+    if (
+      risk &&
+      review.riskAssessment &&
+      authorRiskLevel &&
+      compareRiskLevels(review.riskAssessment.level, authorRiskLevel) > 0
+    ) {
+      await provider.postStandaloneComment?.(
+        formatRiskDisagreementComment(authorRiskLevel, review.riskAssessment, risk.labelPrefix),
+        { tag: RISK_DISAGREEMENT_TAG },
+      );
+      log.info(
+        { authorRiskLevel, botRiskLevel: review.riskAssessment.level },
+        "posted risk label disagreement",
+      );
+    }
+
+    await applyRiskLevelActions(provider, risk, authorRiskLevel, review.riskAssessment);
+    const labelOk = await enforceRiskLabel(provider, risk, authorRisk);
+
+    if (platform.failOnCritical && criticalCount > 0) {
+      log.warn({ criticalCount }, "failing due to critical issues");
+      return 1;
+    }
+    if (!labelOk) {
+      log.warn("failing because the PR has no usable risk label");
+      return 1;
+    }
+    return 0;
+  } catch (err) {
+    optionalWrites.allowed = false;
+    optionalAbort.abort(err);
+    throw err;
+  } finally {
+    // join started optional work before returning to the CLI without masking review errors
+    await Promise.allSettled([titleDraftPromise, descriptionDraftPromise, optionalWorkPromise]);
   }
-  if (!labelOk) {
-    log.warn("failing because the PR has no usable risk label");
-    return 1;
-  }
-  return 0;
 }

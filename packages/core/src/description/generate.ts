@@ -115,6 +115,7 @@ export interface GeneratePRDescriptionOptions {
    * skips the <details>"Original description" wrap on output. Only meaningful
    * when an existingDescription is provided. */
   incremental?: boolean;
+  abortSignal?: AbortSignal;
 }
 
 export async function generatePRDescription(
@@ -141,6 +142,7 @@ export async function generatePRDescription(
     schema: PRDescriptionOutputSchema,
     settings: modelSettings,
     priority: "optional",
+    ...(options?.abortSignal && { abortSignal: options.abortSignal }),
   });
 
   const parsed = response.object;

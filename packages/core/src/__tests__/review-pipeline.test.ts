@@ -148,6 +148,14 @@ const tempDirs: string[] = [];
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.generateConventionalTitle.mockReset();
+  mocks.generatePRDescription.mockReset();
+  mocks.runOpenGrep.mockReset();
+  mocks.runMultiCallReview.mockReset();
+  mocks.runCascadeReview.mockReset();
+  mocks.runTriage.mockReset();
+  mocks.isCascadeEnabled.mockReset();
+  mocks.applyDesignPass.mockReset();
   vi.stubEnv("RUSTY_MCP_CONFIG", "/nonexistent/mcp-servers.json");
   mocks.isCascadeEnabled.mockReturnValue(false);
   mocks.runOpenGrep.mockResolvedValue({ available: true, findings: [], rawCount: 0 });
@@ -406,11 +414,13 @@ describe("runPrReview title and description", () => {
     "excludes marked bot descriptions from review prompts and ticket extraction on reruns (generateDescription=%s)",
     async (generateDescription) => {
       const botBody = "<!-- rusty-bot-description -->\n\n## Summary\nDiagram #123";
-      mocks.generatePRDescription.mockResolvedValueOnce({
-        markdown: "<!-- rusty-bot-description -->\n\n## Summary\nUpdated #456",
-        modelUsed: "m",
-        tokenCount: 1,
-      });
+      if (generateDescription) {
+        mocks.generatePRDescription.mockResolvedValueOnce({
+          markdown: "<!-- rusty-bot-description -->\n\n## Summary\nUpdated #456",
+          modelUsed: "m",
+          tokenCount: 1,
+        });
+      }
       const buildTicketProviders = vi.fn(() => new Map());
       const provider = makeProvider({
         getPRMetadata: vi.fn().mockResolvedValue({
@@ -501,6 +511,533 @@ describe("runPrReview title and description", () => {
       title: "rough title",
       description: "WIP",
     });
+  });
+
+  function deferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  async function flushMicrotasks(turns = 6) {
+    for (let i = 0; i < turns; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  it("posts the review summary without waiting for a pending writer, then joins before returning", async () => {
+    const descDraftGate = deferred<{ markdown: string; modelUsed: string; tokenCount: number }>();
+    const summaryPosted = deferred();
+    mocks.generatePRDescription.mockReturnValueOnce(descDraftGate.promise);
+
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      postSummaryComment: vi.fn(async () => {
+        summaryPosted.resolve();
+      }),
+    });
+
+    let settled = false;
+    const runPromise = runPrReview(makePlatform(provider, { generateDescription: true })).then(
+      (code) => {
+        settled = true;
+        return code;
+      },
+    );
+
+    await summaryPosted.promise;
+    await flushMicrotasks();
+    // summary is already posted even though description drafting has not finished
+    expect(provider.postSummaryComment).toHaveBeenCalledTimes(1);
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    expect(settled).toBe(false);
+
+    descDraftGate.resolve({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nDone",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+
+    await expect(runPromise).resolves.toBe(0);
+    expect(provider.updatePRDescription).toHaveBeenCalledWith(
+      "<!-- rusty-bot-description -->\n\n## Summary\nDone",
+    );
+  });
+
+  it("starts description drafting once tickets resolve without waiting on opengrep, skills, or title", async () => {
+    const linkedTicketsGate = deferred<string[]>();
+    const openGrepStarted = deferred();
+    const openGrepGate = deferred<{ available: boolean; findings: never[]; rawCount: number }>();
+    const skillsStarted = deferred();
+    const skillsGate = deferred<null>();
+    const titleStarted = deferred();
+    const titleGate = deferred<{ title: string; modelUsed: string; tokenCount: number }>();
+    const descStarted = deferred();
+
+    mocks.runOpenGrep.mockImplementationOnce(() => {
+      openGrepStarted.resolve();
+      return openGrepGate.promise;
+    });
+    mocks.generateConventionalTitle.mockImplementationOnce(() => {
+      titleStarted.resolve();
+      return titleGate.promise;
+    });
+    mocks.generatePRDescription.mockImplementationOnce(async () => {
+      descStarted.resolve();
+      return {
+        markdown: "<!-- rusty-bot-description -->\n\n## Summary\nBody",
+        modelUsed: "m",
+        tokenCount: 1,
+      };
+    });
+
+    const listDirectory = vi.fn(() => {
+      skillsStarted.resolve();
+      return skillsGate.promise;
+    });
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      listDirectory,
+    });
+
+    const runPromise = runPrReview(
+      makePlatform(provider, {
+        renameTitleToConventional: true,
+        generateDescription: true,
+        getLinkedTicketIds: vi.fn(() => linkedTicketsGate.promise),
+      }),
+    );
+
+    await Promise.all([openGrepStarted.promise, skillsStarted.promise, titleStarted.promise]);
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+
+    linkedTicketsGate.resolve([]);
+    await descStarted.promise;
+    // description drafting began immediately after tickets resolved, while scan/skills/title remain pending
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+
+    openGrepGate.resolve({ available: true, findings: [], rawCount: 0 });
+    skillsGate.resolve(null);
+    titleGate.resolve({ title: "feat: rough title", modelUsed: "m", tokenCount: 1 });
+
+    await expect(runPromise).resolves.toBe(0);
+  });
+
+  it("serializes optional PR writes in title-then-body order even when description drafts first", async () => {
+    const titleDraftGate = deferred<{ title: string; modelUsed: string; tokenCount: number }>();
+    const titleWriteStarted = deferred();
+    const titleWriteGate = deferred();
+    const descDrafted = deferred();
+    const order: string[] = [];
+
+    mocks.generateConventionalTitle.mockReturnValueOnce(titleDraftGate.promise);
+    mocks.generatePRDescription.mockImplementationOnce(async () => {
+      descDrafted.resolve();
+      return {
+        markdown: "<!-- rusty-bot-description -->\n\n## Summary\nFast draft",
+        modelUsed: "m",
+        tokenCount: 1,
+      };
+    });
+
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      updatePRTitle: vi.fn(async () => {
+        order.push("title-start");
+        titleWriteStarted.resolve();
+        await titleWriteGate.promise;
+        order.push("title-end");
+      }),
+      updatePRDescription: vi.fn(async () => {
+        order.push("description-start");
+      }),
+    });
+
+    const runPromise = runPrReview(
+      makePlatform(provider, {
+        renameTitleToConventional: true,
+        generateDescription: true,
+      }),
+    );
+
+    await descDrafted.promise;
+    await flushMicrotasks();
+    expect(order).toEqual([]);
+
+    titleDraftGate.resolve({ title: "feat: rough title", modelUsed: "m", tokenCount: 1 });
+    await titleWriteStarted.promise;
+    await flushMicrotasks();
+    expect(order).toEqual(["title-start"]);
+
+    titleWriteGate.resolve();
+    await expect(runPromise).resolves.toBe(0);
+    expect(order).toEqual(["title-start", "title-end", "description-start"]);
+  });
+
+  it("enforces independent 30s title and 60s description abort deadlines", async () => {
+    vi.useFakeTimers();
+    try {
+      const titleStarted = deferred();
+      const descStarted = deferred();
+      let titleSignal: AbortSignal | undefined;
+      let descriptionSignal: AbortSignal | undefined;
+
+      mocks.generateConventionalTitle.mockImplementationOnce(
+        (_patches: FilePatch[], _meta: PRMetadata, options?: { abortSignal?: AbortSignal }) => {
+          titleSignal = options?.abortSignal;
+          titleStarted.resolve();
+          return new Promise((_resolve, reject) => {
+            titleSignal?.addEventListener(
+              "abort",
+              () =>
+                reject(
+                  titleSignal?.reason instanceof Error ? titleSignal.reason : new Error("aborted"),
+                ),
+              { once: true },
+            );
+          });
+        },
+      );
+      mocks.generatePRDescription.mockImplementationOnce(
+        (
+          _patches: FilePatch[],
+          _meta: PRMetadata,
+          _existing?: string,
+          options?: { abortSignal?: AbortSignal },
+        ) => {
+          descriptionSignal = options?.abortSignal;
+          descStarted.resolve();
+          return new Promise((_resolve, reject) => {
+            descriptionSignal?.addEventListener(
+              "abort",
+              () =>
+                reject(
+                  descriptionSignal?.reason instanceof Error
+                    ? descriptionSignal.reason
+                    : new Error("aborted"),
+                ),
+              { once: true },
+            );
+          });
+        },
+      );
+
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({
+          ...METADATA,
+          title: "rough title",
+          description: "",
+        }),
+      });
+
+      const runPromise = runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+        }),
+      );
+
+      await Promise.all([titleStarted.promise, descStarted.promise]);
+      expect(titleSignal).toBeDefined();
+      expect(descriptionSignal).toBeDefined();
+      expect(titleSignal?.aborted).toBe(false);
+      expect(descriptionSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(titleSignal?.aborted).toBe(true);
+      expect(descriptionSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(descriptionSignal?.aborted).toBe(true);
+
+      await expect(runPromise).resolves.toBe(0);
+      expect(provider.postSummaryComment).toHaveBeenCalledTimes(1);
+      expect(provider.updatePRTitle).not.toHaveBeenCalled();
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("contains optional draft and write failures with sanitized warnings and preserves exit codes", async () => {
+    const leakyTitleErr = Object.assign(
+      new Error("401 Bearer secret-title-token-999 failed at https://api.test?api_key=abc123"),
+      { requestHeaders: { authorization: "Bearer raw-header-secret" } },
+    );
+    const leakyDescErr = Object.assign(new Error("500 Token secret-desc-token-777"), {
+      requestBodyValues: "huge sensitive body",
+    });
+
+    mocks.generateConventionalTitle.mockRejectedValueOnce(leakyTitleErr);
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nBody",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    mocks.runMultiCallReview.mockResolvedValueOnce(review([finding({ severity: "critical" })]));
+
+    const criticalProvider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      updatePRDescription: vi.fn().mockRejectedValueOnce(leakyDescErr),
+    });
+
+    await expect(
+      runPrReview(
+        makePlatform(criticalProvider, {
+          failOnCritical: true,
+          renameTitleToConventional: true,
+          generateDescription: true,
+        }),
+      ),
+    ).resolves.toBe(1);
+
+    const warnPayloads = mocks.logWarn.mock.calls.map((c) => JSON.stringify(c[0]));
+    expect(warnPayloads.some((s) => s.includes("secret-title-token-999"))).toBe(false);
+    expect(warnPayloads.some((s) => s.includes("raw-header-secret"))).toBe(false);
+    expect(warnPayloads.some((s) => s.includes("abc123"))).toBe(false);
+    expect(warnPayloads.some((s) => s.includes("secret-desc-token-777"))).toBe(false);
+    expect(warnPayloads.some((s) => s.includes("huge sensitive body"))).toBe(false);
+    expect(warnPayloads.some((s) => s.includes("[redacted]"))).toBe(true);
+
+    // also preserves risk-label exit code 1 when title write and description draft both fail
+    mocks.generateConventionalTitle.mockResolvedValueOnce({
+      title: "feat: rough title",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    mocks.generatePRDescription.mockRejectedValueOnce(new Error("desc draft down"));
+
+    const missingLabelProvider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      updatePRTitle: vi.fn().mockRejectedValueOnce(new Error("title write down")),
+      getLabels: vi.fn().mockResolvedValue([]),
+      postStandaloneComment: vi.fn().mockResolvedValue(undefined),
+    });
+
+    await expect(
+      runPrReview(
+        makePlatform(missingLabelProvider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          riskPolicy: { enabled: true, labelPrefix: "risk:", requireLabel: true },
+        }),
+      ),
+    ).resolves.toBe(1);
+  });
+
+  it("aborts pending optional jobs, prevents new writes, and drains started jobs without masking fatal review errors", async () => {
+    const titleStarted = deferred();
+    const descStarted = deferred();
+    const reviewStarted = deferred();
+    const titleDrainGate = deferred<never>();
+    const descDrainGate = deferred<{ markdown: string; modelUsed: string; tokenCount: number }>();
+    const reviewGate = deferred<ReviewResult>();
+    let titleSignal: AbortSignal | undefined;
+    let descSignal: AbortSignal | undefined;
+
+    mocks.generateConventionalTitle.mockImplementationOnce(
+      (_patches: FilePatch[], _meta: PRMetadata, options?: { abortSignal?: AbortSignal }) => {
+        titleSignal = options?.abortSignal;
+        titleStarted.resolve();
+        return titleDrainGate.promise;
+      },
+    );
+    mocks.generatePRDescription.mockImplementationOnce(
+      (
+        _patches: FilePatch[],
+        _meta: PRMetadata,
+        _existing?: string,
+        options?: { abortSignal?: AbortSignal },
+      ) => {
+        descSignal = options?.abortSignal;
+        descStarted.resolve();
+        return descDrainGate.promise;
+      },
+    );
+    mocks.runMultiCallReview.mockImplementationOnce(() => {
+      reviewStarted.resolve();
+      return reviewGate.promise;
+    });
+
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+    });
+
+    let settled = false;
+    const runPromise = runPrReview(
+      makePlatform(provider, {
+        renameTitleToConventional: true,
+        generateDescription: true,
+      }),
+    ).catch((err: unknown) => {
+      settled = true;
+      throw err;
+    });
+
+    await Promise.all([titleStarted.promise, descStarted.promise, reviewStarted.promise]);
+    expect(titleSignal?.aborted).toBe(false);
+    expect(descSignal?.aborted).toBe(false);
+
+    reviewGate.reject(new Error("fatal review boom"));
+    await flushMicrotasks();
+
+    // pending optional jobs are aborted and runPrReview waits to drain them
+    expect(titleSignal?.aborted).toBe(true);
+    expect(descSignal?.aborted).toBe(true);
+    expect(settled).toBe(false);
+
+    // even if a draining draft rejects or resolves after abort, no new provider write starts
+    titleDrainGate.reject(new Error("secondary title error"));
+    descDrainGate.resolve({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nLate",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+
+    await expect(runPromise).rejects.toThrow("fatal review boom");
+    expect(provider.updatePRTitle).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("drains an already-transmitted provider write on fatal gate failure while preventing subsequent writes", async () => {
+    const titleWriteStarted = deferred();
+    const titleWriteGate = deferred();
+    const reviewStarted = deferred();
+    const reviewGate = deferred<ReviewResult>();
+
+    mocks.generateConventionalTitle.mockResolvedValueOnce({
+      title: "feat: rough title",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "<!-- rusty-bot-description -->\n\n## Summary\nBody",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    mocks.runMultiCallReview.mockImplementationOnce(() => {
+      reviewStarted.resolve();
+      return reviewGate.promise;
+    });
+
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      updatePRTitle: vi.fn(() => {
+        titleWriteStarted.resolve();
+        return titleWriteGate.promise;
+      }),
+      getLabels: vi.fn().mockResolvedValue(["risk:high"]),
+      addRequiredReviewers: vi.fn().mockRejectedValue(new Error("required reviewer missing")),
+    });
+
+    let settled = false;
+    const runPromise = runPrReview(
+      makePlatform(provider, {
+        renameTitleToConventional: true,
+        generateDescription: true,
+        riskPolicy: {
+          enabled: true,
+          labelPrefix: "risk:",
+          requireLabel: false,
+          onLevel: { high: { requiredReviewers: ["sec@example.com"] } },
+        },
+      }),
+    ).catch((err: unknown) => {
+      settled = true;
+      throw err;
+    });
+
+    await Promise.all([titleWriteStarted.promise, reviewStarted.promise]);
+    // title update is already transmitted before the fatal gate error occurs
+    expect(provider.updatePRTitle).toHaveBeenCalledWith("feat: rough title");
+
+    reviewGate.resolve(review());
+    await flushMicrotasks();
+    expect(settled).toBe(false);
+
+    titleWriteGate.resolve();
+    await expect(runPromise).rejects.toThrow("required reviewer missing");
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("starts no optional or prep work on early-return skip paths", async () => {
+    const alreadyReviewed = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+    });
+    const linkedOnSameRev = vi.fn().mockResolvedValue([]);
+
+    await expect(
+      runPrReview(
+        makePlatform(alreadyReviewed, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          getLinkedTicketIds: linkedOnSameRev,
+        }),
+      ),
+    ).resolves.toBe(0);
+    expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.runOpenGrep).not.toHaveBeenCalled();
+    expect(linkedOnSameRev).not.toHaveBeenCalled();
+
+    const emptyDelta = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        title: "rough title",
+        description: "",
+      }),
+      getLastReviewedSha: vi.fn().mockResolvedValue("old"),
+      getDiffSinceSha: vi.fn().mockResolvedValue([]),
+    });
+    const linkedOnEmptyDelta = vi.fn().mockResolvedValue([]);
+
+    await expect(
+      runPrReview(
+        makePlatform(emptyDelta, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          getLinkedTicketIds: linkedOnEmptyDelta,
+        }),
+      ),
+    ).resolves.toBe(0);
+    expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.runOpenGrep).not.toHaveBeenCalled();
+    expect(linkedOnEmptyDelta).not.toHaveBeenCalled();
   });
 });
 

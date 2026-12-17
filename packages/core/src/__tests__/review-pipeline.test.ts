@@ -1580,6 +1580,112 @@ describe("runPrReview checkout", () => {
   });
 });
 
+describe("runPrReview head drift", () => {
+  const NEXT = "fedcba9876543210fedcba9876543210fedcba98";
+
+  function expectNoWrites(provider: ReturnType<typeof makeProvider>) {
+    expect(provider.deleteExistingBotComments).not.toHaveBeenCalled();
+    expect(provider.postSummaryComment).not.toHaveBeenCalled();
+    expect(provider.postInlineComments).not.toHaveBeenCalled();
+    expect(provider.updatePRTitle).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
+  }
+
+  function draftingPlatform(provider: ReturnType<typeof makeProvider>) {
+    return makePlatform(provider, { generateDescription: true, renameTitleToConventional: true });
+  }
+
+  it("stops without writes when a push lands while the full diff is read", async () => {
+    const metadata = { ...METADATA, title: "add stuff", description: "" };
+    let head = HEAD;
+    const provider = makeProvider({
+      getPRMetadata: vi.fn(async () => ({ ...metadata, headSha: head })),
+      getDiff: vi.fn(async () => {
+        head = NEXT;
+        return [PATCH];
+      }),
+    });
+
+    await expect(runPrReview(draftingPlatform(provider))).rejects.toThrow(
+      /head moved .*0123456789ab.* to .*fedcba987654/,
+    );
+    expectNoWrites(provider);
+  });
+
+  it("stops without writes when the head sha vanishes on the recheck", async () => {
+    const metadata = { ...METADATA, title: "add stuff", description: "" };
+    const { headSha: _omitted, ...withoutHead } = metadata;
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValueOnce(metadata).mockResolvedValue(withoutHead),
+    });
+
+    await expect(runPrReview(draftingPlatform(provider))).rejects.toThrow(/head sha disappeared/);
+    expectNoWrites(provider);
+  });
+
+  it("stops without writes when the recheck itself fails", async () => {
+    const metadata = { ...METADATA, title: "add stuff", description: "" };
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValueOnce(metadata)
+        .mockRejectedValue(new Error("502 bad gateway")),
+    });
+
+    await expect(runPrReview(draftingPlatform(provider))).rejects.toThrow(
+      /could not recheck the PR head/,
+    );
+    expectNoWrites(provider);
+  });
+
+  it("rechecks a stable head after the full diff and before deleting comments", async () => {
+    const order: string[] = [];
+    const provider = makeProvider({
+      getPRMetadata: vi.fn(async () => {
+        order.push("metadata");
+        return { ...METADATA };
+      }),
+      getDiff: vi.fn(async () => {
+        order.push("diff");
+        return [PATCH];
+      }),
+      deleteExistingBotComments: vi.fn(async () => {
+        order.push("delete");
+      }),
+    });
+
+    await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+
+    expect(order).toEqual(["metadata", "diff", "metadata", "delete"]);
+    expect(mocks.runMultiCallReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the unpinned fallback without a recheck when the head sha was never known", async () => {
+    const { headSha: _omitted, ...withoutHead } = METADATA;
+    const provider = makeProvider({ getPRMetadata: vi.fn().mockResolvedValue(withoutHead) });
+
+    await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+
+    expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not recheck a pinned incremental delta", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue("old"),
+      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+    });
+
+    await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+
+    expect(provider.getDiffSinceSha).toHaveBeenCalledWith("old", HEAD);
+    expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("runPrReview shared investigation context", () => {
   async function setupRepo(): Promise<{ path: string; headSha: string }> {
     const path = await mkdtemp(join(tmpdir(), "rusty-pipeline-ctx-"));

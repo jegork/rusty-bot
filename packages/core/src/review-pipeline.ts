@@ -232,6 +232,40 @@ async function resolveReviewScope(
   return { scope: { mode: "incremental", reason: "re-review of new commits" }, patches: delta };
 }
 
+/** the PR head moved, vanished or could not be rechecked while this run captured its inputs */
+export class StaleRevisionError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "StaleRevisionError";
+  }
+}
+
+// detects drift between metadata capture and the full diff; not an atomic snapshot
+async function assertHeadUnchanged(provider: GitProvider, expected: string): Promise<void> {
+  let fresh: string | undefined;
+  try {
+    fresh = (await provider.getPRMetadata()).headSha;
+  } catch (err) {
+    throw new StaleRevisionError(
+      `could not recheck the PR head after reading the diff (expected ${expected}); ` +
+        "stopping instead of reviewing a possibly stale revision",
+      { cause: err },
+    );
+  }
+  if (!fresh) {
+    throw new StaleRevisionError(
+      `the PR head sha disappeared after reading the diff (expected ${expected}); ` +
+        "stopping instead of reviewing a possibly stale revision",
+    );
+  }
+  if (fresh !== expected) {
+    throw new StaleRevisionError(
+      `the PR head moved from ${expected} to ${fresh} while the diff was read; ` +
+        "stopping so a run for the new head can review it",
+    );
+  }
+}
+
 /** everything that differs between one CI platform and another. */
 export interface ReviewPlatform {
   /** what the platform calls a change, for log messages */
@@ -753,8 +787,6 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
-  await provider.deleteExistingBotComments();
-
   const { scope, patches: rawPatches } = await resolveReviewScope(
     platform,
     originalMetadata,
@@ -762,6 +794,14 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     current,
     priorContext,
   );
+  // a full diff follows the PR's live endpoints, so a push during the read can mix revisions
+  // with the pinned reads below; detect that before any remote write. pinned incremental
+  // deltas and runs that never knew the head keep their existing handling
+  if (scope.mode === "full" && originalMetadata.headSha) {
+    await assertHeadUnchanged(provider, originalMetadata.headSha);
+  }
+
+  await provider.deleteExistingBotComments();
   const incrementalUsed = scope.mode === "incremental";
   log.info({ lastReviewed, current, files: rawPatches.length, ...scope }, "resolved review scope");
 

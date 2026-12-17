@@ -141,6 +141,10 @@ export interface IncrementalStrategy {
     current: string,
     metadata: PRMetadata,
   ): Promise<boolean | null>;
+  /** the whole PR's diff at `current` (the latest when null); without it the provider's getDiff runs */
+  getFullDiff?(current: string | null, metadata: PRMetadata): Promise<FilePatch[]>;
+  /** whether `current` is still the PR's latest revision; checked before old threads close. may throw */
+  isStillCurrent?(current: string): Promise<boolean>;
 }
 
 export function headShaIncremental(provider: GitProvider): IncrementalStrategy {
@@ -209,7 +213,9 @@ async function resolveReviewScope(
   const { provider, incremental } = platform;
   const full = async (reason: string): Promise<ResolvedScope> => ({
     scope: { mode: "full", reason },
-    patches: await provider.getDiff(),
+    patches: incremental.getFullDiff
+      ? await incremental.getFullDiff(current, metadata)
+      : await provider.getDiff(),
   });
 
   if (!lastReviewed) {
@@ -259,6 +265,27 @@ async function assertHeadUnchanged(provider: GitProvider, captured: PRMetadata):
   if (reason) {
     throw new StaleRevisionError(
       `${reason}; stopping so a run for the current revision can review it`,
+    );
+  }
+}
+
+// a revision pushed while this run read its diff must not have its threads closed by a stale run
+async function assertStillCurrent(
+  incremental: IncrementalStrategy,
+  current: string,
+): Promise<void> {
+  let stillCurrent: boolean;
+  try {
+    stillCurrent = (await incremental.isStillCurrent?.(current)) ?? true;
+  } catch {
+    // dropped, not attached as a cause: the upstream error can carry a response body
+    throw new StaleRevisionError(
+      `could not confirm revision ${current} is still the latest; stopping before any thread is closed`,
+    );
+  }
+  if (!stillCurrent) {
+    throw new StaleRevisionError(
+      `revision ${current} is no longer the latest; stopping so a run for the newer revision can review it`,
     );
   }
 }
@@ -809,6 +836,9 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   // deltas and runs that never knew the head keep their existing handling
   if (scope.mode === "full" && originalMetadata.headSha) {
     await assertHeadUnchanged(provider, originalMetadata);
+  }
+  if (current && incremental.isStillCurrent) {
+    await assertStillCurrent(incremental, current);
   }
 
   await provider.deleteExistingBotComments();

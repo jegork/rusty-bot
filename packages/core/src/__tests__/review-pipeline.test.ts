@@ -1756,6 +1756,96 @@ describe("runPrReview head drift", () => {
   });
 });
 
+describe("runPrReview captured revision strategy", () => {
+  function iterationStrategy(overrides: Record<string, unknown> = {}) {
+    return {
+      readState: vi.fn(async () => ({ lastReviewed: null, current: "7" })),
+      getDiffSince: vi.fn(async () => [PATCH]),
+      marker: (current: string) => ({ lastReviewedIteration: current }),
+      getFullDiff: vi.fn(async () => [PATCH]),
+      isStillCurrent: vi.fn(async () => true),
+      ...overrides,
+    };
+  }
+
+  function expectNoWrites(provider: ReturnType<typeof makeProvider>) {
+    expect(provider.deleteExistingBotComments).not.toHaveBeenCalled();
+    expect(provider.postSummaryComment).not.toHaveBeenCalled();
+    expect(provider.postInlineComments).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+  }
+
+  it("reads the full diff at the captured revision through the strategy", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy();
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).resolves.toBe(0);
+
+    expect(incremental.getFullDiff).toHaveBeenCalledWith(
+      "7",
+      expect.objectContaining({ headSha: HEAD }),
+    );
+    expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(incremental.isStillCurrent).toHaveBeenCalledWith("7");
+    expect(provider.postSummaryComment).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ lastReviewedIteration: "7" }),
+    );
+  });
+
+  it("does not close old threads when a newer revision lands during a full read", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy({ isStillCurrent: vi.fn(async () => false) });
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
+      /revision 7 is no longer the latest/,
+    );
+    expectNoWrites(provider);
+  });
+
+  it("does not close old threads when a push lands during an incremental read", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy({
+      readState: vi.fn(async () => ({ lastReviewed: "6", current: "7" })),
+      isStillCurrent: vi.fn(async () => false),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
+      /revision 7 is no longer the latest/,
+    );
+    expect(incremental.getDiffSince).toHaveBeenCalledWith("6", "7");
+    expectNoWrites(provider);
+  });
+
+  it("stops without the upstream body when the currency check fails", async () => {
+    const SENTINEL = "SENTINEL-ado-body-55e1";
+    const provider = makeProvider();
+    const incremental = iterationStrategy({
+      isStillCurrent: vi.fn().mockRejectedValue(new Error(SENTINEL)),
+    });
+
+    const err = (await runPrReview(makePlatform(provider, { incremental })).catch(
+      (e: unknown) => e,
+    )) as Error;
+
+    expect(err.message).toMatch(/could not confirm revision 7 is still the latest/);
+    expect(`${err.message}${err.stack}${String(err.cause)}`).not.toContain(SENTINEL);
+    expectNoWrites(provider);
+  });
+
+  it("skips the currency check when no revision was captured", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy({
+      readState: vi.fn(async () => ({ lastReviewed: null, current: null })),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).resolves.toBe(0);
+
+    expect(incremental.isStillCurrent).not.toHaveBeenCalled();
+    expect(incremental.getFullDiff).toHaveBeenCalledWith(null, expect.any(Object));
+  });
+});
+
 describe("runPrReview shared investigation context", () => {
   async function setupRepo(): Promise<{ path: string; headSha: string }> {
     const path = await mkdtemp(join(tmpdir(), "rusty-pipeline-ctx-"));

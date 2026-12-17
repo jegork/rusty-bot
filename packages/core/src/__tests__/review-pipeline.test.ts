@@ -1750,16 +1750,78 @@ describe("runPrReview shared investigation context", () => {
         .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
     });
     let peeked: unknown = "unset";
+    let keys: string[] = [];
     mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
       peeked = args[3].investigation.peekGraph();
-      expect(Object.keys(args[3].investigation).sort()).toEqual(["getFileContent", "peekGraph"]);
+      keys = Object.keys(args[3].investigation).sort();
       return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
     });
 
     await runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path }));
 
+    expect(keys).toEqual(["approximate", "getFileContent", "peekGraph"]);
     expect(peeked).toBeNull();
     expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
+  });
+
+  async function captureView(platform: ReturnType<typeof makePlatform>) {
+    let view: any;
+    mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
+      view = args[3].investigation;
+      return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
+    });
+    await runPrReview(platform);
+    return view;
+  }
+
+  it("marks reads pinned to the head commit as exact in the writer view", async () => {
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    const view = await captureView(emptyDescriptionPlatform(provider));
+
+    expect(view.approximate).toBe(false);
+  });
+
+  it("marks branch-only reads as approximate in the writer view", async () => {
+    const { headSha: _omitted, ...withoutHead } = METADATA;
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...withoutHead, description: "" }),
+    });
+
+    const view = await captureView(emptyDescriptionPlatform(provider));
+
+    expect(view.approximate).toBe(true);
+  });
+
+  it("marks an approximate checkout as approximate in the writer view", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    const view = await captureView(
+      emptyDescriptionPlatform(provider, { workspacePath: repo.path }),
+    );
+
+    expect(mocks.runMultiCallReview.mock.calls[0][4].checkout.approximate).toBe(true);
+    expect(view.approximate).toBe(true);
+  });
+
+  it("marks an exact checkout as exact in the writer view", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
+    });
+
+    const view = await captureView(
+      emptyDescriptionPlatform(provider, { workspacePath: repo.path }),
+    );
+
+    expect(view.approximate).toBe(false);
   });
 
   it("keeps a borrowed index alive until the review settles, then disposes it once", async () => {

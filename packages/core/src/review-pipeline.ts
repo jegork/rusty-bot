@@ -849,6 +849,7 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   const fetchSourceFile = (path: string) =>
     investigation.toolCache.getFileContent(path).then((r) => r.content);
   const descriptionView: DescriptionInvestigationView = {
+    approximate: investigation.toolCache.approximate,
     getFileContent: fetchSourceFile,
     peekGraph: () => investigation.peekGraph(),
   };

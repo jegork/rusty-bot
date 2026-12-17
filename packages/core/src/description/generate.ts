@@ -123,6 +123,8 @@ export interface GeneratePRDescriptionOptions {
 }
 
 export interface DescriptionInvestigationView {
+  /** true when file reads are not pinned to the PR head (branch fallback or workspace HEAD) */
+  readonly approximate: boolean;
   /** reads a PR-head file through the run's shared cache */
   getFileContent(path: string): Promise<string | null>;
   /** the run's CodeGraph index only if already built; never starts or waits for indexing */

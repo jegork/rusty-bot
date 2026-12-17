@@ -1,6 +1,6 @@
 import type { RepoCheckout } from "../repo/checkout.js";
 import type { CodeGraphIndex } from "../repo/codegraph.js";
-import type { CodeSearchResult, GitProvider } from "../types.js";
+import type { CodeSearchResult, GitProvider, GitRefKind } from "../types.js";
 import { SearchUnavailableError } from "./search-errors.js";
 
 const DEFAULT_SEARCH_COOLDOWN_MS = 60_000;
@@ -17,12 +17,21 @@ export interface CodeSource {
   getFileContent(path: string): Promise<string | null>;
 }
 
-export function providerCodeSource(provider: GitProvider, ref: string): CodeSource {
+// file reads follow `ref`; search always hits the platform's default-branch index
+export function providerCodeSource(
+  provider: GitProvider,
+  ref: string,
+  refKind?: GitRefKind,
+): CodeSource {
+  const pinned = refKind === "commit";
   return {
     scope: "remote",
-    approximate: false,
+    // a branch can move mid-run, so only reads pinned to a commit are exact head evidence
+    approximate: !pinned,
     searchCode: (query) => provider.searchCode(query),
-    getFileContent: (path) => provider.getFileContent(path, ref),
+    getFileContent: pinned
+      ? (path) => provider.getFileContent(path, ref, "commit")
+      : (path) => provider.getFileContent(path, ref),
   };
 }
 

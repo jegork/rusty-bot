@@ -125,12 +125,18 @@ async function buildRankedContextForPatches(
 ): Promise<string | undefined> {
   if (!config.enabled || patches.length === 0) return undefined;
 
-  const { checkout, provider, sourceRef } = options;
+  const { checkout, provider, sourceRef, sourceRefKind, toolCache } = options;
   let fetchFile: (path: string) => Promise<string | null>;
-  if (checkout) {
+  if (toolCache && (checkout || (provider && sourceRef))) {
+    // the run's cache reads the same source, so files the tools or the other branch fetch are reused
+    fetchFile = (path) => toolCache.getFileContent(path).then((r) => r.content);
+  } else if (checkout) {
     fetchFile = (path) => checkout.readFile(path);
   } else if (provider && sourceRef) {
-    fetchFile = (path) => provider.getFileContent(path, sourceRef);
+    fetchFile =
+      sourceRefKind === "commit"
+        ? (path) => provider.getFileContent(path, sourceRef, "commit")
+        : (path) => provider.getFileContent(path, sourceRef);
   } else {
     return undefined;
   }

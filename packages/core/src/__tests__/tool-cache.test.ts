@@ -378,7 +378,21 @@ describe("providerCodeSource", () => {
     await cache.getFileContent("x.ts");
 
     expect(cache.scope).toBe("remote");
-    expect(cache.approximate).toBe(false);
+    // a branch can move mid-run, so an unpinned read is not exact head evidence
+    expect(cache.approximate).toBe(true);
     expect(provider.getFileContent).toHaveBeenCalledWith("x.ts", "feature");
+    expect(provider.getFileContent.mock.calls[0]).toHaveLength(2);
+  });
+
+  it("pins file reads to a commit but leaves search on the default-branch index", async () => {
+    const provider = makeProvider();
+    const cache = new ToolCache(providerCodeSource(provider as any, "abc123", "commit"));
+
+    await cache.getFileContent("x.ts");
+    await cache.searchCode("q");
+
+    expect(cache.approximate).toBe(false);
+    expect(provider.getFileContent).toHaveBeenCalledWith("x.ts", "abc123", "commit");
+    expect(provider.searchCode).toHaveBeenCalledWith("q");
   });
 });

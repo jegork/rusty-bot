@@ -30,6 +30,7 @@ import type {
   TicketInfo,
   ReviewResult,
   GitProvider,
+  GitRefKind,
   PriorReviewContext,
   RiskAssessment,
 } from "../types.js";
@@ -494,6 +495,8 @@ export type ReviewTier = "skim" | "deep-review";
 export interface RunReviewOptions {
   provider?: GitProvider;
   sourceRef?: string;
+  /** "commit" when sourceRef is the PR head sha; omitted reads sourceRef as a branch */
+  sourceRefKind?: GitRefKind;
   extraTools?: ToolSet;
   languageSummary?: string;
   tier?: ReviewTier;
@@ -528,7 +531,11 @@ export interface RunReviewOptions {
 export function createToolCache(options: RunReviewOptions): ToolCache | undefined {
   if (options.checkout) return new ToolCache(checkoutCodeSource(options.checkout));
   if (options.provider) {
-    return new ToolCache(providerCodeSource(options.provider, options.sourceRef ?? "HEAD"));
+    return new ToolCache(
+      options.sourceRef
+        ? providerCodeSource(options.provider, options.sourceRef, options.sourceRefKind)
+        : providerCodeSource(options.provider, "HEAD"),
+    );
   }
   return undefined;
 }

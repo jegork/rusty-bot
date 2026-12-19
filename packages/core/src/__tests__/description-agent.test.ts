@@ -25,8 +25,19 @@ vi.mock("../agent/model.js", async (importOriginal) => ({
   resolveModel: resolveModelMock,
 }));
 
-const { generatePRDescription, TEST_DIFF_RESERVE_TOKENS } =
+const { generatePRDescription: generateDescription, TEST_DIFF_RESERVE_TOKENS } =
   await import("../description/generate.js");
+
+// every call records the same revision; the ownership tests cover the header itself
+const STAMP = { revision: "0123456789abcdef", headSha: "0123456789abcdef" };
+function generatePRDescription(
+  patches: Parameters<typeof generateDescription>[0],
+  metadata: Parameters<typeof generateDescription>[1],
+  prior?: string,
+  options: Partial<Parameters<typeof generateDescription>[3]> = {},
+) {
+  return generateDescription(patches, metadata, prior, { stamp: STAMP, ...options });
+}
 const { chooseDescriptionBudget, resolveDescriptionBudget, readDescriptionMaxSteps } =
   await import("../description/budget.js");
 const {
@@ -866,12 +877,9 @@ describe("description evidence", () => {
   });
 
   it("states the prior-body mode", async () => {
-    const { prompt } = await capturePrompt(
-      [patch("src/a.ts", 2)],
-      { incremental: true },
-      "earlier body",
-    );
+    const { prompt, result } = await capturePrompt([patch("src/a.ts", 2)], {}, "earlier body");
     expect(prompt).toContain("Prior description mode: augment");
+    expect(result.coverage.priorBody).toBe("augment");
   });
 });
 
@@ -2171,21 +2179,14 @@ describe("description evidence ids", () => {
   });
 
   it.each([false, true])(
-    "fails the draft when no usable summary remains (incremental: %s)",
-    async (incremental) => {
+    "fails the draft when no usable summary remains (augment: %s)",
+    async (augment) => {
       scriptedModel(async () =>
         textResult(answer({ summary: "Tests failed.", verification: ["Run the suite."] })),
       );
-      await expect(
-        generatePRDescription(
-          standard,
-          META,
-          incremental ? "<!-- rusty-bot-description -->\n\nOld." : "",
-          {
-            incremental,
-          },
-        ),
-      ).rejects.toThrow(/no usable summary/);
+      await expect(generatePRDescription(standard, META, augment ? "Old." : "")).rejects.toThrow(
+        /no usable summary/,
+      );
       expect(logMock.info).toHaveBeenCalledWith(
         expect.objectContaining({ stopReason: "failed" }),
         "description draft failed",
@@ -2236,17 +2237,14 @@ describe("description evidence ids", () => {
   });
 
   it("treats the prior generated description as context, not evidence", async () => {
-    const prior =
-      "<!-- rusty-bot-description -->\n\nOld claim.\n\n## Blast radius\n\n- **Old area:** old effect (`src/x.ts:1`)";
+    const prior = "Old claim.\n\n## Blast radius\n\n- **Old area:** old effect (`src/x.ts:1`)";
     const { calls } = scriptedModel(async () =>
       textResult(
         answer({ impacts: [{ area: "Old area", effect: "old effect", evidence: ["H5"] }] }),
       ),
     );
-    const result = await generatePRDescription([patch("src/a.ts", 2)], META, prior, {
-      incremental: true,
-    });
-    expect(userMessageText(calls[0])).toContain("Its claims are context, not evidence");
+    const result = await generatePRDescription([patch("src/a.ts", 2)], META, prior);
+    expect(userMessageText(calls[0])).toContain("Its claims are history, not evidence");
     expect(result.markdown).not.toContain("Old area");
   });
 });

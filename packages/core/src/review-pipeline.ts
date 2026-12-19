@@ -28,11 +28,17 @@ import {
 } from "./description/investigate.js";
 import {
   generatePRDescription,
-  isBotGeneratedDescription,
-  shouldGenerateDescription,
   type DescriptionInvestigationView,
   type GenerateDescriptionResult,
 } from "./description/generate.js";
+import {
+  authorIntentText,
+  classifyDescription,
+  isReplaceable,
+  isStampable,
+  type DescriptionOwnership,
+  type DescriptionStamp,
+} from "./description/ownership.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
 import { expandContext } from "./diff/context.js";
 import { filterFiles } from "./diff/filter.js";
@@ -588,13 +594,10 @@ function createDeadlineSignal(
   };
 }
 
-function buildReviewMetadata(original: PRMetadata): PRMetadata {
-  if (!isBotGeneratedDescription(original.description)) {
-    return { ...original };
-  }
-  // exclude bot-written descriptions from review prompts and ticket extraction
-  // so generated prose cannot act as author intent on reruns
-  return { ...original, description: "" };
+// generated prose, and anything opening with a bot marker, must not act as author intent on
+// reruns: it is kept out of review prompts and ticket extraction. a plain human body is kept
+function buildReviewMetadata(original: PRMetadata, ownership: DescriptionOwnership): PRMetadata {
+  return { ...original, description: authorIntentText(ownership) };
 }
 
 async function draftTitle(
@@ -663,22 +666,198 @@ async function publishTitle(
   }
 }
 
-/** the one policy deciding whether this run drafts a description at all */
-function isDescriptionWriterEnabled(platform: ReviewPlatform, metadata: PRMetadata): boolean {
-  return platform.generateDescription && shouldGenerateDescription(metadata.description);
+type DescriptionSkipReason =
+  | "protected"
+  | "unknown-revision"
+  | "baseline-unavailable"
+  | "baseline-timeout"
+  | "baseline-empty"
+  | "baseline-mismatch"
+  | "no-snapshot-capability"
+  | "snapshot-failed"
+  | "body-changed"
+  | "head-moved"
+  | "revision-moved"
+  | "revision-check-failed"
+  | "cancelled";
+
+function skipDescription(reason: DescriptionSkipReason, extra?: Record<string, unknown>): null {
+  log.info({ reason, ...extra }, "skipped the description update");
+  return null;
 }
 
-interface DescriptionJob {
+function refuseWrite(reason: DescriptionSkipReason): false {
+  skipDescription(reason);
+  return false;
+}
+
+// a late baseline read is ignored rather than awaited, so it never delays or feeds a write
+const BASELINE_READ_TIMEOUT_MS = 15_000;
+
+/** what the writer is given: one complete baseline, or a verified briefing and the delta since */
+interface DescriptionInput {
   patches: FilePatch[];
   /** changed files the ignore patterns removed; counted, never named. binaries are not among them */
   filteredOut: number;
-  incremental: boolean;
-  view: DescriptionInvestigationView;
+  /** the earlier briefing, header stripped; present only when `patches` is the delta since it */
+  priorBriefing?: string;
+  stamp: DescriptionStamp;
   budget: DescriptionBudget;
+}
+
+interface DescriptionJob extends DescriptionInput {
+  view: DescriptionInvestigationView;
   ticketsPromise: Promise<{ tickets: TicketInfo[] }>;
 }
 
-// only called for runs isDescriptionWriterEnabled admitted
+interface BaselineContext {
+  platform: ReviewPlatform;
+  ownership: DescriptionOwnership;
+  metadata: PRMetadata;
+  scope: ReviewScope;
+  /** the review's own read, before any filter */
+  rawPatches: FilePatch[];
+  lastReviewed: string | null;
+  current: string | null;
+  isHidden: (path: string) => boolean;
+  signal: AbortSignal;
+}
+
+// the writer's path decision, shared with its tools, without the review's binary filter: a
+// binary is listed, just not shown. the budget is chosen here, once, from the unfiltered input
+function writerInput(
+  raw: FilePatch[],
+  stamp: DescriptionStamp,
+  isHidden: (path: string) => boolean,
+  priorBriefing?: string,
+): DescriptionInput {
+  const patches = raw.filter((p) => !isHidden(p.path));
+  return {
+    patches,
+    filteredOut: raw.length - patches.length,
+    ...(priorBriefing !== undefined && { priorBriefing }),
+    stamp,
+    budget: resolveDescriptionBudget(raw),
+  };
+}
+
+/**
+ * an earlier briefing may be extended with the delta only when it is untouched, complete and
+ * written for exactly the revision the delta starts from. on sha platforms the revision is the
+ * head, so the two recorded fields must agree; an azure devops iteration id is compared as is
+ */
+function canAugment(
+  ownership: DescriptionOwnership,
+  lastReviewed: string | null,
+  stamp: DescriptionStamp,
+): ownership is Extract<DescriptionOwnership, { kind: "unchanged-generated" }> {
+  if (ownership.kind !== "unchanged-generated" || ownership.partial || !lastReviewed) return false;
+  if (ownership.stamp.revision !== lastReviewed) return false;
+  const shaRevisions = stamp.revision === stamp.headSha;
+  return !shaRevisions || ownership.stamp.headSha === ownership.stamp.revision;
+}
+
+class BaselineMismatchError extends Error {
+  constructor() {
+    super("the full diff could not be tied to the captured revision");
+    this.name = "BaselineMismatchError";
+  }
+}
+
+/** one read of the whole PR at the captured revision, for a description the delta cannot extend */
+async function readFullBaseline(
+  platform: ReviewPlatform,
+  metadata: PRMetadata,
+  current: string,
+): Promise<FilePatch[]> {
+  const { provider, incremental } = platform;
+  if (incremental.getFullDiff) {
+    const { patches, revision } = await incremental.getFullDiff(current, metadata);
+    if (revision !== current) throw new BaselineMismatchError();
+    return patches;
+  }
+  const patches = await provider.getDiff();
+  // the live endpoint is tied to the captured head only by a side-effect-free recheck after it
+  const expected = { headSha: metadata.headSha ?? "", targetBranch: metadata.targetBranch };
+  const drift = provider.checkRevisionUnchanged
+    ? await provider.checkRevisionUnchanged(expected)
+    : describeMetadataDrift(expected, await provider.getPRMetadata());
+  if (drift) throw new BaselineMismatchError();
+  return patches;
+}
+
+type CutoffResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; reason: "timeout" }
+  | { ok: false; reason: "aborted" }
+  | { ok: false; reason: "failed"; error: unknown };
+
+function withCutoff<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<CutoffResult<T>> {
+  return new Promise<CutoffResult<T>>((resolve) => {
+    let done = false;
+    const finish = (result: CutoffResult<T>) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = () => finish({ ok: false, reason: "aborted" });
+    // a result that arrives after the cutoff is dropped by `done`
+    const timer = setTimeout(() => finish({ ok: false, reason: "timeout" }), timeoutMs);
+    timer.unref();
+    if (signal.aborted) {
+      finish({ ok: false, reason: "aborted" });
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => finish({ ok: true, value }),
+      (error: unknown) => finish({ ok: false, reason: "failed", error }),
+    );
+  });
+}
+
+/**
+ * the input the description is written from, chosen apart from the review's scope: a full run
+ * reuses the review's read, an eligible incremental run extends the verified briefing with the
+ * delta, and any other run reads the whole PR once. null skips the optional update
+ */
+async function selectDescriptionBaseline(ctx: BaselineContext): Promise<DescriptionInput | null> {
+  const { ownership, metadata, current } = ctx;
+  if (!isReplaceable(ownership)) {
+    return skipDescription("protected", {
+      ownership: ownership.kind === "protected" ? ownership.reason : ownership.kind,
+    });
+  }
+  const stamp = { revision: current ?? "", headSha: metadata.headSha ?? "" };
+  // a body that cannot record its revision could never be recognized again, so no tokens go to it
+  if (!isStampable(stamp)) return skipDescription("unknown-revision");
+  if (ctx.scope.mode === "full") return writerInput(ctx.rawPatches, stamp, ctx.isHidden);
+  if (canAugment(ownership, ctx.lastReviewed, stamp)) {
+    return writerInput(ctx.rawPatches, stamp, ctx.isHidden, ownership.body);
+  }
+  const read = await withCutoff(
+    readFullBaseline(ctx.platform, metadata, stamp.revision),
+    BASELINE_READ_TIMEOUT_MS,
+    ctx.signal,
+  );
+  if (!read.ok) {
+    if (read.reason === "timeout") return skipDescription("baseline-timeout");
+    if (read.reason === "aborted") return skipDescription("cancelled");
+    return skipDescription(
+      read.error instanceof BaselineMismatchError ? "baseline-mismatch" : "baseline-unavailable",
+    );
+  }
+  if (read.value.length === 0) return skipDescription("baseline-empty");
+  return writerInput(read.value, stamp, ctx.isHidden);
+}
+
+// only called for jobs selectDescriptionBaseline admitted
 async function draftDescription(
   platform: ReviewPlatform,
   originalMetadata: PRMetadata,
@@ -697,20 +876,17 @@ async function draftDescription(
       ),
       signal,
     );
-    const result = await generatePRDescription(
-      job.patches,
-      originalMetadata,
-      originalMetadata.description,
-      {
-        incremental: job.incremental,
-        abortSignal: signal,
-        investigation: job.view,
-        tickets,
-        maxSteps: job.budget.maxSteps,
-        filteredOut: job.filteredOut,
-        diagramFormat: platform.descriptionDiagramFormat ?? "text",
-      },
-    );
+    const maxLength = platform.provider.maxDescriptionLength;
+    const result = await generatePRDescription(job.patches, originalMetadata, job.priorBriefing, {
+      stamp: job.stamp,
+      ...(maxLength !== undefined && { maxLength }),
+      abortSignal: signal,
+      investigation: job.view,
+      tickets,
+      maxSteps: job.budget.maxSteps,
+      filteredOut: job.filteredOut,
+      diagramFormat: platform.descriptionDiagramFormat ?? "text",
+    });
     if (isSignalAborted(signal)) {
       if (!isSignalAborted(parentSignal)) {
         log.warn(
@@ -734,22 +910,55 @@ async function draftDescription(
   }
 }
 
+/**
+ * rereads the description and head right before the write and replaces the body only when
+ * neither changed since the run captured them. this narrows the window but is not a
+ * compare-and-swap: none of the platforms offers a conditional description update, so an edit
+ * landing between the reread and the write is still overwritten. the write is tried once
+ */
 async function publishDescription(
   platform: ReviewPlatform,
   result: GenerateDescriptionResult,
-): Promise<void> {
+  captured: { description: string; headSha: string; revision: string },
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { provider, incremental } = platform;
+  if (!provider.readDescriptionSnapshot) return refuseWrite("no-snapshot-capability");
+  let snapshot: { description: string; headSha: string | null };
   try {
-    await platform.provider.updatePRDescription(result.markdown);
-    log.info(
-      { model: result.modelUsed, tokens: result.tokenCount },
-      `generated ${platform.label} description`,
-    );
+    snapshot = await provider.readDescriptionSnapshot();
+  } catch {
+    return refuseWrite("snapshot-failed");
+  }
+  if (isSignalAborted(signal)) return refuseWrite("cancelled");
+  if (snapshot.description !== captured.description) {
+    return refuseWrite("body-changed");
+  }
+  if (snapshot.headSha !== captured.headSha) return refuseWrite("head-moved");
+  if (incremental.isStillCurrent) {
+    let stillCurrent: boolean;
+    try {
+      stillCurrent = await incremental.isStillCurrent(captured.revision);
+    } catch {
+      return refuseWrite("revision-check-failed");
+    }
+    if (!stillCurrent) return refuseWrite("revision-moved");
+  }
+  if (isSignalAborted(signal)) return refuseWrite("cancelled");
+  try {
+    await provider.updatePRDescription(result.markdown);
   } catch (err) {
     log.warn(
       summarizeOptionalFailure("description-publish", err),
       `failed to generate ${platform.label} description, continuing with review`,
     );
+    return false;
   }
+  log.info(
+    { model: result.modelUsed, tokens: result.tokenCount, partial: result.partial },
+    `generated ${platform.label} description`,
+  );
+  return true;
 }
 
 async function resolveTickets(platform: ReviewPlatform, metadata: PRMetadata) {
@@ -815,7 +1024,11 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
 
   const rawMetadata = await provider.getPRMetadata();
   const originalMetadata: PRMetadata = Object.freeze({ ...rawMetadata });
-  const reviewMetadata: PRMetadata = Object.freeze(buildReviewMetadata(originalMetadata));
+  // the raw body stays in originalMetadata for the recheck right before a description write
+  const ownership = classifyDescription(originalMetadata.description);
+  const reviewMetadata: PRMetadata = Object.freeze(
+    buildReviewMetadata(originalMetadata, ownership),
+  );
   log.info(
     {
       prId: originalMetadata.id,
@@ -978,47 +1191,55 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   // start description drafting once tickets resolve (or after required model work at concurrency 1),
   // without waiting on scan or skills
   const descriptionGate = deferOptionalModelWork ? requiredModelWorkDone : ticketsPromise;
-  // budget, tools and commit range exist only for a run that drafts; the budget is chosen
-  // before the job starts, from every selected patch, so its single deadline is fixed up front
-  const descriptionJob: DescriptionJob | null = isDescriptionWriterEnabled(
-    platform,
-    originalMetadata,
-  )
-    ? (() => {
-        const commitRange = describeCommitRange({
-          checkout: investigation.checkout,
-          gitHistory: investigation.gitHistory,
-          headSha: originalMetadata.headSha,
-        });
-        // the writer's path decision, shared with its tools, without the review's binary
-        // filter: a binary is listed, just not shown
-        const isHidden = descriptionPathGuard(config.ignorePatterns);
-        const patches = rawPatches.filter((p) => !isHidden(p.path));
-        return {
-          patches,
-          filteredOut: rawPatches.length - patches.length,
-          incremental: incrementalUsed,
-          budget: resolveDescriptionBudget(rawPatches),
-          ticketsPromise,
-          view: {
-            approximate: investigation.toolCache.approximate,
-            getFileContent: fetchSourceFile,
-            tools: createDescriptionToolFactories(investigation, {
-              requiredReviewDone: () => requiredReviewDone,
-              ignorePatterns: config.ignorePatterns,
-            }),
-            ...(commitRange && { commitRange }),
-          },
-        };
-      })()
-    : null;
-  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionJob
-    ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
-        shouldStart
-          ? draftDescription(platform, originalMetadata, descriptionJob, optionalAbort.signal)
-          : null,
-      )
+  // the writer's input is chosen apart from the review's scope; its budget is fixed once from
+  // that input, before the job starts, so its single deadline is known up front
+  const descriptionInputPromise: Promise<DescriptionInput | null> = platform.generateDescription
+    ? selectDescriptionBaseline({
+        platform,
+        ownership,
+        metadata: originalMetadata,
+        scope,
+        rawPatches,
+        lastReviewed,
+        current,
+        isHidden: descriptionPathGuard(config.ignorePatterns),
+        signal: optionalAbort.signal,
+      }).catch(() => skipDescription("baseline-unavailable"))
     : Promise.resolve(null);
+  // tools and commit range exist only for a run that drafts
+  const descriptionJobPromise: Promise<DescriptionJob | null> = descriptionInputPromise.then(
+    (input) => {
+      if (!input) return null;
+      const commitRange = describeCommitRange({
+        checkout: investigation.checkout,
+        gitHistory: investigation.gitHistory,
+        headSha: originalMetadata.headSha,
+      });
+      return {
+        ...input,
+        ticketsPromise,
+        view: {
+          approximate: investigation.toolCache.approximate,
+          getFileContent: fetchSourceFile,
+          tools: createDescriptionToolFactories(investigation, {
+            requiredReviewDone: () => requiredReviewDone,
+            ignorePatterns: config.ignorePatterns,
+          }),
+          ...(commitRange && { commitRange }),
+        },
+      };
+    },
+  );
+  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> =
+    descriptionJobPromise.then((job) =>
+      job
+        ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
+            shouldStart
+              ? draftDescription(platform, originalMetadata, job, optionalAbort.signal)
+              : null,
+          )
+        : null,
+    );
 
   // serialize optional PR writes (title then body) independently of review publication
   const optionalWorkPromise: Promise<void> = (async () => {
@@ -1028,7 +1249,16 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     }
     const descriptionDraft = await descriptionDraftPromise;
     if (descriptionDraft && !isSignalAborted(optionalAbort.signal)) {
-      await publishDescription(platform, descriptionDraft);
+      await publishDescription(
+        platform,
+        descriptionDraft,
+        {
+          description: originalMetadata.description,
+          headSha: originalMetadata.headSha ?? "",
+          revision: current ?? "",
+        },
+        optionalAbort.signal,
+      );
     }
   })();
   optionalWorkPromise.catch(() => undefined);

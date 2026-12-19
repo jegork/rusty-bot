@@ -34,7 +34,9 @@ export type BriefingSection =
   | "breaking-changes"
   | "migration-notes"
   | "how-to-verify"
-  | "coverage";
+  | "coverage"
+  /** a note naming the sections left out to fit the platform's length limit */
+  | "omitted";
 
 /** one self-contained piece of markdown; a caller over a platform limit can drop whole blocks */
 export interface BriefingBlock {
@@ -278,7 +280,9 @@ function escapeMarkdown(text: string): string {
 
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
-  const cut = text.slice(0, max - 1);
+  let cut = text.slice(0, max - 1);
+  // never leave half of a surrogate pair behind
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
   const space = cut.lastIndexOf(" ");
   return (space > max / 2 ? cut.slice(0, space) : cut) + "…";
 }
@@ -495,4 +499,65 @@ export function renderBriefingBlocks(
 
   add("coverage", coverageCaveat(options.coverage));
   return blocks;
+}
+
+/** whole blocks a caller over the length limit drops, first to last */
+export const DROP_ORDER: readonly BriefingSection[] = [
+  "how-it-works",
+  "cleared",
+  "how-to-verify",
+  "blast-radius",
+  "before-after",
+  "what-must-hold",
+  "risks",
+];
+
+const SECTION_TITLES: Partial<Record<BriefingSection, string>> = {
+  "how-it-works": "How it works",
+  cleared: "Cleared concerns",
+  "how-to-verify": "How to verify",
+  "blast-radius": "Blast radius",
+  "before-after": "Before and after",
+  "what-must-hold": "What must hold",
+  risks: "Risks",
+};
+
+const BLOCK_SEPARATOR = "\n\n";
+
+function joinedLength(blocks: BriefingBlock[]): number {
+  return blocks.reduce(
+    (n, b, i) => n + b.markdown.length + (i > 0 ? BLOCK_SEPARATOR.length : 0),
+    0,
+  );
+}
+
+function omissionNote(dropped: BriefingSection[]): BriefingBlock {
+  const names = dropped.map((s) => SECTION_TITLES[s] ?? s).join(", ");
+  return {
+    section: "omitted",
+    markdown: `_Left out to fit the platform's length limit: ${names}._`,
+  };
+}
+
+/**
+ * the blocks that fit `room` characters once joined, dropping whole blocks in DROP_ORDER and
+ * naming them in a closing note. nothing is ever cut inside a block, so no fence, table or
+ * surrogate pair is split. null when the summary, breaking changes, migration notes, coverage
+ * caveat and note together still do not fit
+ */
+export function fitBriefingBlocks(
+  blocks: BriefingBlock[],
+  room: number,
+): { blocks: BriefingBlock[]; dropped: BriefingSection[] } | null {
+  if (joinedLength(blocks) <= room) return { blocks, dropped: [] };
+  let kept = blocks;
+  const dropped: BriefingSection[] = [];
+  for (const section of DROP_ORDER) {
+    if (!kept.some((b) => b.section === section)) continue;
+    kept = kept.filter((b) => b.section !== section);
+    dropped.push(section);
+    const withNote = [...kept, omissionNote(dropped)];
+    if (joinedLength(withNote) <= room) return { blocks: withNote, dropped };
+  }
+  return null;
 }

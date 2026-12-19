@@ -302,6 +302,14 @@ export interface CapturedRevision {
   targetBranch: string;
 }
 
+/** the PR's description and head as they are now, read for a recheck right before a write */
+export interface DescriptionSnapshot {
+  /** the raw body, "" when there is none */
+  description: string;
+  /** null when the platform did not report one */
+  headSha: string | null;
+}
+
 export interface GitProvider {
   getDiff(): Promise<FilePatch[]>;
   /**
@@ -317,6 +325,14 @@ export interface GitProvider {
   postInlineComments(findings: Finding[]): Promise<void>;
   deleteExistingBotComments(): Promise<void>;
   updatePRDescription(description: string): Promise<void>;
+  /**
+   * side-effect-free reread of the current description and head, compared with what the run
+   * captured right before the description is replaced. must not update state later writes
+   * rely on, such as inline-comment anchors. without it no generated description is written
+   */
+  readDescriptionSnapshot?(): Promise<DescriptionSnapshot>;
+  /** the platform's limit on a description, in JS string length; unlimited when absent */
+  readonly maxDescriptionLength?: number;
   updatePRTitle(title: string): Promise<void>;
   /** read the sha embedded in a previously-posted summary comment, if any */
   getLastReviewedSha?(): Promise<string | null>;

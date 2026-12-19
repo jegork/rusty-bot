@@ -6,7 +6,8 @@ import {
   renderDiagram,
   type CheckedDiagram,
 } from "../description/diagram.js";
-import { formatDescription } from "../description/generate.js";
+import { formatDescription, type FormatDescriptionOptions } from "../description/generate.js";
+import { stampDescription } from "../description/ownership.js";
 import type { DescriptionDiagram, PRDescriptionOutput } from "../description/schema.js";
 
 const E = ["H1"];
@@ -298,13 +299,16 @@ describe("How it works in the briefing", () => {
   const evidence = {
     get: (id: string) => (id === "H1" ? { kind: "hunk" as const, pointer: "a.ts:1" } : undefined),
   };
+  const STAMP = { revision: "0123456789abcdef", headSha: "0123456789abcdef" };
+  const fmt = (out: PRDescriptionOutput, options: Partial<FormatDescriptionOptions>) =>
+    formatDescription(out, { stamp: STAMP, ...options });
 
   it("renders mermaid where the platform asks for it and text by default", () => {
-    const mermaid = formatDescription(output, undefined, { evidence, diagramFormat: "mermaid" });
+    const mermaid = fmt(output, { evidence, diagramFormat: "mermaid" });
     expect(mermaid).toContain(
       "## How it works\n\n```mermaid\n" + GOLDEN.sequence + "\n```\n\nSources: `a.ts:1`",
     );
-    const text = formatDescription(output, undefined, { evidence });
+    const text = fmt(output, { evidence });
     expect(text).toContain(
       "## How it works\n\n1. Webhook: starts a run → Review pipeline\n" +
         "2. Review pipeline: asks for tickets → Ticket resolver\n" +
@@ -379,19 +383,18 @@ describe("How it works in the briefing", () => {
   });
 
   it("keeps the summary when the diagram is rejected", () => {
-    const result = formatDescription(
+    const result = fmt(
       { ...output, diagram: { ...FIXTURES.sequence, nodes: ["A", "B"] } },
-      undefined,
       { evidence, diagramFormat: "mermaid" },
     );
     expect(result).toBe(
-      "<!-- rusty-bot-description -->\n\nThe review now uses the author's original description.\n",
+      stampDescription(STAMP, false, "The review now uses the author's original description."),
     );
   });
 
   it("shows no diagram whose edges only a ticket backs", () => {
     const ticketOnly = { get: () => ({ kind: "ticket" as const, pointer: "PROJ-1" }) };
-    const result = formatDescription(output, undefined, {
+    const result = fmt(output, {
       evidence: ticketOnly,
       diagramFormat: "mermaid",
     });

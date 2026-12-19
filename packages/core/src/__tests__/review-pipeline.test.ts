@@ -677,6 +677,22 @@ describe("runTriagedReview", () => {
       triageTokenCount: 5,
     });
   });
+
+  it("forwards config.conventionFile to runCascadeReview when cascade is enabled", async () => {
+    mocks.isCascadeEnabled.mockReturnValue(true);
+    mocks.runTriage.mockResolvedValue({
+      files: [{ path: PATCH.path, classification: "deep-review", reason: "r" }],
+      modelUsed: "t",
+      tokenCount: 5,
+    });
+
+    await runTriagedReview({
+      ...base,
+      config: { ...base.config, conventionFile: "cascade rules" },
+    });
+
+    expect(mocks.runCascadeReview.mock.calls[0][2].conventionFile).toBe("cascade rules");
+  });
 });
 
 describe("runPrReview risk policy", () => {
@@ -1465,5 +1481,44 @@ describe("runPrReview design pass", () => {
   it("does not run when the flag is off", async () => {
     await runPrReview(makePlatform(makeProvider()));
     expect(mocks.applyDesignPass).not.toHaveBeenCalled();
+  });
+
+  it("passes the already-loaded target-branch convention file to applyDesignPass without duplicate reads", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+    const provider = makeProvider({
+      getFileContent: vi.fn(async (path: string, ref: string) =>
+        path === ".rusty-bot.md" && ref === "main" ? "target-branch rules" : null,
+      ),
+    });
+
+    await runPrReview(makePlatform(provider));
+
+    const [, , , , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toEqual({ conventionFile: "target-branch rules" });
+    const conventionReads = provider.getFileContent.mock.calls.filter(
+      ([path]) => path === ".rusty-bot.md",
+    );
+    expect(conventionReads).toEqual([[".rusty-bot.md", "main"]]);
+  });
+
+  it("passes no convention file to applyDesignPass when none exists on the target branch", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+
+    await runPrReview(makePlatform(makeProvider()));
+
+    const [, , , , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toBeUndefined();
   });
 });

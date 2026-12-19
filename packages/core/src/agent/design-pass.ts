@@ -7,7 +7,7 @@ import { normalizePath } from "../diff/normalize-path.js";
 import { logger } from "../logger.js";
 import type { FilePatch, Finding, PRMetadata, ReviewResult } from "../types.js";
 import { generateStructured } from "./generate.js";
-import { judgeFindings, resolveJudgeConfig } from "./judge.js";
+import { judgeFindings, resolveJudgeConfig, type JudgeConfig } from "./judge.js";
 import { resolveReviewPassModelConfigs } from "./model.js";
 import { deriveMergedRecommendation } from "./recommendation.js";
 import { FocusAreaSchema, SeveritySchema } from "./schema.js";
@@ -132,6 +132,11 @@ export async function runDesignPass(
   return { findings, tokenCount: response.usage.totalTokens ?? 0, modelUsed };
 }
 
+export interface ApplyDesignPassOptions {
+  /** already-loaded target-ref repository convention guidance shared with reviewers */
+  conventionFile?: string;
+}
+
 /**
  * runs the design pass and publishes only what the judge confirms. without the
  * judge nothing would stand between one model's opinion and an inline comment,
@@ -142,6 +147,7 @@ export async function applyDesignPass(
   patches: readonly FilePatch[],
   prMetadata: PRMetadata,
   maxTokens: number,
+  options?: ApplyDesignPassOptions,
 ): Promise<ReviewResult> {
   const judge = resolveJudgeConfig();
   if (!judge.enabled) {
@@ -161,7 +167,10 @@ export async function applyDesignPass(
     return { ...review, designPass: { raised: 0, published: 0, tokenCount: pass.tokenCount } };
   }
 
-  const judged = await judgeFindings(pass.findings, patches, judge, {
+  const judgeConfig: JudgeConfig = options?.conventionFile
+    ? { ...judge, conventionFile: options.conventionFile }
+    : judge;
+  const judged = await judgeFindings(pass.findings, patches, judgeConfig, {
     alreadyReported: review.findings,
     rubric: designRubric(judge.threshold),
   });

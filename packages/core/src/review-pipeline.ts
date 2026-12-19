@@ -597,7 +597,13 @@ export async function runPrReview(platform: ReviewPlatform): Promise<number> {
 
   // only a whole-PR review sees every file side by side; a delta would hide the other copies
   if (scope.mode === "full" && isDesignPassEnabled()) {
-    review = await applyDesignPass(review, reviewable, metadata, platform.maxTokens);
+    review = await applyDesignPass(
+      review,
+      reviewable,
+      metadata,
+      platform.maxTokens,
+      config.conventionFile ? { conventionFile: config.conventionFile } : undefined,
+    );
   }
   review.reviewScope = scope;
   review.openGrepStats = {

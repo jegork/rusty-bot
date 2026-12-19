@@ -1,5 +1,5 @@
 import { logger } from "../logger.js";
-import { runGit, type GitRunError } from "./checkout.js";
+import { runGit, safeRunFailure } from "./checkout.js";
 
 const log = logger.child({ module: "git-history" });
 
@@ -93,8 +93,7 @@ export class GitHistory {
     try {
       return parseLog(await runGit(this.repoPath, args, { timeoutMs: HISTORY_TIMEOUT_MS }));
     } catch (err) {
-      const e = err as GitRunError;
-      log.warn({ err, path, query, stderr: e.stderr?.trim() }, "git log failed");
+      log.warn(safeRunFailure(err), "git log failed");
       throw new Error("git history lookup failed");
     }
   }

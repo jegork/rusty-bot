@@ -3,9 +3,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { gitEnv } from "../repo/git-env.js";
 import { GitHistory, HISTORY_COMMIT_LIMIT, HISTORY_FILES_PER_COMMIT } from "../repo/history.js";
+
+const logMock = vi.hoisted(() => {
+  const m: Record<string, unknown> = {};
+  for (const level of ["trace", "debug", "info", "warn", "error", "fatal"]) m[level] = vi.fn();
+  m.child = () => m;
+  return m as Record<"info" | "warn", ReturnType<typeof vi.fn>> & { child: () => unknown };
+});
+vi.mock("../logger.js", () => ({ logger: logMock, flushLogger: vi.fn() }));
 
 const execFileAsync = promisify(execFile);
 
@@ -189,4 +197,23 @@ describe("GitHistory.log caps", () => {
 
 afterAll(async () => {
   await Promise.all(tempDirs.map((d) => rm(d, { recursive: true, force: true })));
+});
+
+describe("GitHistory failure logging", () => {
+  it("logs no message, stderr, path, query or argv when a lookup fails", async () => {
+    logMock.warn.mockClear();
+    const history = new GitHistory(
+      join(tmpdir(), "rusty-missing-SENTINEL_REPO_DIR"),
+      "main",
+      "a".repeat(40),
+    );
+
+    await expect(history.log({ path: "SENTINEL_PATH", query: "SENTINEL_QUERY" })).rejects.toThrow(
+      "git history lookup failed",
+    );
+
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    expect(logged).not.toMatch(/SENTINEL|stderr|--max-count/);
+    expect(logMock.warn.mock.calls[0][0]).toEqual({ errorCode: "ENOENT" });
+  });
 });

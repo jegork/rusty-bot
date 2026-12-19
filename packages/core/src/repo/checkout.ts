@@ -18,6 +18,26 @@ export interface GitRunError extends Error {
   stderr?: string;
 }
 
+/**
+ * what a failed git or codegraph run may log: exit status and node's error code only. the error
+ * message, stderr and argv can carry paths, queries and repository content, so they never do.
+ */
+export function safeRunFailure(err: unknown): {
+  exitCode?: number;
+  errorCode?: string;
+  signal?: string;
+  killed?: boolean;
+} {
+  if (typeof err !== "object" || err === null) return {};
+  const { code, signal, killed } = err as { code?: unknown; signal?: unknown; killed?: unknown };
+  return {
+    ...(typeof code === "number" && { exitCode: code }),
+    ...(typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code) && { errorCode: code }),
+    ...(typeof signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(signal) && { signal }),
+    ...(killed === true && { killed: true }),
+  };
+}
+
 // callback form rather than promisify so a test spy on execFile still behaves
 // like the real thing (promisify relies on execFile's custom symbol).
 export function runGit(
@@ -86,10 +106,7 @@ export class RepoCheckout {
       if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" && e.stdout) {
         return parseGrepLines(e.stdout, `${this.tree}:`);
       }
-      log.warn(
-        { err, query, tree: this.tree, stderr: e.stderr?.trim() },
-        "git grep failed, returning no results",
-      );
+      log.warn(safeRunFailure(e), "git grep failed, returning no results");
       return [];
     }
   }
@@ -102,10 +119,7 @@ export class RepoCheckout {
       const e = err as GitRunError;
       // 128 is git's "no such path in tree"
       if (e.code !== 128) {
-        log.warn(
-          { err, path, tree: this.tree, stderr: e.stderr?.trim() },
-          "git show failed, treating file as missing",
-        );
+        log.warn(safeRunFailure(e), "git show failed, treating file as missing");
       }
       return null;
     }

@@ -12,6 +12,14 @@ import { resolveRepoCheckout } from "../repo/resolve.js";
 // real child_process, only wrapped so argv/env of each spawn can be inspected
 vi.mock("node:child_process", { spy: true });
 
+const logMock = vi.hoisted(() => {
+  const m: Record<string, unknown> = {};
+  for (const level of ["trace", "debug", "info", "warn", "error", "fatal"]) m[level] = vi.fn();
+  m.child = () => m;
+  return m as Record<"info" | "warn", ReturnType<typeof vi.fn>> & { child: () => unknown };
+});
+vi.mock("../logger.js", () => ({ logger: logMock, flushLogger: vi.fn() }));
+
 const execFileAsync = promisify(execFile);
 
 // git hooks export GIT_DIR / GIT_INDEX_FILE etc. when the suite runs from
@@ -347,3 +355,37 @@ function configPairs(env: NodeJS.ProcessEnv): [string, string][] {
     env[`GIT_CONFIG_VALUE_${i}`] ?? "",
   ]);
 }
+
+describe("RepoCheckout failure logging", () => {
+  it("logs no message, stderr, path, query or argv when a lookup fails", async () => {
+    logMock.warn.mockClear();
+    const missing = join(await tempDir("rusty-gone-"), "SENTINEL_REPO_DIR");
+    const checkout = new RepoCheckout({ repoPath: missing, tree: "HEAD", approximate: true });
+
+    expect(await checkout.grep("SENTINEL_QUERY")).toEqual([]);
+    expect(await checkout.readFile("SENTINEL_PATH.ts")).toBeNull();
+
+    expect(logMock.warn).toHaveBeenCalledTimes(2);
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    for (const sentinel of ["SENTINEL_REPO_DIR", "SENTINEL_QUERY", "SENTINEL_PATH", "stderr"]) {
+      expect(logged).not.toContain(sentinel);
+    }
+    expect(logMock.warn.mock.calls[0][0]).toEqual({ errorCode: "ENOENT" });
+  });
+
+  it("logs only the exit status when git itself fails", async () => {
+    logMock.warn.mockClear();
+    const { path } = await setupRepo();
+    const checkout = new RepoCheckout({
+      repoPath: path,
+      tree: "SENTINEL_TREE",
+      approximate: false,
+    });
+
+    expect(await checkout.grep("SENTINEL_QUERY")).toEqual([]);
+
+    const [fields] = logMock.warn.mock.calls[0] as [Record<string, unknown>];
+    expect(Object.keys(fields)).toEqual(["exitCode"]);
+    expect(JSON.stringify(logMock.warn.mock.calls)).not.toMatch(/SENTINEL|rusty-/);
+  });
+});

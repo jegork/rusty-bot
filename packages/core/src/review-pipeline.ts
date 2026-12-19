@@ -21,6 +21,7 @@ import { fetchConventionFile } from "./convention-file.js";
 import { resolveDescriptionBudget, type DescriptionBudget } from "./description/budget.js";
 import {
   createDescriptionToolFactories,
+  descriptionPathGuard,
   describeCommitRange,
   untilAborted,
 } from "./description/investigate.js";
@@ -33,7 +34,7 @@ import {
 } from "./description/generate.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
 import { expandContext } from "./diff/context.js";
-import { createIgnoreMatcher, filterFiles } from "./diff/filter.js";
+import { filterFiles } from "./diff/filter.js";
 import { summarizeLanguages } from "./diff/language.js";
 import { formatSummaryComment } from "./formatter/summary.js";
 import { formatMissingRiskLabelComment, formatRiskDisagreementComment } from "./formatter/risk.js";
@@ -985,9 +986,10 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
           gitHistory: investigation.gitHistory,
           headSha: originalMetadata.headSha,
         });
-        // the review's ignore rules without its binary filter: a binary is listed, just not shown
-        const isIgnored = createIgnoreMatcher(config.ignorePatterns);
-        const patches = rawPatches.filter((p) => !isIgnored(p.path));
+        // the writer's path decision, shared with its tools, without the review's binary
+        // filter: a binary is listed, just not shown
+        const isHidden = descriptionPathGuard(config.ignorePatterns);
+        const patches = rawPatches.filter((p) => !isHidden(p.path));
         return {
           patches,
           filteredOut: rawPatches.length - patches.length,

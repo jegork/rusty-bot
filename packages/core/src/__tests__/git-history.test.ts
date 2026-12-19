@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createIgnoreMatcher } from "../diff/filter.js";
 import { gitEnv } from "../repo/git-env.js";
 import { GitHistory, HISTORY_COMMIT_LIMIT, HISTORY_FILES_PER_COMMIT } from "../repo/history.js";
 
@@ -193,6 +194,73 @@ describe("GitHistory.log caps", () => {
     expect(commits[1].files).toHaveLength(HISTORY_FILES_PER_COMMIT);
     expect(commits[1].moreFiles).toBe(2);
   }, 30_000);
+});
+
+describe("GitHistory paths", () => {
+  const TAB_NAME = "docs/t\tab.md";
+  let history: GitHistory;
+  beforeAll(async () => {
+    const repo = await tempDir();
+    await git(repo, ["init", "--initial-branch=main", "--quiet"]);
+    await git(repo, ["config", "commit.gpgsign", "false"]);
+    await mkdir(join(repo, "docs"), { recursive: true });
+    for (const name of ["private name.txt", "docs/a:b.md", TAB_NAME, "docs/go.sum notes.md"]) {
+      await writeFile(join(repo, name), `${name}\n`);
+    }
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "add"]);
+    await git(repo, ["mv", "--", "private name.txt", "public.txt"]);
+    await git(repo, ["commit", "--quiet", "-m", "rename out"]);
+    await mkdir(join(repo, "vendor"), { recursive: true });
+    for (let i = 0; i < 11; i++) await writeFile(join(repo, `vendor/v${i}.txt`), "v\n");
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "vendor only"]);
+    await mkdir(join(repo, "src"), { recursive: true });
+    for (let i = 0; i < 11; i++) await writeFile(join(repo, `vendor/v${i}.txt`), "w\n");
+    await writeFile(join(repo, "src/kept.ts"), "k\n");
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "mixed"]);
+    history = (await GitHistory.resolve(repo, "main"))!;
+  });
+
+  it("lists every name exactly as committed, renames with both endpoints", async () => {
+    const { commits } = await history.log({ path: "." });
+    const bySubject = Object.fromEntries(commits.map((c) => [c.subject, c]));
+
+    expect(bySubject.add.files).toEqual(
+      expect.arrayContaining([
+        "A docs/a:b.md",
+        `A ${TAB_NAME}`,
+        "A docs/go.sum notes.md",
+        "A private name.txt",
+      ]),
+    );
+    expect(bySubject["rename out"].files).toEqual(["R100 private name.txt public.txt"]);
+  });
+
+  it("filters both ends of a rename, before files are counted, and drops ignored-only commits", async () => {
+    const isHidden = (p: string) => p === "private name.txt" || p.startsWith("vendor/");
+
+    const { commits } = await history.log({ path: "." }, isHidden);
+
+    expect(commits.map((c) => c.subject)).toEqual(["mixed", "add"]);
+    expect(commits[0]).toMatchObject({ files: ["A src/kept.ts"], moreFiles: 0 });
+    expect(JSON.stringify(commits)).not.toMatch(/private name|vendor/);
+  });
+
+  it("does not read a space in a name as a second path", async () => {
+    const { commits } = await history.log({ path: "docs" }, createIgnoreMatcher([]));
+
+    expect(commits[0].files).toContain("A docs/go.sum notes.md");
+  });
+
+  it("answers filtered and unfiltered lookups from one git run", async () => {
+    const first = history.log({ query: "nothing-matches-this" });
+    expect(history.log({ query: "nothing-matches-this" })).toBe(first);
+    await expect(history.log({ query: "nothing-matches-this" }, () => true)).resolves.toEqual(
+      await first,
+    );
+  });
 });
 
 afterAll(async () => {

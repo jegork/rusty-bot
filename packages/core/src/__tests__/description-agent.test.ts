@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APICallError, RetryError, UnsupportedFunctionalityError, type Tool } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
@@ -31,6 +31,7 @@ const { chooseDescriptionBudget, resolveDescriptionBudget, readDescriptionMaxSte
   await import("../description/budget.js");
 const {
   createDescriptionToolFactories,
+  descriptionPathGuard,
   describeCommitRange,
   isUnsupportedToolError,
   limitDescriptionTools,
@@ -40,7 +41,9 @@ const {
   MAX_DESCRIPTION_TOOL_CALLS,
   MAX_DESCRIPTION_TOOL_CHARS,
 } = await import("../description/investigate.js");
-const { ToolCache } = await import("../agent/tool-cache.js");
+const { ToolCache, checkoutCodeSource, providerCodeSource } =
+  await import("../agent/tool-cache.js");
+const { RepoCheckout } = await import("../repo/checkout.js");
 const {
   createExploreCodeTool,
   createFindSymbolTool,
@@ -1250,6 +1253,7 @@ describe("ignore rules at the writer's tool boundary", () => {
       approximate: false,
       searchCode,
       getFileContent,
+      readBlob: getFileContent,
     });
     const graph = graphStub();
     return {
@@ -1285,6 +1289,7 @@ describe("ignore rules at the writer's tool boundary", () => {
         ? toolCallsResult([
             ...aliases.map((path) => ({ name: "getFileContext", input: { path } })),
             { name: "getFileContext", input: { path: "./src/loader.ts" } },
+            { name: "getFileContext", input: { path: "src/loader.ts" } },
             { name: "searchCode", input: { query: "load" } },
           ])
         : textResult(),
@@ -1305,31 +1310,9 @@ describe("ignore rules at the writer's tool boundary", () => {
     expect(second).toContain('\\"totalMatches\\":1');
   });
 
-  it("filters ignored files out of history answers and refuses an ignored history path", async () => {
-    const log = vi.fn(async () => ({
-      commits: [
-        {
-          sha: "1",
-          date: "2026-01-01",
-          subject: "mixed",
-          files: ["M src/a.ts", "A vendor/x.ts"],
-          moreFiles: 0,
-        },
-        {
-          sha: "2",
-          date: "2026-01-01",
-          subject: "only ignored",
-          files: ["M vendor/y.ts"],
-          moreFiles: 0,
-        },
-        {
-          sha: "3",
-          date: "2026-01-01",
-          subject: "renamed out",
-          files: ["R100 vendor/z.ts src/z.ts"],
-          moreFiles: 0,
-        },
-      ],
+  it("hands history the writer's path decision and refuses an ignored history path", async () => {
+    const log = vi.fn(async (_input: unknown, _isHidden?: (path: string) => boolean) => ({
+      commits: [],
       truncated: false,
     }));
     const { investigation } = resources({ history: { targetBranch: "main", log } });
@@ -1338,14 +1321,14 @@ describe("ignore rules at the writer's tool boundary", () => {
       ignorePatterns: ["vendor/**"],
     });
     const history = factories.gitHistory()!;
-    const run = (input: Record<string, unknown>) =>
-      history.execute!(input, {} as never) as Promise<{
-        commits: { sha: string; files: string[] }[];
-      }>;
+    const run = (input: Record<string, unknown>) => history.execute!(input, {} as never);
 
-    const answer = await run({ query: "x" });
-    expect(answer.commits).toEqual([expect.objectContaining({ sha: "1", files: ["M src/a.ts"] })]);
-    expect(JSON.stringify(answer)).not.toContain("vendor");
+    await run({ query: "x" });
+    // git's own records are filtered inside the lookup, before files are listed or counted
+    const isHidden = log.mock.calls[0][1]!;
+    expect(isHidden("vendor/x.ts")).toBe(true);
+    expect(isHidden("VENDOR/x.ts")).toBe(true);
+    expect(isHidden("src/a.ts")).toBe(false);
 
     await expect(run({ path: "./vendor/" })).resolves.toMatchObject({ commits: [] });
     expect(log).toHaveBeenCalledTimes(1);
@@ -1390,6 +1373,135 @@ describe("ignore rules at the writer's tool boundary", () => {
     const out = await run();
     expect(out.results.map((r: { file: string }) => r.file)).toEqual(["src/loader.ts"]);
     expect(out.totalMatches).toBe(1);
+  });
+});
+
+describe("writer lookups over a real checkout keep exact path identity", () => {
+  const IGNORE = ["vendor/**", "private name.txt", "docs/hidden.txt"];
+  async function realRepo() {
+    const path = await mkdtemp(join(tmpdir(), "rusty-desc-paths-"));
+    tempDirs.push(path);
+    const env = gitEnv({
+      GIT_AUTHOR_NAME: "T",
+      GIT_AUTHOR_EMAIL: "t@example.com",
+      GIT_COMMITTER_NAME: "T",
+      GIT_COMMITTER_EMAIL: "t@example.com",
+    });
+    const git = (args: string[]) => execFileSync("git", args, { cwd: path, env }).toString().trim();
+    const write = async (name: string, body: string) => {
+      await mkdir(join(path, dirname(name)), { recursive: true });
+      await writeFile(join(path, name), body);
+    };
+    git(["init", "--initial-branch=main", "--quiet"]);
+    git(["config", "commit.gpgsign", "false"]);
+    await write("vendor/café.ts", "VENDOR_CAFE tok_unique\n");
+    await write("vendor/secret.ts", "VENDOR_SECRET\n");
+    // enough shared lines that git pairs the edited, moved file as a rename
+    const filler = Array.from({ length: 40 }, (_, i) => `shared line ${i}\n`).join("");
+    await write("private name.txt", `PRIVATE_BODY tok_unique\n${filler}`);
+    await write("docs/hidden.txt", "HIDDEN_BODY\n");
+    await write("docs/notes", "PLAIN_NOTES\n");
+    await write("docs/notes ", "SPACED_NOTES\n");
+    await write("docs/go.sum notes.md", "GO_SUM_NOTES tok_unique\n");
+    await write("docs/a:b.md", "COLON_NOTES tok_unique\n");
+    await write("src/app.ts", "APP_BODY tok_unique\n");
+    await symlink("../vendor/secret.ts", join(path, "docs/link.ts"));
+    git(["add", "."]);
+    git(["commit", "-m", "add everything", "--quiet"]);
+    // a rename that also changes how often the token occurs, so -S lists it
+    git(["mv", "--", "private name.txt", "public.txt"]);
+    await write("public.txt", `PRIVATE_BODY tok_unique tok_unique\n${filler}`);
+    git(["add", "."]);
+    git(["commit", "-m", "RENAME_SUBJECT", "--quiet"]);
+    for (let i = 0; i < 11; i++) await write(`vendor/v${i}.txt`, "tok_unique\n");
+    git(["add", "."]);
+    git(["commit", "-m", "VENDOR_ONLY_SUBJECT", "--quiet"]);
+    const head = git(["rev-parse", "HEAD"]);
+    const checkout = new RepoCheckout({ repoPath: path, tree: head, approximate: false });
+    const gitHistory = (await GitHistory.resolve(path, "main"))!;
+    return { checkout, gitHistory };
+  }
+
+  it("sends no ignored name or content to the next request in a real lookup round", async () => {
+    const { checkout, gitHistory } = await realRepo();
+    const factories = createDescriptionToolFactories(
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { requiredReviewDone: () => true, ignorePatterns: IGNORE },
+    );
+    const reads = ["docs", "docs/", "docs/link.ts", "Docs/Notes", "docs/notes ", "src/app.ts"];
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([
+            { name: "searchCode", input: { query: "tok_unique" } },
+            { name: "gitHistory", input: { query: "tok_unique" } },
+            ...reads.map((path) => ({ name: "getFileContext", input: { path } })),
+          ])
+        : textResult(),
+    );
+
+    await generatePRDescription([patch("src/app.ts")], META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+
+    expect(calls).toHaveLength(2);
+    const next = userMessageText(calls[1]) + promptText(calls[1]);
+    for (const leak of [
+      "VENDOR_CAFE",
+      "VENDOR_SECRET",
+      "vendor/",
+      "caf\\303",
+      "private name",
+      "HIDDEN_BODY",
+      "hidden.txt",
+      "VENDOR_ONLY_SUBJECT",
+      // its only change has an ignored end, so the whole commit is left out
+      "RENAME_SUBJECT",
+      "PLAIN_NOTES",
+    ]) {
+      expect(next).not.toContain(leak);
+    }
+    for (const kept of [
+      "SPACED_NOTES",
+      "APP_BODY",
+      "docs/a:b.md",
+      "docs/go.sum notes.md",
+      "A docs/go.sum notes.md",
+      "add everything",
+    ]) {
+      expect(next).toContain(kept);
+    }
+  });
+
+  it("withholds file reads from a hosted source that may resolve links, keeping search", () => {
+    const provider = {
+      searchCode: vi.fn(async () => []),
+      getFileContent: vi.fn(async () => "x"),
+    };
+    const toolCache = new ToolCache(
+      providerCodeSource(provider as never, "a".repeat(40), "commit"),
+    );
+    const factories = createDescriptionToolFactories(
+      { toolCache, gitHistory: undefined, peekGraph: () => null },
+      { requiredReviewDone: () => true, ignorePatterns: [] },
+    );
+
+    expect(factories.pinned).toBe(true);
+    expect(factories.getFileContext()).toBeNull();
+    expect(Object.keys(selectDescriptionTools(factories))).toEqual(["searchCode"]);
+  });
+
+  it("hides the same exact paths from the inventory that it refuses at the tool boundary", () => {
+    const isHidden = descriptionPathGuard(IGNORE);
+
+    expect(isHidden("vendor/café.ts")).toBe(true);
+    expect(isHidden("VENDOR/x.ts")).toBe(true);
+    expect(isHidden("./vendor/x.ts")).toBe(true);
+    expect(isHidden("src/../vendor/x.ts")).toBe(true);
+    expect(isHidden("private name.txt")).toBe(true);
+    expect(isHidden("docs/go.sum notes.md")).toBe(false);
+    expect(isHidden("docs/notes ")).toBe(false);
+    expect(isHidden("docs/a:b.md")).toBe(false);
   });
 });
 

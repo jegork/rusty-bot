@@ -2218,7 +2218,7 @@ describe("runPrReview shared investigation context", () => {
     expect(view.commitRange).toBeUndefined();
   });
 
-  it("treats a head-pinned remote read as pinned while search stays on the default branch", async () => {
+  it("treats a head-pinned remote read as pinned but withholds its link-resolving file reads", async () => {
     const provider = makeProvider({
       getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
     });
@@ -2227,7 +2227,9 @@ describe("runPrReview shared investigation context", () => {
 
     expect(view.tools.pinned).toBe(true);
     expect(view.tools.searchScope).toBe("remote");
-    expect(view.tools.getFileContext()).not.toBeNull();
+    // the hosted contents API follows in-repo links, so it cannot promise the exact blob
+    expect(view.tools.getFileContext()).toBeNull();
+    expect(view.tools.searchCode()).not.toBeNull();
     expect(view.tools.exploreCode()).toBeNull();
     expect(view.commitRange).toBeUndefined();
   });
@@ -2370,6 +2372,32 @@ describe("runPrReview shared investigation context", () => {
     expect(options.filteredOut).toBe(1);
     // two top-level directories in the selected set make this a broad change
     expect(options.maxSteps).toBe(10);
+  });
+
+  it("hides the paths its tools refuse from the writer's inventory, leaving the review's own", async () => {
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "generated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const casedAlias: FilePatch = { ...PATCH, path: "Vendor/CASED_ALIAS.js" };
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PATCH, casedAlias]),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        config: { style: "balanced", focusAreas: [], ignorePatterns: ["vendor/**"] },
+      }),
+    );
+
+    const [patches, , , options] = mocks.generatePRDescription.mock.calls[0];
+    expect(JSON.stringify(patches)).not.toContain("CASED_ALIAS");
+    expect(options.filteredOut).toBe(1);
+    const reviewed = mocks.runMultiCallReview.mock.calls[0][0] as FilePatch[];
+    expect(reviewed.map((p) => p.path)).toEqual(["src/index.ts", "Vendor/CASED_ALIAS.js"]);
   });
 
   it("lists a binary the patterns keep for the writer while the review still skips it", async () => {

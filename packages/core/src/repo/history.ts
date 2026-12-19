@@ -29,11 +29,30 @@ export interface HistoryResult {
   truncated: boolean;
 }
 
+/** one changed-file record; a rename or copy names both its old and its new path */
+interface HistoryChange {
+  status: string;
+  paths: string[];
+}
+
+interface ParsedCommit {
+  sha: string;
+  date: string;
+  subject: string;
+  changes: HistoryChange[];
+}
+
+interface ParsedLog {
+  commits: ParsedCommit[];
+  truncated: boolean;
+}
+
 // read-only `git log` over the target branch of a checkout that has its full
 // history. a shallow clone would answer "no commits" for anything older than
 // its boundary, which reads as "never existed", so those get no history at all.
 export class GitHistory {
-  private cache = new Map<string, Promise<HistoryResult>>();
+  private parsed = new Map<string, Promise<ParsedLog>>();
+  private rendered = new Map<string, Promise<HistoryResult>>();
 
   constructor(
     readonly repoPath: string,
@@ -70,20 +89,36 @@ export class GitHistory {
     return null;
   }
 
-  log(options: { path?: string; query?: string }): Promise<HistoryResult> {
+  /**
+   * `isHidden` drops a changed file when any of its paths matches, before files are listed or
+   * counted, and drops a commit whose every change was hidden. filtered and unfiltered answers
+   * share one git run
+   */
+  log(
+    options: { path?: string; query?: string },
+    isHidden?: (path: string) => boolean,
+  ): Promise<HistoryResult> {
     const key = JSON.stringify([options.path ?? "", options.query ?? ""]);
-    const existing = this.cache.get(key);
+    let parsed = this.parsed.get(key);
+    if (!parsed) {
+      parsed = this.run(options);
+      this.parsed.set(key, parsed);
+    }
+    if (isHidden) return parsed.then((result) => render(result, isHidden));
+    const existing = this.rendered.get(key);
     if (existing) return existing;
-    const p = this.run(options);
-    this.cache.set(key, p);
+    const p = parsed.then((result) => render(result));
+    this.rendered.set(key, p);
     return p;
   }
 
-  private async run({ path, query }: { path?: string; query?: string }): Promise<HistoryResult> {
+  private async run({ path, query }: { path?: string; query?: string }): Promise<ParsedLog> {
+    // -z ends every name with a NUL instead of quoting it, so names stay exact
     const args = [
       "log",
       `--max-count=${HISTORY_COMMIT_LIMIT + 1}`,
       "--name-status",
+      "-z",
       "--format=%x1e%H%x1f%cs%x1f%s",
     ];
     // one argv element, so the query cannot be read as a separate option
@@ -99,25 +134,58 @@ export class GitHistory {
   }
 }
 
-function parseLog(stdout: string): HistoryResult {
-  const records = stdout.split("\x1e").filter((r) => r.trim() !== "");
-  const commits = records.slice(0, HISTORY_COMMIT_LIMIT).map((record) => {
-    const [header, ...rest] = record.split("\n");
-    const [sha, date, subject] = header.split("\x1f");
-    const files = rest
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .map((l) => l.replace(/\t/g, " "));
-    return {
-      sha: sha.slice(0, 12),
-      date,
-      subject:
-        subject.length > HISTORY_SUBJECT_CHARS
-          ? subject.slice(0, HISTORY_SUBJECT_CHARS) + "…"
-          : subject,
-      files: files.slice(0, HISTORY_FILES_PER_COMMIT),
-      moreFiles: Math.max(0, files.length - HISTORY_FILES_PER_COMMIT),
-    };
+const HEADER = /^\n?\x1e([0-9a-f]{40,64})\x1f([^\x1f]*)\x1f([\s\S]*)$/;
+// statuses that name an old and a new path
+const TWO_PATHS = /^[RC]/;
+
+// with -z a commit is `RS sha US date US subject NUL`, then per file `status NUL path NUL`, with
+// a second path for a rename or copy. names may hold any byte but NUL, so they are only ever
+// taken by position, never searched for a header
+function parseLog(stdout: string): ParsedLog {
+  const fields = stdout.split("\0");
+  const commits: ParsedCommit[] = [];
+  let current: ParsedCommit | undefined;
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    const header = HEADER.exec(field);
+    if (header) {
+      current = { sha: header[1], date: header[2], subject: header[3], changes: [] };
+      commits.push(current);
+      continue;
+    }
+    const status = field.replace(/^\n/, "");
+    if (!current || !/^[A-Z]\d*$/.test(status)) continue;
+    const count = TWO_PATHS.test(status) ? 2 : 1;
+    const paths = fields.slice(i + 1, i + 1 + count);
+    i += count;
+    if (paths.length === count) current.changes.push({ status, paths });
+  }
+  return {
+    commits: commits.slice(0, HISTORY_COMMIT_LIMIT),
+    truncated: commits.length > HISTORY_COMMIT_LIMIT,
+  };
+}
+
+function render(log: ParsedLog, isHidden?: (path: string) => boolean): HistoryResult {
+  const commits = log.commits.flatMap((c) => {
+    const changes = isHidden
+      ? c.changes.filter((change) => !change.paths.some(isHidden))
+      : c.changes;
+    // a commit that only touched hidden files is left out rather than shown empty
+    if (isHidden && c.changes.length > 0 && changes.length === 0) return [];
+    const files = changes.map((change) => `${change.status} ${change.paths.join(" ")}`);
+    return [
+      {
+        sha: c.sha.slice(0, 12),
+        date: c.date,
+        subject:
+          c.subject.length > HISTORY_SUBJECT_CHARS
+            ? c.subject.slice(0, HISTORY_SUBJECT_CHARS) + "…"
+            : c.subject,
+        files: files.slice(0, HISTORY_FILES_PER_COMMIT),
+        moreFiles: Math.max(0, files.length - HISTORY_FILES_PER_COMMIT),
+      },
+    ];
   });
-  return { commits, truncated: records.length > HISTORY_COMMIT_LIMIT };
+  return { commits, truncated: log.truncated };
 }

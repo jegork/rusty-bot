@@ -68,7 +68,7 @@ export function runGit(
   });
 }
 
-// read-only view of one commit tree. exposes grep and readFile only — no shell,
+// read-only view of one commit tree. exposes grep and file reads only — no shell,
 // no writes. every user-controlled value sits behind `-e` or `--`, or inside the
 // `<tree>:<path>` object name, so it can never be parsed as an option.
 export class RepoCheckout {
@@ -84,9 +84,11 @@ export class RepoCheckout {
 
   async grep(query: string): Promise<CodeSearchResult[]> {
     if (!query.trim()) return [];
+    // -z ends each name with a NUL instead of quoting it, so names reach the caller exactly
     const args = [
       "grep",
       "--no-color",
+      "-z",
       "-n",
       "-I",
       "--fixed-strings",
@@ -124,23 +126,73 @@ export class RepoCheckout {
       return null;
     }
   }
+
+  /**
+   * a regular file's content at exactly `path`, or null. never a directory listing, a link's
+   * target name or a nearby name: the one tree entry with this exact name must be a plain blob.
+   * pathspecs are literal, so globs and `:(magic)` prefixes are just characters in a name
+   */
+  async readBlob(path: string): Promise<string | null> {
+    if (!path || path.startsWith("-") || path.includes("\0")) return null;
+    try {
+      const listing = await runGit(this.repoPath, [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        this.tree,
+        "--",
+        path,
+      ]);
+      const oid = exactBlobEntry(listing, path);
+      return oid ? await runGit(this.repoPath, ["cat-file", "blob", oid]) : null;
+    } catch (err) {
+      const e = err as GitRunError;
+      if (e.code !== 128) {
+        log.warn(safeRunFailure(e), "git ls-tree failed, treating file as missing");
+      }
+      return null;
+    }
+  }
 }
 
-// `git grep -n <tree>` lines look like `<tree>:path:line:content`.
+const BLOB_MODES = new Set(["100644", "100755"]);
+const OBJECT_ID = /^[0-9a-f]{40,64}$/;
+
+// `ls-tree -z` records are `<mode> SP <type> SP <oid> TAB <name> NUL`, the name unquoted
+function exactBlobEntry(listing: string, path: string): string | null {
+  for (const record of listing.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab === -1 || record.slice(tab + 1) !== path) continue;
+    const [mode, type, oid] = record.slice(0, tab).split(" ");
+    return BLOB_MODES.has(mode) && type === "blob" && OBJECT_ID.test(oid) ? oid : null;
+  }
+  return null;
+}
+
+// `git grep -z -n <tree>` records are `<tree>:<path> NUL <line> NUL <content> LF`. the path is
+// raw and may hold any byte but NUL, a newline included, so records are read field by field
 function parseGrepLines(stdout: string, prefix = ""): CodeSearchResult[] {
   const results: CodeSearchResult[] = [];
-  for (const line of stdout.split("\n")) {
-    if (!line) continue;
-    const raw = prefix && line.startsWith(prefix) ? line.slice(prefix.length) : line;
-    const firstColon = raw.indexOf(":");
-    if (firstColon === -1) continue;
-    const secondColon = raw.indexOf(":", firstColon + 1);
-    if (secondColon === -1) continue;
-    const file = raw.slice(0, firstColon);
-    const lineNumber = Number.parseInt(raw.slice(firstColon + 1, secondColon), 10);
-    if (!Number.isFinite(lineNumber)) continue;
-    results.push({ file, line: lineNumber, content: raw.slice(secondColon + 1) });
-    if (results.length >= SEARCH_RESULT_LIMIT) break;
+  let at = 0;
+  while (at < stdout.length && results.length < SEARCH_RESULT_LIMIT) {
+    const pathEnd = stdout.indexOf("\0", at);
+    if (pathEnd === -1) break;
+    const lineEnd = stdout.indexOf("\0", pathEnd + 1);
+    if (lineEnd === -1) break;
+    const contentEnd = stdout.indexOf("\n", lineEnd + 1);
+    // a record cut short by the buffer limit is dropped, not guessed at
+    if (contentEnd === -1) break;
+    const raw = stdout.slice(at, pathEnd);
+    const file = prefix && raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+    const lineText = stdout.slice(pathEnd + 1, lineEnd);
+    at = contentEnd + 1;
+    if (!/^\d+$/.test(lineText)) continue;
+    results.push({
+      file,
+      line: Number.parseInt(lineText, 10),
+      content: stdout.slice(lineEnd + 1, contentEnd),
+    });
   }
   return results;
 }

@@ -498,6 +498,19 @@ describe("ToolCache over a checkout source", () => {
     await expect(cache.searchCode("headOnly")).resolves.toMatchObject({ count: 1 });
   });
 
+  it("offers exact blob reads from a checkout, shared and never a directory listing", async () => {
+    const checkout = await setupCheckout();
+    const readBlob = vi.spyOn(checkout, "readBlob");
+    const cache = new ToolCache(checkoutCodeSource(checkout));
+
+    expect(cache.exactBlobs).toBe(true);
+    const [a, b] = await Promise.all([cache.getBlobContent("a.ts"), cache.getBlobContent("a.ts")]);
+    expect(a).toEqual({ content: "export const headOnly = 1;\n" });
+    expect(b).toEqual(a);
+    expect(readBlob).toHaveBeenCalledTimes(1);
+    await expect(cache.getBlobContent("")).resolves.toEqual({ content: null });
+  });
+
   it("returns null for a path outside the tree instead of throwing", async () => {
     const cache = new ToolCache(checkoutCodeSource(await setupCheckout()));
 
@@ -518,6 +531,15 @@ describe("providerCodeSource", () => {
     expect(cache.approximate).toBe(true);
     expect(provider.getFileContent).toHaveBeenCalledWith("x.ts", "feature");
     expect(provider.getFileContent.mock.calls[0]).toHaveLength(2);
+  });
+
+  it("never claims exact blob reads, since a hosted read can resolve a link", async () => {
+    const provider = makeProvider();
+    const cache = new ToolCache(providerCodeSource(provider as any, "abc123", "commit"));
+
+    expect(cache.exactBlobs).toBe(false);
+    await expect(cache.getBlobContent("x.ts")).resolves.toEqual({ content: null });
+    expect(provider.getFileContent).not.toHaveBeenCalled();
   });
 
   it("pins file reads to a commit but leaves search on the default-branch index", async () => {

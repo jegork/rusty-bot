@@ -50,22 +50,24 @@ export interface DescriptionToolFactories {
 }
 
 /**
- * the path a lookup names, as both the ignore rules and the read see it: forward slashes, no
- * empty or dot segments, and never above the repository root. "" names the root itself
+ * the path a lookup names with its aliases folded: forward slashes, no empty or dot segments, and
+ * never above the repository root. "" names the root itself. used to spot aliases, never to pick
+ * what is read: a read takes the exact name or nothing
  */
 export function normalizeLookupPath(path: string): string {
-  return posix.normalize(`/${path.replace(/\\/g, "/").trim()}`).replace(/^\/+|\/+$/g, "");
+  return posix.normalize(`/${path.replace(/\\/g, "/")}`).replace(/^\/+|\/+$/g, "");
 }
 
 /**
- * the review's ignore rules for the writer's lookups. matching ignores case so a differently
- * cased alias of an ignored path on a case-insensitive filesystem is refused too
+ * the writer's one decision on a path, for the initial inventory and every tool alike: hidden
+ * when the exact name or its folded alias matches the review's ignore rules, case ignored so a
+ * differently cased alias on a case-insensitive filesystem is hidden too, or when it names the root
  */
 export function descriptionPathGuard(ignorePatterns: string[]): (path: string) => boolean {
   const isIgnored = createIgnoreMatcher(ignorePatterns, { nocase: true });
   return (path) => {
-    const normal = normalizeLookupPath(path);
-    return normal === "" || isIgnored(normal);
+    const folded = normalizeLookupPath(path);
+    return folded === "" || isIgnored(path) || isIgnored(folded);
   };
 }
 
@@ -82,6 +84,8 @@ function guardSearch(search: CodeSearch, isIgnored: (path: string) => boolean): 
   };
 }
 
+// only an exact, already-canonical name is read; an alias such as `./a` or `a//b` is refused
+// rather than resolved, so a lookup can never land on a file other than the one it named
 function guardReads(
   cache: ToolCache,
   isIgnored: (path: string) => boolean,
@@ -90,16 +94,10 @@ function guardReads(
     scope: cache.scope,
     approximate: cache.approximate,
     getFileContent: (path) =>
-      isIgnored(path)
+      isIgnored(path) || normalizeLookupPath(path) !== path
         ? Promise.resolve({ content: null })
-        : cache.getFileContent(normalizeLookupPath(path)),
+        : cache.getBlobContent(path),
   };
-}
-
-// a name-status line is `<status> <path>`, or `<status> <old> <new>` for a rename or copy
-function historyLineIgnored(line: string, isIgnored: (path: string) => boolean): boolean {
-  const rest = line.slice(line.indexOf(" ") + 1);
-  return isIgnored(rest) || rest.split(" ").some((part) => part !== "" && isIgnored(part));
 }
 
 function guardHistory(
@@ -108,18 +106,10 @@ function guardHistory(
 ): Pick<GitHistory, "targetBranch" | "log"> {
   return {
     targetBranch: history.targetBranch,
-    log: async (input) => {
-      if (input.path !== undefined && isIgnored(input.path))
-        return { commits: [], truncated: false };
-      const result = await history.log(input);
-      const commits = result.commits.flatMap((c) => {
-        const files = c.files.filter((line) => !historyLineIgnored(line, isIgnored));
-        // a commit that only touched ignored files is left out rather than shown empty
-        if (c.files.length > 0 && files.length === 0 && c.moreFiles === 0) return [];
-        return [{ ...c, files }];
-      });
-      return { ...result, commits };
-    },
+    log: (input) =>
+      input.path !== undefined && isIgnored(input.path)
+        ? Promise.resolve({ commits: [], truncated: false })
+        : history.log(input, isIgnored),
   };
 }
 
@@ -127,6 +117,8 @@ function guardHistory(
  * the writer's tools over the run's shared resources, holding to the review's ignore rules:
  * ignored paths are never read, ignored search hits and history files never returned, and the
  * graph tools, whose answers cannot be filtered by path, are left out when patterns are set.
+ * file reads are offered only from a source that returns exact blobs; a hosted read may resolve
+ * a link to another, possibly ignored, file, so it is withheld.
  * hosted search shares the review's quota, so it answers from the cache until the review is
  * done; an approximate checkout is the merge commit, not the PR head, so it is not searched
  */
@@ -150,7 +142,9 @@ export function createDescriptionToolFactories(
     pinned,
     searchCode: () => (search ? createSearchCodeTool(guardSearch(search, isIgnored)) : null),
     getFileContext: () =>
-      pinned ? createGetFileContextTool(guardReads(toolCache, isIgnored)) : null,
+      pinned && toolCache.exactBlobs
+        ? createGetFileContextTool(guardReads(toolCache, isIgnored))
+        : null,
     exploreCode: () => {
       const g = graph();
       return g ? createExploreCodeTool(toolCache, g) : null;

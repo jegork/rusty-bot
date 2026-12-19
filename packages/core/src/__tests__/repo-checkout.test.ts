@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -247,6 +247,72 @@ describe("RepoCheckout.readFile", () => {
     expect(await checkout.readFile("src/a.ts\0")).toBeNull();
     expect(await checkout.readFile("")).toBeNull();
     expect(execFile).not.toHaveBeenCalled();
+  });
+});
+
+// names git quotes by default (non-ascii, tab, newline) next to ones it does not (colon, space)
+const TAB_NAME = "docs/t\tab.md";
+const NEWLINE_NAME = "docs/line\nbreak.md";
+
+async function awkwardNamesRepo(): Promise<RepoCheckout> {
+  const path = await tempDir("rusty-names-");
+  await git(path, ["init", "--initial-branch=main", "--quiet"]);
+  await git(path, ["config", "commit.gpgsign", "false"]);
+  await mkdir(join(path, "vendor"), { recursive: true });
+  await mkdir(join(path, "docs"), { recursive: true });
+  await writeFile(join(path, "vendor/café.ts"), "const tok_unique = 'vendored';\n");
+  await writeFile(join(path, "docs/a:b.md"), "colon tok_unique\n");
+  await writeFile(join(path, TAB_NAME), "tab tok_unique\n");
+  await writeFile(join(path, NEWLINE_NAME), "newline tok_unique\n");
+  await writeFile(join(path, "docs/notes"), "PLAIN_NOTES\n");
+  await writeFile(join(path, "docs/notes "), "SPACED_NOTES\n");
+  await writeFile(join(path, "docs/hidden.txt"), "HIDDEN_LISTED\n");
+  await writeFile(join(path, "vendor/secret.ts"), "VENDOR_SECRET\n");
+  await symlink("../vendor/secret.ts", join(path, "docs/link.ts"));
+  await git(path, ["add", "."]);
+  await git(path, ["commit", "-m", "names", "--quiet"]);
+  const tree = await git(path, ["rev-parse", "HEAD"]);
+  return new RepoCheckout({ repoPath: path, tree, approximate: false });
+}
+
+describe("RepoCheckout paths git would quote", () => {
+  it("returns each grep hit under its exact path, never git's quoted display name", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    const files = (await checkout.grep("tok_unique")).map((r) => r.file).sort();
+
+    expect(files).toEqual(["docs/a:b.md", NEWLINE_NAME, TAB_NAME, "vendor/café.ts"].sort());
+    const hit = (await checkout.grep("newline tok_unique"))[0];
+    expect(hit).toEqual({ file: NEWLINE_NAME, line: 1, content: "newline tok_unique" });
+  });
+});
+
+describe("RepoCheckout.readBlob", () => {
+  it("reads a regular file at exactly the path given", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    expect(await checkout.readBlob("docs/notes")).toBe("PLAIN_NOTES\n");
+    expect(await checkout.readBlob("docs/notes ")).toBe("SPACED_NOTES\n");
+    expect(await checkout.readBlob("docs/a:b.md")).toBe("colon tok_unique\n");
+    expect(await checkout.readBlob(TAB_NAME)).toBe("tab tok_unique\n");
+    expect(await checkout.readBlob("vendor/café.ts")).toBe("const tok_unique = 'vendored';\n");
+  });
+
+  it("never substitutes another object for the path", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    // a directory would come back as a listing naming every file in it
+    expect(await checkout.readBlob("docs")).toBeNull();
+    expect(await checkout.readBlob("docs/")).toBeNull();
+    // a link's blob is its target's name; following it would read the target
+    expect(await checkout.readBlob("docs/link.ts")).toBeNull();
+    expect(await checkout.readBlob("Docs/Notes")).toBeNull();
+    expect(await checkout.readBlob("docs/notes  ")).toBeNull();
+    expect(await checkout.readBlob("docs/*")).toBeNull();
+    expect(await checkout.readBlob(":(glob)docs/*")).toBeNull();
+    expect(await checkout.readBlob("../outside.ts")).toBeNull();
+    expect(await checkout.readBlob("-x")).toBeNull();
+    expect(await checkout.readBlob("docs/notes\0")).toBeNull();
   });
 });
 

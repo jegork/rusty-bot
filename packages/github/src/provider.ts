@@ -194,6 +194,16 @@ interface CachedPRComment {
   body?: string | null;
 }
 
+// qualifiers that would widen or move the search off this repository; dropped from the query
+const SCOPE_QUALIFIER = /^-?(?:repo|org|user|owner|enterprise|is|fork)\s*:/i;
+
+function stripScopeQualifiers(query: string): string {
+  return query
+    .split(/\s+/)
+    .filter((token) => token !== "" && !SCOPE_QUALIFIER.test(token))
+    .join(" ");
+}
+
 export class GitHubProvider implements GitProvider {
   private readonly octokit: Octokit;
   private readonly owner: string;
@@ -367,18 +377,30 @@ export class GitHubProvider implements GitProvider {
   }
 
   async searchCode(query: string): Promise<CodeSearchResult[]> {
+    const fullName = `${this.owner}/${this.repo}`.toLowerCase();
+    const terms = stripScopeQualifiers(query);
+    // nothing left to search for is not a search that matched nothing
+    if (!terms) throw new SearchUnavailableError("failed");
     try {
       const { data } = await this.octokit.request("GET /search/code", {
-        q: `${query} repo:${this.owner}/${this.repo}`,
+        q: `${terms} repo:${this.owner}/${this.repo}`,
         per_page: 20,
         headers: { accept: "application/vnd.github.text-match+json" },
       });
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- items may be absent on rate-limited or error responses
-      return (data.items ?? []).map((item) => ({
-        file: item.path,
-        line: 0,
-        content: item.text_matches?.[0]?.fragment ?? "",
-      }));
+      const items = data.items ?? [];
+      // only this repository's code is evidence; an item without a repository is not
+      return items
+        .filter((item) => {
+          const name: unknown = (item as { repository?: { full_name?: unknown } }).repository
+            ?.full_name;
+          return typeof name === "string" && name.toLowerCase() === fullName;
+        })
+        .map((item) => ({
+          file: item.path,
+          line: 0,
+          content: item.text_matches?.[0]?.fragment ?? "",
+        }));
     } catch (err) {
       throw toSearchUnavailable(err);
     }

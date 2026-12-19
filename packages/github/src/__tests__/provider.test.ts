@@ -39,12 +39,53 @@ describe("GitHubProvider", () => {
 
     it("returns mapped results for a successful search", async () => {
       octokit.request.mockResolvedValueOnce({
-        data: { items: [{ path: "a.ts", text_matches: [{ fragment: "foo()" }] }] },
+        data: {
+          items: [
+            {
+              path: "a.ts",
+              repository: { full_name: `${OWNER}/${REPO}` },
+              text_matches: [{ fragment: "foo()" }],
+            },
+          ],
+        },
       });
 
       expect(await provider.searchCode("foo")).toEqual([
         { file: "a.ts", line: 0, content: "foo()" },
       ]);
+    });
+
+    it("keeps only results from the configured repository, matched case-insensitively", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          items: [
+            { path: "mine.ts", repository: { full_name: "Test-Owner/TEST-repo" } },
+            { path: "fork.ts", repository: { full_name: "someone-else/test-repo" } },
+            { path: "prefix.ts", repository: { full_name: "test-owner/test-repo-extra" } },
+            { path: "orphan.ts" },
+            { path: "nameless.ts", repository: {} },
+          ],
+        },
+      });
+
+      expect((await provider.searchCode("foo")).map((r) => r.file)).toEqual(["mine.ts"]);
+    });
+
+    it("drops qualifiers that would move the search off this repository", async () => {
+      octokit.request.mockResolvedValueOnce({ data: { items: [] } });
+
+      await provider.searchCode("foo repo:evil/x ORG:evil user:me -repo:y is:fork fork:true bar");
+
+      const [, params] = octokit.request.mock.calls[0] as [string, { q: string }];
+      expect(params.q).toBe(`foo bar repo:${OWNER}/${REPO}`);
+    });
+
+    it("treats a query that was only qualifiers as unavailable, not as no match", async () => {
+      await expect(provider.searchCode("repo:evil/x org:evil")).rejects.toMatchObject({
+        name: "SearchUnavailableError",
+        reason: "failed",
+      });
+      expect(octokit.request).not.toHaveBeenCalled();
     });
 
     it("returns [] when the search ran and matched nothing", async () => {
@@ -1046,5 +1087,72 @@ describe("GitHubProvider", () => {
         },
       );
     });
+  });
+});
+
+describe("GitHubProvider searchCode over HTTP", () => {
+  it("sends the scoped query and filters the fixture response by repository", async () => {
+    const { Octokit } = await import("octokit");
+    const requests: URL[] = [];
+    const fixture = {
+      total_count: 3,
+      incomplete_results: false,
+      items: [
+        {
+          name: "a.ts",
+          path: "src/a.ts",
+          sha: "1",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          repository: { full_name: "Test-Owner/Test-Repo" },
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+        {
+          name: "b.ts",
+          path: "src/b.ts",
+          sha: "2",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          repository: { full_name: "other/test-repo" },
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+        {
+          name: "c.ts",
+          path: "src/c.ts",
+          sha: "3",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+      ],
+    };
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      requests.push(
+        new URL(typeof input === "string" ? input : input instanceof URL ? input : input.url),
+      );
+      return new Response(JSON.stringify(fixture), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: "test-owner",
+      repo: "test-repo",
+      pullNumber: 1,
+    });
+
+    const results = await provider.searchCode("loadConfig repo:other/test-repo");
+
+    expect(results).toEqual([{ file: "src/a.ts", line: 0, content: "loadConfig()" }]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].pathname).toBe("/search/code");
+    expect(requests[0].searchParams.get("q")).toBe("loadConfig repo:test-owner/test-repo");
   });
 });

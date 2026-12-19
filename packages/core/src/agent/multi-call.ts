@@ -37,6 +37,7 @@ import type { McpServerConfig } from "../mcp/types.js";
 import { connectMcpServers } from "../mcp/client.js";
 import { prepareCodeGraph, type CodeGraphIndex } from "../repo/codegraph.js";
 import { logger } from "../logger.js";
+import { readsPrFiles } from "./tool-cache.js";
 
 export interface MultiCallReviewOptions extends RunReviewOptions {
   mcpServers?: McpServerConfig;
@@ -51,11 +52,17 @@ function withReviewDeadline(options: RunReviewOptions): RunReviewOptions {
   return { ...options, deadlineAt: Date.now() + deadlineMs };
 }
 
-// one index per review, shared by every pass and chunk; the caller disposes it
+// one index per review, shared by every pass and chunk. a borrowed index (injected,
+// or lent by the run's owner) comes back without a handle; only a local one is disposed here
 async function withCodeGraph(
   options: RunReviewOptions,
 ): Promise<{ options: RunReviewOptions; codeGraph: CodeGraphIndex | null }> {
-  if (options.codeGraph || !options.checkout) return { options, codeGraph: null };
+  if (options.codeGraph) return { options, codeGraph: null };
+  if (options.acquireGraph) {
+    const borrowed = await options.acquireGraph();
+    return { options: borrowed ? { ...options, codeGraph: borrowed } : options, codeGraph: null };
+  }
+  if (!options.checkout) return { options, codeGraph: null };
   const codeGraph = await prepareCodeGraph(options.checkout);
   return { options: codeGraph ? { ...options, codeGraph } : options, codeGraph };
 }
@@ -125,15 +132,10 @@ async function buildRankedContextForPatches(
 ): Promise<string | undefined> {
   if (!config.enabled || patches.length === 0) return undefined;
 
-  const { checkout, provider, sourceRef } = options;
-  let fetchFile: (path: string) => Promise<string | null>;
-  if (checkout) {
-    fetchFile = (path) => checkout.readFile(path);
-  } else if (provider && sourceRef) {
-    fetchFile = (path) => provider.getFileContent(path, sourceRef);
-  } else {
-    return undefined;
-  }
+  // both entry points resolve the run's cache first; the same rule as buildTools' getFileContext
+  const { sourceRef, toolCache } = options;
+  if (!toolCache || !readsPrFiles(toolCache, sourceRef)) return undefined;
+  const fetchFile = (path: string) => toolCache.getFileContent(path).then((r) => r.content);
   const result = await buildGraphRankedContext(patches, fetchFile, prMetadata, config);
 
   if (!result.renderedContext) return undefined;

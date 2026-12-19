@@ -27,7 +27,18 @@ const {
 } = await import("../agent/generate.js");
 const { withRequestBudget } = await import("../agent/request-budget.js");
 const { generateConventionalTitle } = await import("../title/generate.js");
-const { generatePRDescription } = await import("../description/generate.js");
+const { generatePRDescription: generateDescription } = await import("../description/generate.js");
+
+// every call records the same revision; the ownership tests cover the header itself
+const STAMP = { revision: "0123456789abcdef", headSha: "0123456789abcdef" };
+function generatePRDescription(
+  patches: Parameters<typeof generateDescription>[0],
+  metadata: Parameters<typeof generateDescription>[1],
+  prior?: string,
+  options: Partial<Parameters<typeof generateDescription>[3]> = {},
+) {
+  return generateDescription(patches, metadata, prior, { stamp: STAMP, ...options });
+}
 
 const schema = z.object({ verdict: z.enum(["keep", "drop"]), score: z.number() });
 
@@ -348,6 +359,21 @@ describe("generateStructured call shape", () => {
     expect(call.prepareStep).toBe(prepareStep);
     expect(call.onStepFinish).toBe(onStepFinish);
     expect(call.abortSignal).toBe(controller.signal);
+    // other callers keep the sdk's own retry default
+    expect("maxRetries" in call).toBe(false);
+  });
+
+  it("passes an explicit maxRetries through", async () => {
+    generateText.mockResolvedValue(fakeResult({ output: { verdict: "keep", score: 1 } }));
+    await generateStructured({
+      modelConfig: nativeConfig,
+      system: "s",
+      prompt: "p",
+      schema,
+      settings: {},
+      maxRetries: 0,
+    });
+    expect(lastCall().maxRetries).toBe(0);
   });
 
   it("reports usage summed over all steps, not just the last one", async () => {
@@ -599,7 +625,13 @@ describe("request budget gating in baseCall", () => {
           return fakeResult({
             output: {
               summary: "Adds x.",
-              fileChanges: [],
+              beforeAfter: null,
+              impacts: [],
+              safety: null,
+              risks: [],
+              cleared: [],
+              verification: [],
+              diagram: null,
               breakingChanges: [],
               migrationNotes: null,
             },
@@ -643,4 +675,97 @@ describe("request budget gating in baseCall", () => {
       { concurrency: 1 },
     );
   });
+});
+
+const { ToolCache } = await import("../agent/tool-cache.js");
+const { createSearchCodeTool } = await import("../agent/tools.js");
+
+describe("generatePRDescription tool loop call shape", () => {
+  const patches = [
+    {
+      path: "src/a.ts",
+      hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, content: "+x" }],
+      additions: 30,
+      deletions: 0,
+      isBinary: false,
+    },
+  ];
+  const meta = {
+    id: "1",
+    title: "t",
+    description: "",
+    author: "dev",
+    sourceBranch: "feat/x",
+    targetBranch: "main",
+    url: "https://example.test/pr/1",
+  };
+
+  function investigation() {
+    const cache = new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode: async () => [],
+      getFileContent: async () => null,
+    });
+    return {
+      approximate: false,
+      getFileContent: async () => null,
+      tools: {
+        searchScope: "pr-head" as const,
+        pinned: true,
+        searchCode: () => createSearchCodeTool(cache),
+        getFileContext: () => null,
+        gitHistory: () => null,
+      },
+    };
+  }
+
+  const answer = {
+    summary: "s",
+    beforeAfter: null,
+    impacts: [],
+    safety: null,
+    risks: [],
+    cleared: [],
+    verification: [],
+    diagram: null,
+    breakingChanges: [],
+    migrationNotes: null,
+  };
+
+  it.each([
+    ["native", "openai/gpt-x", true],
+    ["injected", "ollama/llama3", false],
+  ])(
+    "%s: keeps temperature and the abort signal, and reserves the last round",
+    async (_mode, model, native) => {
+      vi.stubEnv("RUSTY_LLM_MODEL", model);
+      vi.stubEnv("RUSTY_DESCRIPTION_TEMPERATURE", "0.3");
+      generateText.mockResolvedValue(
+        native ? fakeResult({ output: answer }) : fakeResult({ text: JSON.stringify(answer) }),
+      );
+      const abort = new AbortController();
+
+      await withRequestBudget(async () => {
+        await generatePRDescription(patches, meta, "", {
+          maxSteps: 4,
+          abortSignal: abort.signal,
+          investigation: investigation(),
+        });
+      });
+
+      const call = lastCall() as Record<string, any>;
+      expect(call.temperature).toBe(0.3);
+      expect(call.abortSignal).toBe(abort.signal);
+      expect(Object.keys(call.tools)).toEqual(["searchCode"]);
+      expect(Boolean(call.output)).toBe(native);
+      // no generic sdk retries for the writer; its one retry is the explicit tool-free fallback
+      expect(call.maxRetries).toBe(0);
+      expect(call.prepareStep({ stepNumber: 2, steps: [] })).toBeUndefined();
+      expect(call.prepareStep({ stepNumber: 3, steps: [] })).toEqual({
+        toolChoice: "none",
+        activeTools: [],
+      });
+    },
+  );
 });

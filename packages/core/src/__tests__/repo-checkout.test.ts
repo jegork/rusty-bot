@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -11,6 +11,14 @@ import { resolveRepoCheckout } from "../repo/resolve.js";
 
 // real child_process, only wrapped so argv/env of each spawn can be inspected
 vi.mock("node:child_process", { spy: true });
+
+const logMock = vi.hoisted(() => {
+  const m: Record<string, unknown> = {};
+  for (const level of ["trace", "debug", "info", "warn", "error", "fatal"]) m[level] = vi.fn();
+  m.child = () => m;
+  return m as Record<"info" | "warn", ReturnType<typeof vi.fn>> & { child: () => unknown };
+});
+vi.mock("../logger.js", () => ({ logger: logMock, flushLogger: vi.fn() }));
 
 const execFileAsync = promisify(execFile);
 
@@ -242,6 +250,126 @@ describe("RepoCheckout.readFile", () => {
   });
 });
 
+// names git quotes by default (non-ascii, tab, newline) next to ones it does not (colon, space)
+const TAB_NAME = "docs/t\tab.md";
+const NEWLINE_NAME = "docs/line\nbreak.md";
+
+async function awkwardNamesRepo(): Promise<RepoCheckout> {
+  const path = await tempDir("rusty-names-");
+  await git(path, ["init", "--initial-branch=main", "--quiet"]);
+  await git(path, ["config", "commit.gpgsign", "false"]);
+  await mkdir(join(path, "vendor"), { recursive: true });
+  await mkdir(join(path, "docs"), { recursive: true });
+  await writeFile(join(path, "vendor/café.ts"), "const tok_unique = 'vendored';\n");
+  await writeFile(join(path, "docs/a:b.md"), "colon tok_unique\n");
+  await writeFile(join(path, TAB_NAME), "tab tok_unique\n");
+  await writeFile(join(path, NEWLINE_NAME), "newline tok_unique\n");
+  await writeFile(join(path, "docs/notes"), "PLAIN_NOTES\n");
+  await writeFile(join(path, "docs/notes "), "SPACED_NOTES\n");
+  await writeFile(join(path, "docs/hidden.txt"), "HIDDEN_LISTED\n");
+  await writeFile(join(path, "vendor/secret.ts"), "VENDOR_SECRET\n");
+  await symlink("../vendor/secret.ts", join(path, "docs/link.ts"));
+  await git(path, ["add", "."]);
+  await git(path, ["commit", "-m", "names", "--quiet"]);
+  const tree = await git(path, ["rev-parse", "HEAD"]);
+  return new RepoCheckout({ repoPath: path, tree, approximate: false });
+}
+
+describe("RepoCheckout paths git would quote", () => {
+  it("returns each grep hit under its exact path, never git's quoted display name", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    const files = (await checkout.grep("tok_unique")).map((r) => r.file).sort();
+
+    expect(files).toEqual(["docs/a:b.md", NEWLINE_NAME, TAB_NAME, "vendor/café.ts"].sort());
+    const hit = (await checkout.grep("newline tok_unique"))[0];
+    expect(hit).toEqual({ file: NEWLINE_NAME, line: 1, content: "newline tok_unique" });
+  });
+});
+
+describe("RepoCheckout.readBlob", () => {
+  it("reads a regular file at exactly the path given", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    expect(await checkout.readBlob("docs/notes")).toBe("PLAIN_NOTES\n");
+    expect(await checkout.readBlob("docs/notes ")).toBe("SPACED_NOTES\n");
+    expect(await checkout.readBlob("docs/a:b.md")).toBe("colon tok_unique\n");
+    expect(await checkout.readBlob(TAB_NAME)).toBe("tab tok_unique\n");
+    expect(await checkout.readBlob("vendor/café.ts")).toBe("const tok_unique = 'vendored';\n");
+  });
+
+  it("never substitutes another object for the path", async () => {
+    const checkout = await awkwardNamesRepo();
+
+    // a directory would come back as a listing naming every file in it
+    expect(await checkout.readBlob("docs")).toBeNull();
+    expect(await checkout.readBlob("docs/")).toBeNull();
+    // a link's blob is its target's name; following it would read the target
+    expect(await checkout.readBlob("docs/link.ts")).toBeNull();
+    expect(await checkout.readBlob("Docs/Notes")).toBeNull();
+    expect(await checkout.readBlob("docs/notes  ")).toBeNull();
+    expect(await checkout.readBlob("docs/*")).toBeNull();
+    expect(await checkout.readBlob(":(glob)docs/*")).toBeNull();
+    expect(await checkout.readBlob("../outside.ts")).toBeNull();
+    expect(await checkout.readBlob("-x")).toBeNull();
+    expect(await checkout.readBlob("docs/notes\0")).toBeNull();
+  });
+});
+
+// a commit built from raw tree entries, so names can hold bytes no filesystem would take
+async function plumbedCommit(entries: [name: Buffer, body: string][]): Promise<RepoCheckout> {
+  const path = await tempDir("rusty-plumbed-");
+  const env = gitEnv(GIT_IDENTITY_ENV);
+  const run = (args: string[], input?: Buffer | string) =>
+    execFileSync("git", args, { cwd: path, env, input }).toString().trim();
+  run(["init", "--initial-branch=main", "--quiet"]);
+  const records = entries.map(([name, body]) => {
+    const oid = run(["hash-object", "-w", "--stdin"], body);
+    return Buffer.concat([Buffer.from(`100644 blob ${oid}\t`), name, Buffer.from([0])]);
+  });
+  const tree = run(["mktree", "-z"], Buffer.concat(records));
+  const commit = run(["commit-tree", tree, "-m", "plumbed"]);
+  return new RepoCheckout({ repoPath: path, tree: commit, approximate: false });
+}
+
+// the same name around one invalid byte, which decodes to exactly the real U+FFFD name below
+const INVALID_NAME = Buffer.concat([Buffer.from("name"), Buffer.from([0xff]), Buffer.from(".ts")]);
+
+describe("RepoCheckout.readBlob with names that need care", () => {
+  it("reads exact leading-dash and literal backslash names", async () => {
+    const checkout = await plumbedCommit([
+      [Buffer.from("-dash.ts"), "DASH_BODY\n"],
+      [Buffer.from("back\\slash.ts"), "BACKSLASH_BODY\n"],
+    ]);
+
+    expect(await checkout.readBlob("-dash.ts")).toBe("DASH_BODY\n");
+    expect(await checkout.readBlob("back\\slash.ts")).toBe("BACKSLASH_BODY\n");
+  });
+
+  it("never reads an undecodable name through the replacement character it decodes to", async () => {
+    const checkout = await plumbedCommit([
+      [INVALID_NAME, "INVALID_BODY tok_collide\n"],
+      [Buffer.from("name\uFFFD.ts"), "REAL_BODY tok_collide\n"],
+    ]);
+
+    // both names decode to the same text, so a search cannot say which file a hit came from
+    const hits = await checkout.grep("tok_collide");
+    expect(hits.map((h) => h.file)).toEqual(["name\uFFFD.ts", "name\uFFFD.ts"]);
+    expect(hits.map((h) => h.content).sort()).toEqual([
+      "INVALID_BODY tok_collide",
+      "REAL_BODY tok_collide",
+    ]);
+    // a read names exact bytes, so it reaches the real U+FFFD file and never the invalid one
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBe("REAL_BODY tok_collide\n");
+  });
+
+  it("reads nothing for an undecodable name alone, since no exact name reaches it", async () => {
+    const checkout = await plumbedCommit([[INVALID_NAME, "INVALID_BODY\n"]]);
+
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBeNull();
+  });
+});
+
 describe("resolveRepoCheckout", () => {
   it("returns null when there is no repository at the path", async () => {
     const notRepo = await tempDir("rusty-not-repo-");
@@ -347,3 +475,37 @@ function configPairs(env: NodeJS.ProcessEnv): [string, string][] {
     env[`GIT_CONFIG_VALUE_${i}`] ?? "",
   ]);
 }
+
+describe("RepoCheckout failure logging", () => {
+  it("logs no message, stderr, path, query or argv when a lookup fails", async () => {
+    logMock.warn.mockClear();
+    const missing = join(await tempDir("rusty-gone-"), "SENTINEL_REPO_DIR");
+    const checkout = new RepoCheckout({ repoPath: missing, tree: "HEAD", approximate: true });
+
+    expect(await checkout.grep("SENTINEL_QUERY")).toEqual([]);
+    expect(await checkout.readFile("SENTINEL_PATH.ts")).toBeNull();
+
+    expect(logMock.warn).toHaveBeenCalledTimes(2);
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    for (const sentinel of ["SENTINEL_REPO_DIR", "SENTINEL_QUERY", "SENTINEL_PATH", "stderr"]) {
+      expect(logged).not.toContain(sentinel);
+    }
+    expect(logMock.warn.mock.calls[0][0]).toEqual({ errorCode: "ENOENT" });
+  });
+
+  it("logs only the exit status when git itself fails", async () => {
+    logMock.warn.mockClear();
+    const { path } = await setupRepo();
+    const checkout = new RepoCheckout({
+      repoPath: path,
+      tree: "SENTINEL_TREE",
+      approximate: false,
+    });
+
+    expect(await checkout.grep("SENTINEL_QUERY")).toEqual([]);
+
+    const [fields] = logMock.warn.mock.calls[0] as [Record<string, unknown>];
+    expect(Object.keys(fields)).toEqual(["exitCode"]);
+    expect(JSON.stringify(logMock.warn.mock.calls)).not.toMatch(/SENTINEL|rusty-/);
+  });
+});

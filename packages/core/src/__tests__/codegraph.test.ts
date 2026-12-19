@@ -310,6 +310,40 @@ describe("prepareCodeGraph", () => {
   });
 });
 
+describe("codegraph query failure logging", () => {
+  it("logs the command and exit status only, never the query, stderr or index path", async () => {
+    const { path, featureSha } = await setupRepo();
+    const bin = await tempDir("rusty-codegraph-bin-");
+    const script = `#!/bin/sh
+case "$1" in
+  --version) echo 1.6.2 ;;
+  init) true ;;
+  status) echo '{"fileCount":2,"nodeCount":5,"edgeCount":6}' ;;
+  *) echo "SENTINEL_STDERR $* $PWD" >&2; exit 3 ;;
+esac
+`;
+    await writeFile(join(bin, "codegraph"), script);
+    await chmod(join(bin, "codegraph"), 0o755);
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    const checkout = new RepoCheckout({ repoPath: path, tree: featureSha, approximate: false });
+    const graph = await prepareCodeGraph(checkout);
+    try {
+      expect(graph).not.toBeNull();
+      logMock.warn.mockClear();
+      expect(await graph!.explore("SENTINEL_QUERY")).toBeNull();
+      expect(await graph!.node("SENTINEL_SYMBOL")).toBeNull();
+
+      expect(logMock.warn.mock.calls.map((c) => c[0])).toEqual([
+        { command: "explore", exitCode: 3 },
+        { command: "node", exitCode: 3 },
+      ]);
+      expect(JSON.stringify(logMock.warn.mock.calls)).not.toMatch(/SENTINEL|rusty-/);
+    } finally {
+      await graph?.dispose();
+    }
+  });
+});
+
 describe("toCodeGraphResult", () => {
   const block = "**newName** (function)\n\n```typescript\n1\texport function newName() {}\n```\n";
 

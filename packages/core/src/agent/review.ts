@@ -30,6 +30,7 @@ import type {
   TicketInfo,
   ReviewResult,
   GitProvider,
+  GitRefKind,
   PriorReviewContext,
   RiskAssessment,
 } from "../types.js";
@@ -46,7 +47,7 @@ import {
 } from "./tools.js";
 import type { GitHistory } from "../repo/history.js";
 import type { SkillIndex } from "../skills.js";
-import { ToolCache, checkoutCodeSource, providerCodeSource } from "./tool-cache.js";
+import { ToolCache, checkoutCodeSource, providerCodeSource, readsPrFiles } from "./tool-cache.js";
 import { logger } from "../logger.js";
 
 const log = logger.child({ module: "review" });
@@ -494,6 +495,8 @@ export type ReviewTier = "skim" | "deep-review";
 export interface RunReviewOptions {
   provider?: GitProvider;
   sourceRef?: string;
+  /** "commit" when sourceRef is the PR head sha; omitted reads sourceRef as a branch */
+  sourceRefKind?: GitRefKind;
   extraTools?: ToolSet;
   languageSummary?: string;
   tier?: ReviewTier;
@@ -519,6 +522,8 @@ export interface RunReviewOptions {
   checkout?: RepoCheckout;
   /** CodeGraph index of the PR head (RUSTY_CODEGRAPH); adds exploreCode and findSymbol to deep review. */
   codeGraph?: CodeGraphIndex;
+  /** lends the run's CodeGraph index on deep demand; the run that owns it disposes it, never the review */
+  acquireGraph?: () => Promise<CodeGraphIndex | null>;
   /** repository skills found on the target branch; adds loadSkill and the skills listing to deep review. */
   skills?: SkillIndex;
   /** target-branch history of a full-history checkout; adds gitHistory to deep review. */
@@ -528,7 +533,11 @@ export interface RunReviewOptions {
 export function createToolCache(options: RunReviewOptions): ToolCache | undefined {
   if (options.checkout) return new ToolCache(checkoutCodeSource(options.checkout));
   if (options.provider) {
-    return new ToolCache(providerCodeSource(options.provider, options.sourceRef ?? "HEAD"));
+    return new ToolCache(
+      options.sourceRef
+        ? providerCodeSource(options.provider, options.sourceRef, options.sourceRefKind)
+        : providerCodeSource(options.provider, "HEAD"),
+    );
   }
   return undefined;
 }
@@ -539,8 +548,7 @@ export function buildTools(options?: RunReviewOptions): ToolSet {
   const cache = options.toolCache ?? createToolCache(options);
   if (!cache) return {};
   const tools: ToolSet = { searchCode: createSearchCodeTool(cache) };
-  // the provider source needs a ref to read files at; a checkout always has its tree
-  if (cache.scope === "pr-head" || options.sourceRef) {
+  if (readsPrFiles(cache, options.sourceRef)) {
     tools.getFileContext = createGetFileContextTool(cache);
   }
   if (options.codeGraph) {

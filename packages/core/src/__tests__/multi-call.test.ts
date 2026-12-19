@@ -46,6 +46,8 @@ vi.mock("../repo/codegraph.js", () => ({ prepareCodeGraph: prepareCodeGraphMock 
 const { runMultiCallReview, runCascadeReview, filterObservationsForPrFiles, mergeResults } =
   await import("../agent/multi-call.js");
 const { runReview } = await import("../agent/review.js");
+const { ToolCache, checkoutCodeSource, providerCodeSource } =
+  await import("../agent/tool-cache.js");
 const runReviewMock = vi.mocked(runReview);
 
 function makePatch(path: string, contentSize: number): FilePatch {
@@ -999,6 +1001,114 @@ describe("runCascadeReview", () => {
     expect(readFile).toHaveBeenCalledWith("src/token.ts");
   });
 
+  it("reads graph-ranked context through a provided tool cache so its reads are shared", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const files = new Map([
+      ["src/auth.ts", 'import { validateToken } from "./token";\nexport const a = validateToken;'],
+      ["src/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const getFileContent = vi.fn(async (path: string) => files.get(path) ?? null);
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+    const toolCache = new ToolCache(providerCodeSource(provider, "abc123", "commit"));
+    await toolCache.getFileContent("src/token.ts");
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      provider,
+      sourceRef: "abc123",
+      sourceRefKind: "commit",
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toContain("src/token.ts");
+    expect(deepCalls[0][4]?.toolCache).toBe(toolCache);
+    expect(getFileContent.mock.calls.filter(([path]) => path === "src/token.ts")).toHaveLength(1);
+    for (const call of getFileContent.mock.calls)
+      expect(call).toEqual([call[0], "abc123", "commit"]);
+  });
+
+  it("reads graph-ranked context from a provided checkout-backed cache alone", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const files = new Map([
+      ["src/auth.ts", 'import { validateToken } from "./token";\nexport const a = validateToken;'],
+      ["src/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const readFile = vi.fn(async (path: string) => files.get(path) ?? null);
+    const exactCheckout = { approximate: false, grep: vi.fn(), readFile } as any;
+    const toolCache = new ToolCache(checkoutCodeSource(exactCheckout));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toContain("src/token.ts");
+    expect(deepCalls[0][4]?.checkout).toBeUndefined();
+    expect(readFile).toHaveBeenCalledWith("src/token.ts");
+  });
+
+  it("reads graph-ranked context from an explicitly pinned remote cache without a sourceRef", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const files = new Map([
+      ["src/auth.ts", 'import { validateToken } from "./token";\nexport const a = validateToken;'],
+      ["src/token.ts", "export function validateToken(token: string) { return token; }"],
+    ]);
+    const getFileContent = vi.fn(async (path: string) => files.get(path) ?? null);
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+    const toolCache = new ToolCache(providerCodeSource(provider, "abc123", "commit"));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toContain("src/token.ts");
+    expect(getFileContent).toHaveBeenCalledWith("src/token.ts", "abc123", "commit");
+  });
+
+  it("skips graph-ranked context for an explicit unpinned HEAD cache without a sourceRef", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const getFileContent = vi.fn(async () => "export const x = 1;");
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+    const toolCache = new ToolCache(providerCodeSource(provider, "HEAD"));
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      toolCache,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toBeUndefined();
+    expect(getFileContent).not.toHaveBeenCalled();
+  });
+
+  it("keeps a commit-pinned graph-ranked read for direct callers without a cache", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const getFileContent = vi.fn(async () => null);
+    const provider = { getFileContent } as unknown as GitProvider;
+
+    await runMultiCallReview([makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      provider,
+      sourceRef: "abc123",
+      sourceRefKind: "commit",
+    });
+
+    expect(getFileContent).toHaveBeenCalledWith(expect.any(String), "abc123", "commit");
+  });
+
+  it("skips graph-ranked context without a checkout or source ref, even with a cache", async () => {
+    process.env.RUSTY_GRAPH_CONTEXT = "true";
+    const getFileContent = vi.fn(async () => "export const x = 1;");
+    const provider = { searchCode: vi.fn(), getFileContent } as unknown as GitProvider;
+
+    await runCascadeReview([], [makePatch("src/auth.ts", 20)], config, prMetadata, undefined, {
+      provider,
+    });
+
+    const deepCalls = runReviewMock.mock.calls.filter((call) => call[4]?.tier !== "skim");
+    expect(deepCalls[0][4]?.rankedContext).toBeUndefined();
+    expect(getFileContent).not.toHaveBeenCalled();
+  });
+
   function makeFinding(file: string): OpenGrepFinding {
     return {
       ruleId: "python.sqlalchemy.security.text-sql-injection",
@@ -1318,6 +1428,7 @@ describe("CodeGraph lifecycle", () => {
   let graph: { dispose: ReturnType<typeof vi.fn> };
 
   beforeEach(() => {
+    delete process.env.RUSTY_GRAPH_CONTEXT;
     runReviewMock.mockReset();
     runReviewMock.mockImplementation(async (_config, diff) => makeMockReview(diff));
     graph = { dispose: vi.fn(async () => undefined) };
@@ -1378,6 +1489,76 @@ describe("CodeGraph lifecycle", () => {
 
   it("does not try to index without a local checkout", async () => {
     await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata);
+
+    expect(prepareCodeGraphMock).not.toHaveBeenCalled();
+    expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBeUndefined();
+  });
+
+  it("borrows the owner's index without preparing or disposing one", async () => {
+    const borrowed = { dispose: vi.fn(async () => undefined) } as any;
+    const acquireGraph = vi.fn(async () => borrowed);
+
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+    await runCascadeReview([], [makePatch("b.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).toHaveBeenCalledTimes(2);
+    expect(prepareCodeGraphMock).not.toHaveBeenCalled();
+    for (const call of runReviewMock.mock.calls) expect(call[4]?.codeGraph).toBe(borrowed);
+    expect(borrowed.dispose).not.toHaveBeenCalled();
+  });
+
+  it("does not dispose a borrowed index when the review throws", async () => {
+    const borrowed = { dispose: vi.fn(async () => undefined) } as any;
+    runReviewMock.mockRejectedValue(new Error("boom"));
+
+    await expect(
+      runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+        checkout,
+        acquireGraph: async () => borrowed,
+      }),
+    ).rejects.toThrow("boom");
+
+    expect(borrowed.dispose).not.toHaveBeenCalled();
+  });
+
+  it("prefers an injected index over the owner callback", async () => {
+    const injected = { dispose: vi.fn(async () => undefined) } as any;
+    const acquireGraph = vi.fn(async () => graph as any);
+
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      codeGraph: injected,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).not.toHaveBeenCalled();
+    expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBe(injected);
+    expect(injected.dispose).not.toHaveBeenCalled();
+  });
+
+  it("asks the owner for no index on a skim-only cascade", async () => {
+    const acquireGraph = vi.fn(async () => graph as any);
+
+    await runCascadeReview([makePatch("tests/a.test.ts", 20)], [], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph,
+    });
+
+    expect(acquireGraph).not.toHaveBeenCalled();
+    for (const call of runReviewMock.mock.calls) expect(call[4]?.codeGraph).toBeUndefined();
+  });
+
+  it("runs with the plain tools when the owner has no index", async () => {
+    await runMultiCallReview([makePatch("a.ts", 10)], config, prMetadata, undefined, {
+      checkout,
+      acquireGraph: async () => null,
+    });
 
     expect(prepareCodeGraphMock).not.toHaveBeenCalled();
     expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBeUndefined();

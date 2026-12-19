@@ -2,12 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PRMetadata } from "@rusty-bot/core";
 import { AzureDevOpsProvider } from "../provider.js";
 import type * as ProviderModule from "../provider.js";
-import {
-  classifyDescription,
-  generatePRDescription,
-  isDiffIncomplete,
-  runPrReview,
-} from "@rusty-bot/core";
+import { classifyDescription, isDiffIncomplete, runPrReview } from "@rusty-bot/core";
 import { buildPlatform, parseConfig } from "../cli.js";
 
 vi.mock("../provider.js", () => ({ AzureDevOpsProvider: vi.fn() }));
@@ -261,8 +256,16 @@ describe("iteration revision checks through the real adapter", () => {
     comments: [{ id: 1, content: `${BOT}\n<!-- rusty-bot:last-iteration:5 -->` }],
   };
   const EDIT = [{ changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
-  const BRIEFING = {
+  // one answer every model call accepts: the review's fields and the description writer's, each
+  // schema keeping its own and dropping the rest
+  const MODEL_ANSWER = {
     summary: "Changes the a module.",
+    recommendation: "looks_good",
+    findings: [],
+    observations: [],
+    ticketCompliance: [],
+    missingTests: [],
+    filesReviewed: ["src/a.ts"],
     beforeAfter: null,
     impacts: [],
     safety: null,
@@ -297,7 +300,11 @@ describe("iteration revision checks through the real adapter", () => {
     failThreadReads: number;
     onChanges?: () => void;
     allowWrites: boolean;
+    // the change list says more entries follow, so the read is known to be incomplete
+    continuation?: boolean;
+    description?: string;
   };
+  let modelRequests: string[];
   let writes: { method: string; url: string; body: string }[];
 
   const ok = (body: unknown, text = JSON.stringify(body)) =>
@@ -323,6 +330,7 @@ describe("iteration revision checks through the real adapter", () => {
     const method = init?.method ?? "GET";
     // the description writer's model, answered offline with a fixed briefing
     if (url.startsWith("https://openrouter.ai/")) {
+      modelRequests.push(typeof init?.body === "string" ? init.body : "");
       return new Response(
         JSON.stringify({
           id: "c",
@@ -332,7 +340,7 @@ describe("iteration revision checks through the real adapter", () => {
           choices: [
             {
               index: 0,
-              message: { role: "assistant", content: JSON.stringify(BRIEFING) },
+              message: { role: "assistant", content: JSON.stringify(MODEL_ANSWER) },
               finish_reason: "stop",
             },
           ],
@@ -350,7 +358,7 @@ describe("iteration revision checks through the real adapter", () => {
       return ok({
         pullRequestId: 42,
         title: "feat: change",
-        description: "body",
+        description: world.description ?? "body",
         sourceRefName: "refs/heads/feature",
         targetRefName: "refs/heads/main",
         lastMergeSourceCommit: { commitId: world.head },
@@ -368,7 +376,10 @@ describe("iteration revision checks through the real adapter", () => {
       return ok({ value: [...world.iterations] });
     }
     if (url.includes("/changes?")) {
-      const changes = ok({ changeEntries: world.changes });
+      const changes = ok({
+        changeEntries: world.changes,
+        ...(world.continuation && { nextSkip: 100, nextTop: 100 }),
+      });
       world.onChanges?.();
       return changes;
     }
@@ -415,6 +426,7 @@ describe("iteration revision checks through the real adapter", () => {
       allowWrites: false,
     };
     writes = [];
+    modelRequests = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => route(url, init)),
@@ -466,56 +478,6 @@ describe("iteration revision checks through the real adapter", () => {
       expect(review?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
     });
 
-    it("has the real writer stamp an omission partial, leaving the review's read as it was", async () => {
-      vi.stubEnv("RUSTY_LLM_MODEL", "openrouter/test/model");
-      vi.stubEnv("OPENROUTER_API_KEY", "offline");
-      world.changes = [
-        ...EDIT,
-        { changeType: "edit", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
-      ];
-      const { incremental, provider } = platform();
-      const review = await incremental.getFullDiff?.("7", metadata("shaA"));
-      const writer = await incremental.readWriterBaseline?.(
-        "7",
-        metadata("shaA"),
-        new AbortController().signal,
-      );
-
-      const result = await generatePRDescription(
-        writer?.patches ?? [],
-        {
-          ...metadata("shaA"),
-          id: "42",
-          title: "feat: change",
-          description: "",
-          author: "dev",
-          sourceBranch: "feature",
-          targetBranch: "main",
-          url: "https://example.invalid/pr/42",
-        },
-        undefined,
-        {
-          // the world's head is labelled shaA; a stamp needs a real hex sha
-          stamp: { revision: "7", headSha: "ab12".repeat(10) },
-          incompleteInput: isDiffIncomplete(writer?.patches ?? []),
-          ...(provider.maxDescriptionLength !== undefined && {
-            maxLength: provider.maxDescriptionLength,
-          }),
-        },
-      );
-
-      expect(result.markdown).toContain("Changes the a module.");
-      expect(result.markdown.split("\n")[0]).toMatch(/ partial=1 /);
-      expect(classifyDescription(result.markdown)).toMatchObject({
-        kind: "unchanged-generated",
-        partial: true,
-      });
-      // the review's own read of the same iteration is untouched by the writer's mark
-      expect(writer?.patches).toEqual(review?.patches);
-      expect(isDiffIncomplete(review?.patches ?? [])).toBe(true);
-      expect(writes).toEqual([]);
-    });
-
     it("refuses an iteration that is no longer the captured head", async () => {
       world.iterations = [at(5, "sha5"), at(7, "shaB")];
 
@@ -527,6 +489,52 @@ describe("iteration revision checks through the real adapter", () => {
         ),
       ).rejects.toThrow(/captured head shaA/);
       expect(itemReads()).toEqual([]);
+    });
+  });
+
+  describe("a description written by the production pipeline", () => {
+    const HEAD = "ab12".repeat(10);
+    // model routing and switches the host may carry; the fixture owns every one of them
+    const AMBIENT = /^(RUSTY_|AZURE_|OPENROUTER_|OPENAI_|ANTHROPIC_|OLLAMA_|GOOGLE_|REQUESTY_)/;
+
+    function ownTheModelEnv() {
+      for (const key of Object.keys(process.env)) {
+        if (AMBIENT.test(key)) vi.stubEnv(key, undefined);
+      }
+      vi.stubEnv("RUSTY_LLM_MODEL", "openrouter/test/model");
+      vi.stubEnv("OPENROUTER_API_KEY", "offline");
+      vi.stubEnv("RUSTY_GENERATE_DESCRIPTION", "true");
+      vi.stubEnv("RUSTY_MCP_CONFIG", "/nonexistent/mcp-servers.json");
+      // no opengrep binary can be found, so the pre-scan never reaches for remote rules
+      vi.stubEnv("PATH", "/nonexistent");
+    }
+
+    it("stamps a continued change list partial while the review keeps its iteration and file", async () => {
+      ownTheModelEnv();
+      world.head = HEAD;
+      world.iterations = [at(5, "sha5"), at(7, HEAD)];
+      world.marked = false;
+      world.description = "";
+      world.continuation = true;
+      world.allowWrites = true;
+
+      await expect(runPrReview(platform())).resolves.toBe(0);
+
+      const patch = writes.find((w) => w.method === "PATCH" && w.url.startsWith(`${PR_URL}?`));
+      const written = (JSON.parse(patch?.body ?? "{}") as { description?: string }).description;
+      expect(written?.split("\n")[0]).toMatch(/ rev=7 head=ab12\S* partial=1 /);
+      expect(written).toContain("the diff available to the writer did not show every change");
+      expect(classifyDescription(written ?? "")).toMatchObject({
+        kind: "unchanged-generated",
+        partial: true,
+        stamp: { revision: "7", headSha: HEAD },
+      });
+      // the readable edit had a real hunk, so nothing but the continuation made it partial
+      expect(itemReads().some((u) => u.includes("src%2Fa.ts"))).toBe(true);
+      // the required review saw the file and recorded the iteration it reviewed
+      const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
+      expect(summary?.body).toContain("rusty-bot:last-iteration:7");
+      expect(modelRequests.some((r) => r.includes("src/a.ts"))).toBe(true);
     });
   });
 

@@ -362,6 +362,12 @@ describe("RepoCheckout.readBlob with names that need care", () => {
     // a read names exact bytes, so it reaches the real U+FFFD file and never the invalid one
     expect(await checkout.readBlob("name\uFFFD.ts")).toBe("REAL_BODY tok_collide\n");
   });
+
+  it("reads nothing for an undecodable name alone, since no exact name reaches it", async () => {
+    const checkout = await plumbedCommit([[INVALID_NAME, "INVALID_BODY\n"]]);
+
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBeNull();
+  });
 });
 
 describe("resolveRepoCheckout", () => {

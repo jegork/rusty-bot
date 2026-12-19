@@ -1286,41 +1286,31 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
     for (const p of patches.filter((x) => x.isBinary)) expect(p.hunks).toEqual([]);
   });
 
-  it("drops a binary whose quoted name is not valid UTF-8, keeping a real U+FFFD name", async () => {
+  // a real `git diff` that adds one binary per name; each gets its own bytes
+  async function byteNamesDiff(names: Buffer[]): Promise<string> {
     const { execFileSync } = await import("node:child_process");
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const dir = mkdtempSync(join(tmpdir(), "rusty-gh-bytes-"));
-    let raw: string;
     try {
       const env = fixtureEnv();
       const run = (args: string[], input?: Buffer | string) =>
         execFileSync("git", args, { cwd: dir, env, input }).toString();
       run(["init", "--initial-branch=main", "--quiet"]);
-      const blob = (tag: string) =>
-        run(
-          ["hash-object", "-w", "--stdin"],
-          Buffer.from([0, 1, 0, 255, ...Buffer.from(tag)]),
-        ).trim();
-      const entry = (name: Buffer, tag: string) =>
-        Buffer.concat([Buffer.from(`100644 blob ${blob(tag)}\t`), name, Buffer.from([0])]);
+      const entry = (name: Buffer, i: number) => {
+        const blob = run(["hash-object", "-w", "--stdin"], Buffer.from([0, 1, 0, 255, i])).trim();
+        return Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from([0])]);
+      };
       const base = run(["mktree", "-z"], Buffer.alloc(0)).trim();
-      const head = run(
-        ["mktree", "-z"],
-        Buffer.concat([
-          // the same name around one invalid byte, and around a real U+FFFD, with different bytes
-          entry(Buffer.concat([Buffer.from("x"), Buffer.from([0xff]), Buffer.from(".png")]), "a"),
-          entry(Buffer.from("x\uFFFD.png"), "b"),
-        ]),
-      ).trim();
-      raw = run(["-c", "core.quotePath=true", "diff", base, head]);
+      const head = run(["mktree", "-z"], Buffer.concat(names.map(entry))).trim();
+      return run(["-c", "core.quotePath=true", "diff", base, head]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    expect(raw).toContain('"b/x\\377.png"');
-    expect(raw).toContain('"b/x\\357\\277\\275.png"');
-    expect(new Set(raw.match(/index 0+\.\.[0-9a-f]+/g)).size).toBe(2);
+  }
+
+  async function diffThroughAdapter(raw: string) {
     const { Octokit } = await import("octokit");
     const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
     const provider = new GitHubProvider({
@@ -1329,11 +1319,29 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       repo: REPO,
       pullNumber: PULL_NUMBER,
     });
+    return provider.getDiff();
+  }
 
-    const patches = await provider.getDiff();
-    expect(patches).toEqual([
+  // the same name around one invalid byte, and around a real U+FFFD
+  const INVALID_PNG = Buffer.concat([Buffer.from("x"), Buffer.from([0xff]), Buffer.from(".png")]);
+  const REAL_FFFD_PNG = Buffer.from("x\uFFFD.png");
+
+  it("drops a binary whose quoted name is not valid UTF-8, keeping a real U+FFFD name", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG, REAL_FFFD_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+    expect(raw).toContain('"b/x\\357\\277\\275.png"');
+    expect(new Set(raw.match(/index 0+\.\.[0-9a-f]+/g)).size).toBe(2);
+
+    expect(await diffThroughAdapter(raw)).toEqual([
       { path: "x\uFFFD.png", hunks: [], additions: 0, deletions: 0, isBinary: true },
     ]);
+  });
+
+  it("lists no patch at all for a binary whose only name is not valid UTF-8", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+
+    expect(await diffThroughAdapter(raw)).toEqual([]);
   });
 
   it("drops a binary section whose path cannot be read rather than inventing one", async () => {

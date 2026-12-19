@@ -684,7 +684,7 @@ describe("generatePRDescription tool loop call shape", () => {
     ["native", "openai/gpt-x", true],
     ["injected", "ollama/llama3", false],
   ])(
-    "%s: keeps temperature, the abort signal and the optional lane, and reserves the last round",
+    "%s: keeps temperature and the abort signal, and reserves the last round",
     async (_mode, model, native) => {
       vi.stubEnv("RUSTY_LLM_MODEL", model);
       vi.stubEnv("RUSTY_DESCRIPTION_TEMPERATURE", "0.3");
@@ -706,8 +706,6 @@ describe("generatePRDescription tool loop call shape", () => {
       expect(call.abortSignal).toBe(abort.signal);
       expect(Object.keys(call.tools)).toEqual(["searchCode"]);
       expect(Boolean(call.output)).toBe(native);
-      // wrapped by the request budget, so every round waits in the optional lane
-      expect(call.model).not.toEqual({ modelId: "fake" });
       expect(call.prepareStep({ stepNumber: 2 })).toBeUndefined();
       expect(call.prepareStep({ stepNumber: 3 })).toEqual({ toolChoice: "none", activeTools: [] });
     },

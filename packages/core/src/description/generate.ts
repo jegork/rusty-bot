@@ -43,8 +43,10 @@ export interface DescriptionCoverage {
   /** files whose whole diff was in the prompt */
   fullyShown: number;
   clipped: number;
-  /** files listed in the inventory but left out of the diff */
+  /** files left out of the diff, including those with no textual diff and filtered ones */
   omitted: number;
+  /** files excluded by ignore patterns; neither listed nor shown */
+  filtered: number;
   testFiles: number;
   inventoryListed: number;
   inventoryOmitted: number;
@@ -55,7 +57,8 @@ export interface DescriptionCoverage {
   priorBody: "none" | "replace" | "augment";
 }
 
-export type DescriptionStopReason = "single-call" | "answered" | "step-cap" | "tools-unsupported";
+export type DescriptionStopReason =
+  "single-call" | "answered" | "step-cap" | "tools-unsupported" | "failed" | "aborted";
 
 export interface GenerateDescriptionResult {
   markdown: string;
@@ -168,6 +171,8 @@ export interface GeneratePRDescriptionOptions {
   tickets?: TicketInfo[];
   /** model rounds including the final tool-free one; defaults to 1, a single call without tools */
   maxSteps?: number;
+  /** changed files left out by ignore patterns; counted as omitted, never named */
+  filteredOut?: number;
 }
 
 export interface DescriptionInvestigationView {
@@ -193,17 +198,30 @@ interface DescriptionEvidence {
   testFiles: number;
 }
 
+function hasTextualDiff(p: FilePatch): boolean {
+  return p.hunks.some((h) => h.content.trim() !== "");
+}
+
 // changed tests get their own section so callers of a changed contract can be seen in use;
 // each file appears in exactly one section, and budget a section leaves unused goes to the other
 function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
-  const tests = patches.filter((p) => isTestPath(p.path));
-  const others = patches.filter((p) => !isTestPath(p.path));
-  const testNeed = compressDiffDetailed(tests, TEST_DIFF_RESERVE_TOKENS).usedTokens;
-  const main = compressDiffDetailed(others, MAX_DESCRIPTION_TOKENS - testNeed);
-  const testSection = compressDiffDetailed(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens);
+  const withDiff = patches.filter(hasTextualDiff);
+  const tests = withDiff.filter((p) => isTestPath(p.path));
+  const others = withDiff.filter((p) => !isTestPath(p.path));
+  const testFirst = compressDiffDetailed(tests, TEST_DIFF_RESERVE_TOKENS);
+  const main = compressDiffDetailed(others, MAX_DESCRIPTION_TOKENS - testFirst.usedTokens);
+  const testComplete = testFirst.clippedPaths.length === 0 && testFirst.skippedFiles.length === 0;
+  const testSection = testComplete
+    ? testFirst
+    : compressDiffDetailed(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens);
 
   const clipped = new Set([...main.clippedPaths, ...testSection.clippedPaths]);
-  const omitted = new Set([...main.skippedFiles, ...testSection.skippedFiles]);
+  // a heading alone says nothing about the change, so it never counts as shown
+  const omitted = new Set([
+    ...main.skippedFiles,
+    ...testSection.skippedFiles,
+    ...patches.filter((p) => !hasTextualDiff(p)).map((p) => p.path),
+  ]);
   const inventory: InventoryEntry[] = patches.map((p) => ({
     path: p.path,
     additions: p.additions,
@@ -220,11 +238,21 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
     diff: main.compressed,
     testDiff: testSection.compressed,
     inventory,
-    fullyShown: patches.length - clipped.size - omitted.size,
+    fullyShown: inventory.filter((e) => e.shown === "full" || e.shown === "test").length,
     clipped: clipped.size,
-    omitted: omitted.size,
+    omitted: inventory.filter((e) => e.shown === "omitted").length,
     testFiles: tests.length,
   };
+}
+
+function errorName(err: unknown): string {
+  const name = err instanceof Error ? err.name : typeof err;
+  return /^[A-Za-z_]{1,60}$/.test(name) ? name : "unknown";
+}
+
+function stepTokens(step: unknown): number {
+  const total = (step as { usage?: { totalTokens?: unknown } } | undefined)?.usage?.totalTokens;
+  return typeof total === "number" ? total : 0;
 }
 
 export async function generatePRDescription(
@@ -248,11 +276,13 @@ export async function generatePRDescription(
   const inventory = formatPathInventory(evidence.inventory);
   const tickets = formatTickets(options?.tickets ?? []);
   const hasPrior = (existingDescription?.trim() ?? "").length > 0;
+  const filtered = Math.max(0, options?.filteredOut ?? 0);
   const coverage: DescriptionCoverage = {
-    files: patches.length,
+    files: patches.length + filtered,
     fullyShown: evidence.fullyShown,
     clipped: evidence.clipped,
-    omitted: evidence.omitted,
+    omitted: evidence.omitted + filtered,
+    filtered,
     testFiles: evidence.testFiles,
     inventoryListed: inventory.listed,
     inventoryOmitted: inventory.omitted,
@@ -263,15 +293,14 @@ export async function generatePRDescription(
   };
   const coverageLine =
     `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
-    `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff. ` +
-    `${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
+    `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
+    (filtered > 0 ? ` (${filtered} excluded by ignore patterns and not listed)` : "") +
+    `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
   const userMessage = buildDescriptionUserMessage(evidence.diff, prMetadata, existingDescription, {
     incremental,
     context: {
       coverageLine,
-      inventory:
-        inventory.text +
-        (inventory.omitted > 0 ? `\n… ${inventory.omitted} more changed paths not listed` : ""),
+      inventory: inventory.text,
       ...(tickets.text && { tickets: tickets.text }),
       ...(commits && { commits }),
       ...(evidence.testDiff && { testDiff: evidence.testDiff }),
@@ -282,6 +311,14 @@ export async function generatePRDescription(
   const candidates = maxSteps > 1 ? selectDescriptionTools(investigation?.tools) : {};
   const toolNames = Object.keys(candidates);
   const modelSettings = applyModelConstraints(modelConfig, resolveModelSettings("description"));
+
+  // usage of every completed round, across a tool-free fallback too
+  let stepsRun = 0;
+  let tokenCount = 0;
+  const onStepFinish = (step: unknown) => {
+    stepsRun++;
+    tokenCount += stepTokens(step);
+  };
   const single = {
     modelConfig,
     system: buildDescriptionSystemPrompt(),
@@ -289,76 +326,82 @@ export async function generatePRDescription(
     schema: PRDescriptionOutputSchema,
     settings: modelSettings,
     priority: "optional" as const,
+    onStepFinish,
     ...(abortSignal && { abortSignal }),
   };
 
-  let response: StructuredResult<PRDescriptionOutput>;
   let stopReason: DescriptionStopReason = "single-call";
   let stats: DescriptionToolStats | undefined;
-  let stepsRun = 0;
-  if (toolNames.length === 0) {
-    response = await generateStructured(single);
-    stepsRun = response.steps.length;
-  } else {
-    const limited = limitDescriptionTools(candidates);
-    stats = limited.stats;
-    // the final round is tool-free so the run always ends with an answer
-    const prepareStep = ({ stepNumber }: { stepNumber: number }) =>
-      stepNumber >= maxSteps - 1
-        ? { toolChoice: "none" as const, activeTools: [] as string[] }
-        : undefined;
-    try {
-      response = await generateStructured({
-        ...single,
-        system: buildDescriptionSystemPrompt({
-          tools: toolNames,
-          searchScope: investigation?.tools?.searchScope ?? "remote",
-        }),
-        tools: limited.tools,
-        maxSteps,
-        prepareStep,
-        onStepFinish: () => {
-          stepsRun++;
-        },
-      });
-      stepsRun = response.steps.length;
-      stopReason = stepsRun < maxSteps ? "answered" : "step-cap";
-    } catch (err) {
-      if (!isUnsupportedToolError(err) || abortSignal?.aborted || stepsRun >= maxSteps) throw err;
-      log.info({ model: modelName }, "model rejected tools; writing the description without them");
+  const summary = () => ({
+    model: modelName,
+    steps: stepsRun,
+    maxSteps,
+    tools: toolNames,
+    toolCalls: stats && {
+      admitted: stats.admitted,
+      started: stats.started,
+      rejected: stats.rejected,
+      failed: stats.failed,
+      aborted: stats.aborted,
+      returnedChars: stats.returnedChars,
+      byTool: stats.byTool,
+    },
+    durationMs: Date.now() - startedAt,
+    tokens: tokenCount,
+    coverage,
+    stopReason,
+  });
+
+  let parsed: PRDescriptionOutput;
+  try {
+    let response: StructuredResult<PRDescriptionOutput>;
+    if (toolNames.length === 0) {
       response = await generateStructured(single);
-      stepsRun += response.steps.length;
-      stopReason = "tools-unsupported";
+    } else {
+      const limited = limitDescriptionTools(candidates);
+      stats = limited.stats;
+      // the final round is tool-free so the run always ends with an answer
+      const prepareStep = ({ stepNumber }: { stepNumber: number }) =>
+        stepNumber >= maxSteps - 1
+          ? { toolChoice: "none" as const, activeTools: [] as string[] }
+          : undefined;
+      try {
+        response = await generateStructured({
+          ...single,
+          system: buildDescriptionSystemPrompt({
+            tools: toolNames,
+            searchScope: investigation?.tools?.searchScope ?? "remote",
+          }),
+          tools: limited.tools,
+          maxSteps,
+          prepareStep,
+        });
+        stopReason = stepsRun < maxSteps ? "answered" : "step-cap";
+      } catch (err) {
+        if (!isUnsupportedToolError(err) || abortSignal?.aborted || stepsRun >= maxSteps) {
+          throw err;
+        }
+        log.info(
+          { model: modelName },
+          "model rejected tools; writing the description without them",
+        );
+        response = await generateStructured(single);
+        stopReason = "tools-unsupported";
+      }
     }
+    // an answer counts only when the last round finished on its own with no pending tool calls;
+    // prompt-injected JSON next to a tool call or cut off by length is not a description
+    if (response.finishReason !== "stop" || response.toolCalls.length > 0 || !response.object) {
+      throw new Error("description generation returned no completed answer");
+    }
+    parsed = response.object;
+  } catch (err) {
+    stopReason = abortSignal?.aborted ? "aborted" : "failed";
+    log.warn({ ...summary(), error: errorName(err) }, "description draft failed");
+    throw err;
   }
 
-  const parsed = response.object;
-  if (!parsed) throw new Error("description generation returned no parseable object");
-  const tokenCount = response.usage.totalTokens ?? 0;
-
-  log.info(
-    {
-      model: modelName,
-      steps: stepsRun,
-      maxSteps,
-      tools: toolNames,
-      toolCalls: stats
-        ? {
-            executed: stats.executed,
-            rejected: stats.rejected,
-            failed: stats.failed,
-            returnedChars: stats.returnedChars,
-            byTool: stats.byTool,
-          }
-        : undefined,
-      durationMs: Date.now() - startedAt,
-      tokens: tokenCount,
-      coverage,
-      stopReason,
-    },
-    "drafted description",
-  );
-
+  log.info(summary(), "drafted description");
   return {
     markdown: formatDescription(parsed, existingDescription, { incremental }),
     modelUsed: modelName,

@@ -63,21 +63,35 @@ export interface InventoryEntry {
   shown: "full" | "clipped" | "omitted" | "test";
 }
 
-/** one line per changed path until the limit, then a count of the rest */
+function omittedNotice(count: number): string {
+  return `… ${count} more changed paths not listed`;
+}
+
+/** one line per changed path until the limit, then a count of the rest; the count fits the limit too */
 export function formatPathInventory(
   entries: InventoryEntry[],
   limit = MAX_INVENTORY_CHARS,
 ): { text: string; listed: number; omitted: number } {
-  const lines: string[] = [];
-  let used = 0;
-  for (const e of entries) {
+  const lines = entries.map((e) => {
     const note = e.shown === "full" ? "" : ` [${e.shown === "test" ? "test" : `diff ${e.shown}`}]`;
-    const line = `- ${e.path} (+${e.additions}/-${e.deletions})${note}`;
-    if (used + line.length + 1 > limit) break;
-    lines.push(line);
-    used += line.length + 1;
+    return `- ${e.path} (+${e.additions}/-${e.deletions})${note}`;
+  });
+  const render = (n: number) => {
+    const shown = lines.slice(0, n);
+    if (n < lines.length) shown.push(omittedNotice(lines.length - n));
+    return shown.join("\n");
+  };
+  let listed = 0;
+  let used = 0;
+  while (listed < lines.length && used + lines[listed].length + (listed > 0 ? 1 : 0) <= limit) {
+    used += lines[listed].length + (listed > 0 ? 1 : 0);
+    listed++;
   }
-  return { text: lines.join("\n"), listed: lines.length, omitted: entries.length - lines.length };
+  while (listed > 0 && render(listed).length > limit) listed--;
+  const text = render(listed);
+  return text.length <= limit
+    ? { text, listed, omitted: lines.length - listed }
+    : { text: "", listed: 0, omitted: lines.length };
 }
 
 /** ticket titles and acceptance criteria, whole tickets only, until the limit */
@@ -178,7 +192,12 @@ export function buildDescriptionUserMessage(
     parts.push(wrapUntrusted("tickets", context.tickets));
   }
   if (context?.commits && context.commits.length > 0) {
-    parts.push("\n## Commits in this PR");
+    parts.push("\n## Commits after the local target branch");
+    parts.push(
+      "Subjects of commits reachable from the PR head but not from this checkout's copy of the " +
+        "target branch. That copy can lag behind, so some may already be on the target branch; " +
+        "treat them as hints about intent, not as a verified list of this PR's commits.",
+    );
     parts.push(wrapUntrusted("commits", context.commits.join("\n")));
   }
   if (context) {

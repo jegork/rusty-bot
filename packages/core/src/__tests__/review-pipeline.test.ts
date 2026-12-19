@@ -10,6 +10,7 @@ import type * as OpenGrepModule from "../opengrep/runner.js";
 import type * as TitleModule from "../title/generate.js";
 import type * as DescriptionModule from "../description/generate.js";
 import type * as CodeGraphModule from "../repo/codegraph.js";
+import type * as BudgetModule from "../description/budget.js";
 
 const mocks = vi.hoisted(() => ({
   runCascadeReview: vi.fn(),
@@ -23,7 +24,14 @@ const mocks = vi.hoisted(() => ({
   logInfo: vi.fn(),
   applyDesignPass: vi.fn(),
   prepareCodeGraph: vi.fn(),
+  resolveDescriptionBudget: vi.fn(),
 }));
+
+vi.mock("../description/budget.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof BudgetModule>();
+  mocks.resolveDescriptionBudget.mockImplementation(actual.resolveDescriptionBudget);
+  return { ...actual, resolveDescriptionBudget: mocks.resolveDescriptionBudget };
+});
 
 vi.mock("../repo/codegraph.js", async (importOriginal) => ({
   ...(await importOriginal<typeof CodeGraphModule>()),
@@ -2042,17 +2050,18 @@ describe("runPrReview shared investigation context", () => {
         .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
     });
     let peeked: unknown = "unset";
-    let keys: string[] = [];
+    let graphTools: unknown[] = [];
     mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
-      peeked = args[3].investigation.peekGraph();
-      keys = Object.keys(args[3].investigation).sort();
+      const view = args[3].investigation;
+      peeked = view.peekGraph();
+      graphTools = [view.tools.exploreCode(), view.tools.findSymbol()];
       return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
     });
 
     await runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path }));
 
-    expect(keys).toEqual(["approximate", "commitRange", "getFileContent", "peekGraph", "tools"]);
     expect(peeked).toBeNull();
+    expect(graphTools).toEqual([null, null]);
     expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
   });
 
@@ -2184,7 +2193,106 @@ describe("runPrReview shared investigation context", () => {
 
     expect(view.tools.pinned).toBe(false);
     expect(view.tools.getFileContext()).toBeNull();
+    // the merge commit is not the PR head, so it is not searched either
+    expect(view.tools.searchCode()).toBeNull();
     expect(view.commitRange).toBeUndefined();
+  });
+
+  it("answers the writer's hosted searches from the review's cache until the review is done", async () => {
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const reviewSearched = gate();
+    const writerSearched = gate();
+    let early: string[] = [];
+    let late = "";
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      searchCode: vi.fn(async (q: string) => [{ file: `${q}.ts`, line: 1, content: q }]),
+    });
+    mocks.runMultiCallReview.mockImplementationOnce(async (...args: any[]) => {
+      await args[4].toolCache.searchCode("cached");
+      reviewSearched.resolve();
+      await writerSearched.promise;
+      return review();
+    });
+    mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
+      const search = args[3].investigation.tools.searchCode();
+      const run = (query: string) =>
+        search.execute({ query }, { toolCallId: "t", messages: [] }).then(JSON.stringify);
+      await reviewSearched.promise;
+      early = [await run("cached"), await run("miss")];
+      writerSearched.resolve();
+      // the review has returned and published by the time its summary is posted
+      await vi.waitFor(() => expect(provider.postSummaryComment).toHaveBeenCalled());
+      late = await run("late");
+      return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
+    });
+
+    await runPrReview(emptyDescriptionPlatform(provider));
+
+    expect(early[0]).toContain("cached.ts");
+    expect(early[1]).toContain('"unavailable":true');
+    expect(late).toContain("late.ts");
+    expect(provider.searchCode.mock.calls.map(([q]) => q)).toEqual(["cached", "late"]);
+  });
+
+  it("sets up no description budget or tools when the writer is off", async () => {
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: false }));
+    await runPrReview(
+      makePlatform(
+        makeProvider({
+          getPRMetadata: vi.fn().mockResolvedValue({
+            ...METADATA,
+            description: "A real human description of the change.",
+          }),
+        }),
+        { generateDescription: true },
+      ),
+    );
+
+    expect(mocks.resolveDescriptionBudget).not.toHaveBeenCalled();
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("sizes the budget on every selected patch but never shows ignored files to the writer", async () => {
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "generated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const ignored: FilePatch = {
+      ...PATCH,
+      path: "vendor/SECRET_IGNORED.js",
+      hunks: [
+        { oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, content: "+SECRET_IGNORED_BODY" },
+      ],
+    };
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PATCH, ignored]),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        config: { style: "balanced", focusAreas: [], ignorePatterns: ["vendor/**"] },
+      }),
+    );
+
+    const [patches, , , options] = mocks.generatePRDescription.mock.calls[0];
+    expect(JSON.stringify(patches)).not.toContain("SECRET_IGNORED");
+    expect(options.filteredOut).toBe(1);
+    // two top-level directories in the selected set make this a broad change
+    expect(options.maxSteps).toBe(10);
   });
 
   it("keeps a borrowed index alive until the review settles, then disposes it once", async () => {

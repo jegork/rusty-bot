@@ -669,18 +669,32 @@ async function publishTitle(
   }
 }
 
+/** the one policy deciding whether this run drafts a description at all */
+function isDescriptionWriterEnabled(platform: ReviewPlatform, metadata: PRMetadata): boolean {
+  return platform.generateDescription && shouldGenerateDescription(metadata.description);
+}
+
 // the writer may only build these tools, each over a resource the run already owns. reads
 // count as pinned only when they come from the head commit itself, whatever the search scope
 function buildDescriptionToolFactories(
   investigation: InvestigationContext,
+  requiredReviewDone: () => boolean,
 ): DescriptionToolFactories {
   const { toolCache, gitHistory } = investigation;
   const pinned = !toolCache.approximate;
   const graph = () => (pinned ? investigation.peekGraph() : null);
+  // hosted search shares the review's quota: answer from its cache until the review is done.
+  // an approximate checkout is the merge commit, not the PR head, so it is not searched at all
+  const searchCache =
+    toolCache.scope === "remote"
+      ? toolCache.withCacheOnlyHostedSearch(requiredReviewDone)
+      : toolCache.approximate
+        ? null
+        : toolCache;
   return {
     searchScope: toolCache.scope,
     pinned,
-    searchCode: () => createSearchCodeTool(toolCache),
+    searchCode: () => (searchCache ? createSearchCodeTool(searchCache) : null),
     getFileContext: () => (pinned ? createGetFileContextTool(toolCache) : null),
     exploreCode: () => {
       const g = graph();
@@ -694,44 +708,46 @@ function buildDescriptionToolFactories(
   };
 }
 
+interface DescriptionJob {
+  patches: FilePatch[];
+  /** changed files the ignore patterns removed; counted, never named */
+  filteredOut: number;
+  incremental: boolean;
+  view: DescriptionInvestigationView;
+  budget: DescriptionBudget;
+  ticketsPromise: Promise<{ tickets: TicketInfo[] }>;
+}
+
+// only called for runs isDescriptionWriterEnabled admitted
 async function draftDescription(
   platform: ReviewPlatform,
-  patches: FilePatch[],
   originalMetadata: PRMetadata,
-  incremental: boolean,
-  investigation: DescriptionInvestigationView,
-  ticketsPromise: Promise<{ tickets: TicketInfo[] }>,
-  budget: DescriptionBudget,
+  job: DescriptionJob,
   parentSignal: AbortSignal,
 ): Promise<GenerateDescriptionResult | null> {
-  if (
-    !platform.generateDescription ||
-    !shouldGenerateDescription(originalMetadata.description) ||
-    parentSignal.aborted
-  ) {
-    return null;
-  }
+  if (parentSignal.aborted) return null;
   // one deadline for the slot queue, evidence reads and every model round
-  const { signal, cleanup } = createDeadlineSignal(parentSignal, budget.timeoutMs);
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, job.budget.timeoutMs);
   try {
     // the run resolved these for the review already; failure only drops them from the prompt
     const tickets = await untilAborted(
-      ticketsPromise.then(
+      job.ticketsPromise.then(
         (r) => r.tickets,
         () => [],
       ),
       signal,
     );
     const result = await generatePRDescription(
-      patches,
+      job.patches,
       originalMetadata,
       originalMetadata.description,
       {
-        incremental,
+        incremental: job.incremental,
         abortSignal: signal,
-        investigation,
+        investigation: job.view,
         tickets,
-        maxSteps: budget.maxSteps,
+        maxSteps: job.budget.maxSteps,
+        filteredOut: job.filteredOut,
       },
     );
     if (isSignalAborted(signal)) {
@@ -961,25 +977,17 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   });
   const fetchSourceFile = (path: string) =>
     investigation.toolCache.getFileContent(path).then((r) => r.content);
-  const commitRange = describeCommitRange({
-    checkout: investigation.checkout,
-    gitHistory: investigation.gitHistory,
-    headSha: originalMetadata.headSha,
-  });
-  const descriptionView: DescriptionInvestigationView = {
-    approximate: investigation.toolCache.approximate,
-    getFileContent: fetchSourceFile,
-    peekGraph: () => investigation.peekGraph(),
-    tools: buildDescriptionToolFactories(investigation),
-    ...(commitRange && { commitRange }),
-  };
 
   const optionalAbort = new AbortController();
   const deferOptionalModelWork =
     (getActiveRequestBudget()?.capacity ?? DEFAULT_MODEL_CONCURRENCY) === 1;
   let releaseDeferredOptional!: () => void;
+  let requiredReviewDone = false;
   const requiredModelWorkDone = new Promise<void>((resolve) => {
-    releaseDeferredOptional = resolve;
+    releaseDeferredOptional = () => {
+      requiredReviewDone = true;
+      resolve();
+    };
   });
 
   const languageSummary = summarizeLanguages(reviewable);
@@ -1008,24 +1016,39 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
 
   // start description drafting once tickets resolve (or after required model work at concurrency 1),
   // without waiting on scan or skills
-  const descriptionEligible =
-    platform.generateDescription && shouldGenerateDescription(originalMetadata.description);
   const descriptionGate = deferOptionalModelWork ? requiredModelWorkDone : ticketsPromise;
-  // chosen before the job starts so its single deadline is fixed up front
-  const descriptionBudget = resolveDescriptionBudget(reviewable);
-  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionEligible
+  // budget, tools and commit range exist only for a run that drafts; the budget is chosen
+  // before the job starts, from every selected patch, so its single deadline is fixed up front
+  const descriptionJob: DescriptionJob | null = isDescriptionWriterEnabled(
+    platform,
+    originalMetadata,
+  )
+    ? (() => {
+        const commitRange = describeCommitRange({
+          checkout: investigation.checkout,
+          gitHistory: investigation.gitHistory,
+          headSha: originalMetadata.headSha,
+        });
+        return {
+          patches: reviewable,
+          filteredOut: rawPatches.length - reviewable.length,
+          incremental: incrementalUsed,
+          budget: resolveDescriptionBudget(rawPatches),
+          ticketsPromise,
+          view: {
+            approximate: investigation.toolCache.approximate,
+            getFileContent: fetchSourceFile,
+            peekGraph: () => investigation.peekGraph(),
+            tools: buildDescriptionToolFactories(investigation, () => requiredReviewDone),
+            ...(commitRange && { commitRange }),
+          },
+        };
+      })()
+    : null;
+  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionJob
     ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
         shouldStart
-          ? draftDescription(
-              platform,
-              reviewable,
-              originalMetadata,
-              incrementalUsed,
-              descriptionView,
-              ticketsPromise,
-              descriptionBudget,
-              optionalAbort.signal,
-            )
+          ? draftDescription(platform, originalMetadata, descriptionJob, optionalAbort.signal)
           : null,
       )
     : Promise.resolve(null);

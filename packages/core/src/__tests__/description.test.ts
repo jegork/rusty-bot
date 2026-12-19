@@ -464,7 +464,7 @@ describe("description evidence sections", () => {
       "## Coverage",
       "Prior description mode: none",
       "## Linked tickets",
-      "## Commits in this PR",
+      "## Commits after the local target branch",
       "## Changed paths",
       "## Changed tests",
       "## Diff",
@@ -483,7 +483,7 @@ describe("description evidence sections", () => {
     const msg = buildDescriptionUserMessage("d", prMetadata, "", {
       context: { ...context, commits: undefined },
     });
-    expect(msg).not.toContain("## Commits in this PR");
+    expect(msg).not.toContain("## Commits after the local target branch");
   });
 
   it("adds investigation rules only when tools are offered", () => {
@@ -529,6 +529,32 @@ describe("formatPathInventory", () => {
     expect(text.length).toBeLessThanOrEqual(60);
     expect(listed + omitted).toBe(10);
     expect(omitted).toBeGreaterThan(0);
+    // the notice about the rest counts against the same limit
+    expect(text.endsWith(`… ${omitted} more changed paths not listed`)).toBe(true);
+  });
+
+  it("fits the notice at exactly the limit by listing fewer paths", () => {
+    const entries = Array.from({ length: 3 }, (_, i) => ({
+      path: `f${i}`,
+      additions: 1,
+      deletions: 0,
+      shown: "full" as const,
+    }));
+    const full = formatPathInventory(entries, 1_000).text;
+    const tight = formatPathInventory(entries, full.length - 1);
+    expect(tight.text.length).toBeLessThanOrEqual(full.length - 1);
+    expect(tight.omitted).toBeGreaterThan(0);
+    expect(tight.text).toContain("more changed paths not listed");
+  });
+
+  it("lists nothing rather than overrunning a limit too small for the notice", () => {
+    const entries = [
+      { path: "a", additions: 1, deletions: 0, shown: "full" as const },
+      { path: "b", additions: 1, deletions: 0, shown: "full" as const },
+    ];
+    const { text, listed, omitted } = formatPathInventory(entries, 5);
+    expect(text).toBe("");
+    expect([listed, omitted]).toEqual([0, 2]);
   });
 });
 

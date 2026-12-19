@@ -6,6 +6,7 @@ import {
   type ToolExecutionOptions,
   type ToolSet,
 } from "ai";
+import { OllamaError } from "ai-sdk-ollama";
 import type { SearchScope } from "../agent/tool-cache.js";
 import { wrapUntrusted } from "../agent/untrusted.js";
 import { runGit } from "../repo/checkout.js";
@@ -30,7 +31,8 @@ export interface DescriptionToolFactories {
   readonly searchScope: SearchScope;
   /** true only when file reads come from the PR head commit itself */
   readonly pinned: boolean;
-  searchCode(): Tool;
+  /** null when there is no search that reflects this PR, e.g. on an approximate checkout */
+  searchCode(): Tool | null;
   getFileContext(): Tool | null;
   exploreCode(): Tool | null;
   findSymbol(): Tool | null;
@@ -59,7 +61,11 @@ export function describeCommitRange(input: {
   return { repoPath: gitHistory.repoPath, targetSha: gitHistory.ref, headSha };
 }
 
-/** subjects of up to ten non-merge PR commits, newest first; null when history cannot say */
+/**
+ * subjects of up to ten non-merge commits reachable from the head but not the local target ref,
+ * newest first; null when history cannot say. the local ref can lag, so this is not proof of
+ * which commits belong to the PR.
+ */
 export async function readPrCommitSubjects(
   range: DescriptionCommitRange,
 ): Promise<string[] | null> {
@@ -82,7 +88,7 @@ export async function readPrCommitSubjects(
       .filter((line) => line.trim() !== "")
       .slice(0, MAX_COMMIT_SUBJECTS)
       .map((s) =>
-        s.length > MAX_COMMIT_SUBJECT_CHARS ? s.slice(0, MAX_COMMIT_SUBJECT_CHARS) + "…" : s,
+        s.length > MAX_COMMIT_SUBJECT_CHARS ? s.slice(0, MAX_COMMIT_SUBJECT_CHARS - 1) + "…" : s,
       );
   } catch {
     return null;
@@ -94,8 +100,9 @@ export function selectDescriptionTools(
   factories: DescriptionToolFactories | undefined,
 ): Record<string, Tool> {
   if (!factories) return {};
-  const tools: Record<string, Tool> = { searchCode: factories.searchCode() };
+  const tools: Record<string, Tool> = {};
   const optional: [string, Tool | null][] = [
+    ["searchCode", factories.searchCode()],
     ["gitHistory", factories.gitHistory()],
     ...(factories.pinned
       ? ([
@@ -110,12 +117,15 @@ export function selectDescriptionTools(
 }
 
 export interface DescriptionToolStats {
-  /** calls that ran, including repeats served from the shared cache */
-  executed: number;
-  /** calls refused without any read because a cap was already reached */
+  /** calls let in under the call cap, counted before anything is awaited */
+  admitted: number;
+  /** calls whose tool actually ran, repeats served from the shared cache included */
+  started: number;
+  /** calls answered without running their tool because a cap was already reached */
   rejected: number;
   failed: number;
-  /** characters handed back to the model, capped at MAX_DESCRIPTION_TOOL_CHARS */
+  aborted: number;
+  /** length of every string handed back to the model, wrappers and notices included */
   returnedChars: number;
   byTool: Record<string, number>;
 }
@@ -128,6 +138,9 @@ const LOOKUP_FAILED = JSON.stringify({
   error: "the lookup failed; this is not evidence that nothing matched",
 });
 const OUTPUT_CUT = "\n… [investigation output budget reached]";
+const WRAP_OVERHEAD = wrapUntrusted("tool-output", "").length;
+// below this there is no room for even a cut-short wrapped answer
+const MIN_USEFUL_ROOM = WRAP_OVERHEAD + OUTPUT_CUT.length + 1;
 
 function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
@@ -147,24 +160,48 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefine
 }
 
 /**
- * caps the writer's tools as one budget: calls are counted before anything is awaited, a
- * call over the cap is refused without touching its tool, at most three run at once, and
- * the characters returned across all calls never exceed the shared limit.
+ * caps the writer's tools as one budget. calls are admitted before anything is awaited and
+ * surplus calls never run their tool; at most three run at once; and every string returned,
+ * wrappers, notices, failures and refusals included, adds up to at most the shared limit.
+ * a call that gets a slot only after the room is gone or its run was aborted does not run.
  */
 export function limitDescriptionTools(tools: Record<string, Tool>): {
   tools: ToolSet;
   stats: DescriptionToolStats;
 } {
   const stats: DescriptionToolStats = {
-    executed: 0,
+    admitted: 0,
+    started: 0,
     rejected: 0,
     failed: 0,
+    aborted: 0,
     returnedChars: 0,
     byTool: {},
   };
   let active = 0;
   const waiting: (() => void)[] = [];
+  const room = () => MAX_DESCRIPTION_TOOL_CHARS - stats.returnedChars;
 
+  // a plain notice goes back whole or not at all
+  const emit = (text: string): string => {
+    if (text.length > room()) return "";
+    stats.returnedChars += text.length;
+    return text;
+  };
+  // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
+  const emitWrapped = (body: string): string => {
+    const whole = wrapUntrusted("tool-output", body);
+    if (whole.length <= room()) return emit(whole);
+    const keep = room() - WRAP_OVERHEAD - OUTPUT_CUT.length;
+    if (keep <= 0) return "";
+    return emit(wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
+  };
+
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  };
   const acquire = async (signal: AbortSignal | undefined): Promise<void> => {
     if (active < MAX_CONCURRENT_DESCRIPTION_TOOLS) {
       active++;
@@ -185,11 +222,6 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
       throw err;
     }
   };
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  };
 
   const limited: ToolSet = {};
   for (const [name, original] of Object.entries(tools)) {
@@ -199,30 +231,48 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
       description: original.description,
       inputSchema: original.inputSchema,
       execute: async (input: unknown, options: ToolExecutionOptions): Promise<string> => {
-        if (
-          stats.executed >= MAX_DESCRIPTION_TOOL_CALLS ||
-          stats.returnedChars >= MAX_DESCRIPTION_TOOL_CHARS
-        ) {
-          stats.rejected++;
-          return BUDGET_SPENT;
+        const signal = options.abortSignal;
+        if (signal?.aborted) {
+          stats.aborted++;
+          throw abortError(signal);
         }
-        stats.executed++;
+        if (stats.admitted >= MAX_DESCRIPTION_TOOL_CALLS || room() < MIN_USEFUL_ROOM) {
+          stats.rejected++;
+          return emit(BUDGET_SPENT);
+        }
+        stats.admitted++;
         stats.byTool[name] = (stats.byTool[name] ?? 0) + 1;
-        await acquire(options.abortSignal);
         try {
-          const output: unknown = await untilAborted(
-            Promise.resolve(execute(input as never, options)),
-            options.abortSignal,
-          );
-          const text = JSON.stringify(output ?? null);
-          const room = Math.max(0, MAX_DESCRIPTION_TOOL_CHARS - stats.returnedChars);
-          const delivered = text.length <= room ? text : text.slice(0, room) + OUTPUT_CUT;
-          stats.returnedChars += Math.min(text.length, room);
-          return wrapUntrusted("tool-output", delivered);
+          await acquire(signal);
         } catch (err) {
-          if (options.abortSignal?.aborted) throw err;
-          stats.failed++;
-          return LOOKUP_FAILED;
+          stats.aborted++;
+          throw err;
+        }
+        try {
+          if (signal?.aborted) {
+            stats.aborted++;
+            throw abortError(signal);
+          }
+          if (room() < MIN_USEFUL_ROOM) {
+            stats.rejected++;
+            return emit(BUDGET_SPENT);
+          }
+          stats.started++;
+          let output: unknown;
+          try {
+            output = await untilAborted(
+              new Promise((resolve) => resolve(execute(input as never, options))),
+              signal,
+            );
+          } catch (err) {
+            if (signal?.aborted) {
+              stats.aborted++;
+              throw err;
+            }
+            stats.failed++;
+            return emit(LOOKUP_FAILED);
+          }
+          return emitWrapped(JSON.stringify(output ?? null));
         } finally {
           release();
         }
@@ -235,6 +285,20 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
 const UNSUPPORTED_TOOLS_TEXT =
   /(?:does not|doesn't|do not) support (?:tools|tool use|tool calling|function calling)|no endpoints found that support tool use|(?:tools|tool use|tool calling|function calling) (?:is|are) not supported/i;
 
+// ollama's client rejects with a ResponseError carrying the http status; ai-sdk-ollama wraps it
+function ollamaRejection(err: unknown): { status: number; text: string } | undefined {
+  if (!OllamaError.isOllamaError(err)) return undefined;
+  const cause: unknown = err.cause;
+  if (typeof cause !== "object" || cause === null) return undefined;
+  const { name, status_code, error } = cause as {
+    name?: unknown;
+    status_code?: unknown;
+    error?: unknown;
+  };
+  if (name !== "ResponseError" || typeof status_code !== "number") return undefined;
+  return { status: status_code, text: typeof error === "string" ? error : err.message };
+}
+
 /** true only for an explicit "this model cannot take tools" answer, never for other failures */
 export function isUnsupportedToolError(err: unknown): boolean {
   const cause = RetryError.isInstance(err) ? err.lastError : err;
@@ -246,5 +310,7 @@ export function isUnsupportedToolError(err: unknown): boolean {
     if (status < 400 || status >= 500) return false;
     return UNSUPPORTED_TOOLS_TEXT.test(`${cause.message}\n${cause.responseBody ?? ""}`);
   }
+  const ollama = ollamaRejection(cause);
+  if (ollama) return ollama.status === 400 && UNSUPPORTED_TOOLS_TEXT.test(ollama.text);
   return false;
 }

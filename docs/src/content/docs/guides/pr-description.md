@@ -1,9 +1,9 @@
 ---
 title: PR description generation
-description: Automatically generate a structured PR description from the diff when it's empty or a placeholder.
+description: Write a short, evidence-backed reviewer briefing when a PR description is empty or a placeholder.
 ---
 
-Off by default. When enabled, Rusty Bot generates a structured PR description for human reviewers without feeding bot-written prose into the review prompt or ticket extraction.
+Off by default. When enabled, Rusty Bot writes a short reviewer briefing as the PR description without feeding bot-written prose into the review prompt or ticket extraction.
 
 ## Enabling it
 
@@ -15,10 +15,42 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 1. Rusty Bot snapshots the original PR metadata at the start of the run
 2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
-3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown; binary files are listed without a diff
+3. A dedicated agent writes a reviewer briefing rather than a file inventory (see below). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown; binary files are listed without a diff
 4. For larger changes the agent may investigate before writing, read-only and on a budget picked from the diff (see below). Trivial changes, and models that reject tools, keep a single call
 5. The description is updated on the PR via the platform API independently of review publication (after any title update)
 6. The review and description-based ticket extraction use only author-written text — generated descriptions (including marked bot bodies on subsequent runs, even when generation is disabled) are excluded from review prompts and description parsing, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
+
+## What the description contains
+
+The description opens with what behavior changes, then adds only the sections that apply: **Before and after**, **How it works**, **Blast radius** (at most three downstream effects), **What must hold** (the one assumption to check, marked unproven unless the cited evidence shows it), **Risks** (at most three, each with a check), **Cleared concerns**, **Breaking changes**, **Migration notes**, and **How to verify** (at most three suggested checks). A one-sentence answer is preferred to filler sections.
+
+Every diff hunk, linked ticket and lookup result the writer is shown gets an evidence id, and every impact, risk, cleared concern, assumption and diagram edge has to cite one. Ids are checked against what that run actually supplied: claims citing anything else are dropped, a risk without a real source is left out, and an assumption only a ticket backs is shown as unproven, since a ticket says what was asked for, not what was built. Each kept claim shows a pointer a reviewer can open, such as `src/review-pipeline.ts:712-720`, `changed test ...`, `ticket ...` or `lookup ...`. Nothing is run while writing, so a changed test is never reported as a passing one, and any sentence saying a test, build or check ran or passed is removed. On an incremental run the previous generated description is context only; its claims have to be supported again or reported as unverified. When some changed files were cut short or left out, or some linked tickets did not fit, a one-line coverage note says so.
+
+Generated text is rendered as plain text: HTML and markdown delimiters are escaped, and @-mentions, issue references, URLs and closing keywords such as `Fixes #12` are shown inert in code spans, so a generated description can neither notify anyone nor close an issue. The bot marker and all section markup come from the renderer, never from the model. Each section is a separate block, so a later size limit can drop whole sections.
+
+A tiny fix renders as a single sentence with no heading:
+
+```markdown
+<!-- rusty-bot-description -->
+
+Whitespace-only PR bodies now qualify for generation.
+```
+
+A change that crosses a boundary names its consequence and a check:
+
+```markdown
+<!-- rusty-bot-description -->
+
+The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.
+
+## Blast radius
+
+- **Ticket resolution:** Issues named only in a generated description are not fetched for the run that wrote them. (`src/review-pipeline.ts:712-720`)
+
+## How to verify
+
+- Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.
+```
 
 ## Investigation budget
 

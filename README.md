@@ -16,7 +16,7 @@ Built on the [AI SDK](https://ai-sdk.dev) (TypeScript).
 - **Ticket compliance** — discovers linked tickets from PR description, branch name, and platform APIs (GitHub linked issues, ADO work items), then checks if requirements are addressed
 - **OpenGrep pre-scan** — runs [OpenGrep](https://opengrep.dev/) SAST on changed files before LLM review, feeds findings for triage (gracefully skipped when not installed)
 - **Multi-provider LLM** — OpenAI, Anthropic, Google, OpenRouter, Requesty, Azure OpenAI / AI Foundry, Ollama, or any OpenAI-compatible endpoint
-- **PR description generation** — optionally generate a structured PR description from the diff when the description is empty or a placeholder (off by default)
+- **PR description generation** — optionally write a short reviewer briefing (changed behavior, downstream effects, the assumption to check) when the description is empty or a placeholder (off by default)
 - **Scope creep detection** — optionally list changes in the diff that fall outside the PR's stated intent (title, description, linked tickets) in a dedicated summary section (off by default; enable with `RUSTY_FLAG_SCOPE_CREEP=true`)
 - **Risk assessment** — optionally rate each PR low, medium or high from three answers (who is affected if it is wrong, how it would be noticed, whether a redeploy undoes it). The level is derived in code from the answers, shown in the summary, and compared with the author's `risk:` label on Azure DevOps: a higher bot rating opens an active thread with the reasoning; a missing label fails the task (off until a repo adds a `risk` section to `.rusty-bot.json`, which enables assessment and label enforcement together, or the pipeline sets `RUSTY_RISK_ASSESSMENT=true`). The repo can also set its own [level rules](#risk-level-rules) and [required reviewers per level](#actions-per-level)
 - **Incremental review** — on subsequent pushes the bot reviews only the diff since the previously-reviewed state (commit on GitHub/GitLab, PR iteration on Azure DevOps) instead of the entire PR, cutting tokens on multi-commit PRs. The previous summary, recommendation, and surfaced findings are carried forward so the agent keeps PR-wide context without re-reading the full diff (on by default; opt out with `RUSTY_INCREMENTAL_REVIEW=false`)
@@ -961,7 +961,7 @@ RUSTY_CASCADE_ENABLED=false  # force off even if triage model is set
 
 ### PR Description Generation
 
-When a PR has an empty or placeholder description, Rusty Bot can generate a structured one from the diff for human reviewers. Generated descriptions are decoupled from the review: bot-written prose is not fed into the review prompt or ticket extraction on the same run or on subsequent runs, so machine-generated text cannot masquerade as author intent.
+When a PR has an empty or placeholder description, Rusty Bot can write a short reviewer briefing in its place. Generated descriptions are decoupled from the review: bot-written prose is not fed into the review prompt or ticket extraction on the same run or on subsequent runs, so machine-generated text cannot masquerade as author intent.
 
 Off by default. Enable via:
 
@@ -973,10 +973,42 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 1. At the start of the run, the bot snapshots the original PR metadata
 2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
-3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown; binary files are listed without a diff
+3. A dedicated agent writes a reviewer briefing rather than a file inventory (see below). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown; binary files are listed without a diff
 4. For larger changes the agent may investigate before writing, read-only and on a budget picked from the diff (see below). Trivial changes, and models that reject tools, keep a single call
 5. The description is updated on the PR via the platform API independently of review publication (after any title update)
 6. The review and description-based ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
+
+**What the description contains:**
+
+The description opens with what behavior changes, then adds only the sections that apply: **Before and after**, **How it works**, **Blast radius** (at most three downstream effects), **What must hold** (the one assumption to check, marked unproven unless the cited evidence shows it), **Risks** (at most three, each with a check), **Cleared concerns**, **Breaking changes**, **Migration notes**, and **How to verify** (at most three suggested checks). A one-sentence answer is preferred to filler sections.
+
+Every diff hunk, linked ticket and lookup result the writer is shown gets an evidence id, and every impact, risk, cleared concern, assumption and diagram edge has to cite one. Ids are checked against what that run actually supplied: claims citing anything else are dropped, a risk without a real source is left out, and an assumption only a ticket backs is shown as unproven, since a ticket says what was asked for, not what was built. Each kept claim shows a pointer a reviewer can open, such as `src/review-pipeline.ts:712-720`, `changed test ...`, `ticket ...` or `lookup ...`. Nothing is run while writing, so a changed test is never reported as a passing one, and any sentence saying a test, build or check ran or passed is removed. On an incremental run the previous generated description is context only; its claims have to be supported again or reported as unverified. When some changed files were cut short or left out, or some linked tickets did not fit, a one-line coverage note says so.
+
+Generated text is rendered as plain text: HTML and markdown delimiters are escaped, and @-mentions, issue references, URLs and closing keywords such as `Fixes #12` are shown inert in code spans, so a generated description can neither notify anyone nor close an issue. The bot marker and all section markup come from the renderer, never from the model. Each section is a separate block, so a later size limit can drop whole sections.
+
+A tiny fix renders as a single sentence with no heading:
+
+```markdown
+<!-- rusty-bot-description -->
+
+Whitespace-only PR bodies now qualify for generation.
+```
+
+A change that crosses a boundary names its consequence and a check:
+
+```markdown
+<!-- rusty-bot-description -->
+
+The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.
+
+## Blast radius
+
+- **Ticket resolution:** Issues named only in a generated description are not fetched for the run that wrote them. (`src/review-pipeline.ts:712-720`)
+
+## How to verify
+
+- Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.
+```
 
 **Investigation budget:** the first matching rule sets how many model rounds the writer gets and one deadline that covers waiting for a model slot, reading evidence, and every round. A model round can make several lookups at once.
 

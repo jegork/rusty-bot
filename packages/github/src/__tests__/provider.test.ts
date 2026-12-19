@@ -1112,7 +1112,7 @@ describe("GitHubProvider", () => {
   });
 
   describe("updatePRDescription", () => {
-    it("PATCHes the body exactly as given, with no version check", async () => {
+    it("PATCHes the body exactly as given, once, with no version check", async () => {
       octokit.request.mockResolvedValueOnce({ data: {} });
       const description = "<!-- rusty-bot-description:v2 -->\nBody 😀";
 
@@ -1120,7 +1120,13 @@ describe("GitHubProvider", () => {
 
       expect(octokit.request).toHaveBeenCalledWith(
         "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
-        { owner: OWNER, repo: REPO, pull_number: PULL_NUMBER, body: description },
+        {
+          owner: OWNER,
+          repo: REPO,
+          pull_number: PULL_NUMBER,
+          body: description,
+          request: { retries: 0, singleAttempt: true },
+        },
       );
     });
 

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { AzureDevOpsProvider, identitiesBaseUrl, truncatePRDescription } from "../provider.js";
 import type { Finding } from "@rusty-bot/core";
-import { classifyDescription, renderDescription } from "@rusty-bot/core";
+import { classifyDescription, isDiffIncomplete, renderDescription } from "@rusty-bot/core";
 
 const ORG_URL = "https://dev.azure.com/test-org";
 const PROJECT = "test-project";
@@ -1151,13 +1151,12 @@ describe("AzureDevOpsProvider", () => {
       expect(itemUrls().some((u) => u.includes("version=main"))).toBe(false);
     });
 
-    it("keeps inline anchors while a second read of the same iteration is in flight", async () => {
+    it("leaves the review's inline anchors alone during and after a writer read", async () => {
       const target = "    const value = compute();";
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
       });
-      let reads = 0;
       const typedFetch = fetchSpy as Mock<(url: string, init?: RequestInit) => Promise<Response>>;
       typedFetch.mockImplementation(async (url, init) => {
         if (init?.method === "POST") return mockFetchResponse({});
@@ -1171,9 +1170,12 @@ describe("AzureDevOpsProvider", () => {
         if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
         if (url.includes("/items?")) {
           if (url.includes("base")) return mockFileContentResponse("a\nb\nc\n");
-          // the second read's new side waits, as a slow whole-PR baseline would
-          if (++reads > 1) await held;
-          return mockFileContentResponse(["a", "b", target, "d"].join("\n"));
+          if (url.includes("version=c1")) {
+            return mockFileContentResponse(["a", "b", target, "d"].join("\n"));
+          }
+          // the writer's read of a newer iteration, slow like a whole-PR baseline
+          await held;
+          return mockFileContentResponse(["x", "y", "z", "w"].join("\n"));
         }
         return mockFetchResponse({
           pullRequestId: 42,
@@ -1199,14 +1201,80 @@ describe("AzureDevOpsProvider", () => {
       };
 
       await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
-      const second = provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      const writer = provider.getDiffAtIteration({
+        iterationId: "2",
+        headSha: "c2",
+        recordAnchors: false,
+      });
       await provider.postInlineComments([finding]);
       expect(anchor()).toEqual({ line: 3, offset: target.length });
 
       release();
-      await second;
+      await writer;
       await provider.postInlineComments([finding]);
       expect(anchor()).toEqual({ line: 3, offset: target.length });
+    });
+
+    it("marks a read with more pages or a deleted file as incomplete", async () => {
+      const cases = [
+        { nextSkip: 100, nextTop: 100, changeEntries: [] },
+        {
+          changeEntries: [
+            { changeType: "delete", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+          ],
+        },
+      ];
+      for (const changes of cases) {
+        fetchSpy.mockImplementation((url: string) => {
+          if (/\/iterations\/\d+\/changes/.test(url)) {
+            return mockFetchResponse({
+              ...changes,
+              changeEntries: [
+                ...changes.changeEntries,
+                { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
+              ],
+            });
+          }
+          if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+          if (url.includes("/items?")) return mockFileContentResponse("x\n");
+          return mockFetchResponse({
+            pullRequestId: 42,
+            title: "t",
+            sourceRefName: "refs/heads/feature",
+            targetRefName: "refs/heads/main",
+          });
+        });
+        const patches = await provider.getDiffAtIteration({
+          iterationId: "1",
+          headSha: "c1",
+          recordAnchors: false,
+        });
+        expect(
+          patches.map((p) => p.path),
+          JSON.stringify(changes),
+        ).toEqual(["src/a.ts"]);
+        expect(isDiffIncomplete(patches), JSON.stringify(changes)).toBe(true);
+      }
+
+      routeFetch(ITERATIONS);
+      const complete = await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      expect(isDiffIncomplete(complete)).toBe(false);
+    });
+
+    it("passes the caller's signal to every request of a writer read", async () => {
+      routeFetch(ITERATIONS);
+      const signal = new AbortController().signal;
+
+      await provider.getDiffAtIteration({
+        iterationId: "1",
+        headSha: "c1",
+        recordAnchors: false,
+        signal,
+      });
+
+      const inits = fetchSpy.mock.calls.map((c) => c[1] as RequestInit | undefined);
+      expect(inits.length).toBeGreaterThan(0);
+      for (const init of inits) expect(init?.signal).toBe(signal);
     });
 
     it("keeps the branch read when no head sha was ever available", async () => {
@@ -1456,6 +1524,26 @@ describe("AzureDevOpsProvider", () => {
   });
 
   describe("readDescriptionSnapshot", () => {
+    it("passes the caller's signal to the snapshot and latest-iteration requests", async () => {
+      const signal = new AbortController().signal;
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        }),
+      );
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value: [{ id: 3 }] }));
+
+      await provider.readDescriptionSnapshot(signal);
+      await expect(provider.getLatestIterationId(signal)).resolves.toBe("3");
+
+      for (const [, init] of fetchSpy.mock.calls as [string, RequestInit][]) {
+        expect(init.signal).toBe(signal);
+      }
+    });
+
     it("rereads the raw body and the last merge source commit", async () => {
       fetchSpy.mockResolvedValueOnce(
         mockFetchResponse({

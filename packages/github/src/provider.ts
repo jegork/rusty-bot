@@ -1,4 +1,5 @@
 import type { Octokit } from "octokit";
+import { SINGLE_ATTEMPT } from "./octokit.js";
 import type {
   GitProvider,
   FilePatch,
@@ -367,7 +368,7 @@ export class GitHubProvider implements GitProvider {
     return this.commentsPromise;
   }
 
-  async getRawDiff(): Promise<string> {
+  async getRawDiff(signal?: AbortSignal): Promise<string> {
     const response = await this.octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
@@ -375,6 +376,7 @@ export class GitHubProvider implements GitProvider {
       headers: {
         accept: "application/vnd.github.v3.diff",
       },
+      ...(signal && { request: { signal } }),
     });
 
     return response.data as unknown as string;
@@ -383,6 +385,11 @@ export class GitHubProvider implements GitProvider {
   async getDiff(): Promise<FilePatch[]> {
     const raw = await this.getRawDiff();
     return parseDiff(raw);
+  }
+
+  /** the whole PR's diff; getDiff keeps no state either, so this is the same read with a signal */
+  async readFullDiff(signal?: AbortSignal): Promise<FilePatch[]> {
+    return parseDiff(await this.getRawDiff(signal));
   }
 
   async getDiffSinceSha(sinceSha: string, headSha: string): Promise<FilePatch[] | null> {
@@ -449,11 +456,12 @@ export class GitHubProvider implements GitProvider {
     return null;
   }
 
-  private async readPullRequest() {
+  private async readPullRequest(signal?: AbortSignal) {
     const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
       pull_number: this.pullNumber,
+      ...(signal && { request: { signal } }),
     });
     return data;
   }
@@ -474,8 +482,10 @@ export class GitHubProvider implements GitProvider {
   }
 
   /** the same read as getPRMetadata, decoded the same way; the pull endpoint has no side effects */
-  async readDescriptionSnapshot(): Promise<{ description: string; headSha: string | null }> {
-    const data = await this.readPullRequest();
+  async readDescriptionSnapshot(
+    signal?: AbortSignal,
+  ): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.readPullRequest(signal);
     return { description: data.body ?? "", headSha: data.head.sha };
   }
 
@@ -676,12 +686,14 @@ export class GitHubProvider implements GitProvider {
     );
   }
 
+  // one attempt only: a retried write could land after the recheck window closed, or twice
   async updatePRDescription(description: string): Promise<void> {
     await this.octokit.request("PATCH /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
       pull_number: this.pullNumber,
       body: description,
+      request: { ...SINGLE_ATTEMPT },
     });
   }
 

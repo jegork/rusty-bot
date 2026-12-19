@@ -135,7 +135,18 @@ export function iterationIncremental(provider: AzureDevOpsProvider): Incremental
       });
       return { patches, revision };
     },
-    isStillCurrent: async (current) => (await provider.getLatestIterationId()) === current,
+    isStillCurrent: async (current, signal) =>
+      (await provider.getLatestIterationId(signal)) === current,
+    // the description writer's own read: pinned like getFullDiff, but it leaves inline anchors alone
+    async readWriterBaseline(current, metadata, signal) {
+      const patches = await provider.getDiffAtIteration({
+        iterationId: current,
+        ...(metadata.headSha && { headSha: metadata.headSha }),
+        recordAnchors: false,
+        signal,
+      });
+      return { patches, revision: current };
+    },
   };
 }
 

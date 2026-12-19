@@ -191,6 +191,15 @@ describe("buildPlatform", () => {
       await expect(incremental.isStillCurrent?.("7")).rejects.toThrow("api down");
     });
 
+    it("passes the description deadline's signal to the latest-iteration read", async () => {
+      const getLatestIterationId = vi.fn().mockResolvedValue("7");
+      useProvider({ getLatestIterationId });
+      const signal = new AbortController().signal;
+
+      await expect(platform().incremental.isStillCurrent?.("7", signal)).resolves.toBe(true);
+      expect(getLatestIterationId).toHaveBeenCalledWith(signal);
+    });
+
     it("checks for a target merge between the two iterations", async () => {
       const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
       useProvider({ targetMergedSinceIteration });
@@ -388,6 +397,32 @@ describe("iteration revision checks through the real adapter", () => {
       .mocked(fetch)
       .mock.calls.map(([url]) => url as string)
       .filter((u) => u.includes("/items?"));
+
+  describe("the description writer's baseline read", () => {
+    it("reads the captured iteration with the caller's signal", async () => {
+      const signal = new AbortController().signal;
+      const read = await platform().incremental.readWriterBaseline?.("7", metadata("shaA"), signal);
+
+      expect(read?.revision).toBe("7");
+      expect(read?.patches.map((p) => p.path)).toEqual(["src/a.ts"]);
+      const inits = vi.mocked(fetch).mock.calls.map(([, init]) => init);
+      expect(inits.length).toBeGreaterThan(0);
+      for (const init of inits) expect(init?.signal).toBe(signal);
+    });
+
+    it("refuses an iteration that is no longer the captured head", async () => {
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+
+      await expect(
+        platform().incremental.readWriterBaseline?.(
+          "7",
+          metadata("shaA"),
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow(/captured head shaA/);
+      expect(itemReads()).toEqual([]);
+    });
+  });
 
   describe("incremental delta at the captured head", () => {
     it("refuses a delta whose iteration is past the captured head, before reading any file", async () => {

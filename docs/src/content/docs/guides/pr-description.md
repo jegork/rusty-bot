@@ -28,6 +28,10 @@ Every diff hunk, linked ticket and lookup result the writer is shown gets an evi
 
 Generated text is rendered as plain text: HTML and markdown delimiters are escaped, and @-mentions, issue references, URLs and closing keywords such as `Fixes #12` are shown inert in code spans, so a generated description can neither notify anyone nor close an issue. The bot marker and all section markup come from the renderer, never from the model. Each section is a separate block, so a later size limit can drop whole sections.
 
+The **How it works** section appears only when a small graph shows a relationship the text cannot, such as a request crossing several components or a lifecycle. The model never writes diagram syntax: it returns one graph of a fixed kind (flow, sequence, state or dependency) with 3 to 8 distinct node labels and 2 to 10 connections, each citing code evidence. Labels are a single line of at most 48 letters, digits and spaces, with no Mermaid keywords, markup or URLs. Connections without code evidence are dropped, a repeated connection is merged, and a graph that is then too small, disconnected, points at a missing node or, for dependencies, loops is left out entirely while the rest of the description is kept. Sequences keep the order the connections were given; lifecycles may loop back to themselves. Rusty Bot generates the node ids and the syntax itself: `sequenceDiagram` for interactions, `stateDiagram-v2` for lifecycles, `flowchart TD` for decisions and `flowchart LR` for dependencies.
+
+Rendering differs by platform. GitHub and GitLab get a fenced Mermaid block, which both render. Azure DevOps gets the same connections as a numbered text list (`1. Webhook: starts a run → Review pipeline`) until Mermaid has been checked in its pull request preview. Clients that do not render Mermaid show the fenced source as code.
+
 A tiny fix renders as a single sentence with no heading:
 
 ```markdown

@@ -1506,6 +1506,22 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
 });
 
 describe("binary and ignored files in the writer's evidence", () => {
+  it("hides an ignored decoded binary name and lists an allowed one without a diff", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const binary = (path: string): FilePatch => ({ ...patch(path), hunks: [], isBinary: true });
+    // the names a platform adapter decodes from git's quoted `"b/assets/caf\303\251.png"`
+    const raw = [patch("src/a.ts"), binary("assets/café.png"), binary("images/café.png")];
+    const isHidden = descriptionPathGuard(["assets/**"]);
+    const shown = raw.filter((p) => !isHidden(p.path));
+
+    await generatePRDescription(shown, META, "", { filteredOut: raw.length - shown.length });
+
+    const message = userMessageText(calls[0]);
+    expect(message).not.toContain("assets/");
+    expect(message).toMatch(/images\/café\.png[^\n]*omitted/);
+    expect(message).toContain("1 excluded by ignore patterns and not listed");
+  });
+
   it("lists a binary by path with its diff omitted and counts ignored files without a name", async () => {
     const { calls } = scriptedModel(async () => textResult());
     const binary: FilePatch = { ...patch("assets/logo.png"), hunks: [], isBinary: true };

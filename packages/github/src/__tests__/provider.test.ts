@@ -1201,3 +1201,120 @@ describe("GitHubProvider searchCode over HTTP", () => {
     expect(requests[0].searchParams.get("q")).toBe(`${terms} repo:test-owner/test-repo`);
   });
 });
+
+describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
+  // git hooks export GIT_DIR and friends; the fixture must not land on the repository committing
+  function fixtureEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (!key.startsWith("GIT_")) env[key] = value;
+    }
+    return {
+      ...env,
+      GIT_AUTHOR_NAME: "T",
+      GIT_AUTHOR_EMAIL: "t@example.com",
+      GIT_COMMITTER_NAME: "T",
+      GIT_COMMITTER_EMAIL: "t@example.com",
+    };
+  }
+
+  async function realBinaryDiff(): Promise<string> {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { dirname, join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "rusty-gh-diff-"));
+    try {
+      const env = fixtureEnv();
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: dir, env, encoding: "utf8", maxBuffer: 1 << 24 });
+      const write = (name: string, body: string | Buffer) => {
+        mkdirSync(join(dir, dirname(name)), { recursive: true });
+        writeFileSync(join(dir, name), body);
+      };
+      const binary = (tag: string) => Buffer.from([0, 1, 2, 0, ...Buffer.from(tag), 0, 255]);
+      git(["init", "--initial-branch=main", "--quiet"]);
+      git(["config", "commit.gpgsign", "false"]);
+      write("src/a.ts", "export const a = 1;\n");
+      write("old/ünï.bin", binary("old"));
+      git(["add", "."]);
+      git(["commit", "-m", "base", "--quiet"]);
+      write("src/a.ts", "export const a = 2;\n");
+      write("assets/café.png", binary("cafe"));
+      write("images/café.png", binary("allowed"));
+      write("assets/logo.png", binary("logo"));
+      write("assets/a b/c d.png", binary("spaced"));
+      git(["rm", "--quiet", "--", "old/ünï.bin"]);
+      git(["add", "."]);
+      git(["commit", "-m", "head", "--quiet"]);
+      // the default core.quotePath, as on the platform that renders the diff
+      return git(["diff", "HEAD~1", "HEAD"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("decodes quoted binary paths and never lists a name it could not read", async () => {
+    const raw = await realBinaryDiff();
+    expect(raw).toContain('"b/assets/caf\\303\\251.png"');
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(
+      async () => new Response(raw, { status: 200, headers: { "content-type": "text/plain" } }),
+    );
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    const patches = await provider.getDiff();
+
+    expect(patches.map((p) => [p.path, p.isBinary]).sort()).toEqual(
+      [
+        ["assets/a b/c d.png", true],
+        ["assets/café.png", true],
+        ["assets/logo.png", true],
+        ["images/café.png", true],
+        ["old/ünï.bin", true],
+        ["src/a.ts", false],
+      ].sort(),
+    );
+    for (const p of patches.filter((x) => x.isBinary)) expect(p.hunks).toEqual([]);
+  });
+
+  it("drops a binary section whose path cannot be read rather than inventing one", async () => {
+    const { Octokit } = await import("octokit");
+    const raw = ['diff --git "a/broken', "Binary files differ", ""].join("\n");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect(await provider.getDiff()).toEqual([]);
+  });
+
+  it("takes a renamed binary's new path", async () => {
+    const raw = [
+      'diff --git "a/assets/\\303\\244.png" "b/assets/\\303\\266 new.png"',
+      "similarity index 90%",
+      'rename from "assets/\\303\\244.png"',
+      'rename to "assets/\\303\\266 new.png"',
+      'Binary files "a/assets/\\303\\244.png" and "b/assets/\\303\\266 new.png" differ',
+      "",
+    ].join("\n");
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect((await provider.getDiff()).map((p) => p.path)).toEqual(["assets/ö new.png"]);
+  });
+});

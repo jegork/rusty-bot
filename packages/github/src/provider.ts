@@ -127,6 +127,93 @@ function parseHunkHeader(line: string): {
   };
 }
 
+const C_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  "\\": 92,
+};
+
+/**
+ * one C-quoted name as git writes it under the default core.quotePath, e.g. `"a/caf\303\251.png"`,
+ * read from the start of `text`: the decoded name and what follows the closing quote, or null
+ * when it is not a complete quoted name. octal escapes are utf-8 bytes, so they decode together
+ */
+function readQuotedName(text: string): { name: string; rest: string } | null {
+  if (!text.startsWith('"')) return null;
+  const bytes: number[] = [];
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      return { name: Buffer.from(bytes).toString("utf8"), rest: text.slice(i + 1) };
+    }
+    if (ch !== "\\") {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      continue;
+    }
+    const next = text[i + 1];
+    const octal = /^[0-7]{3}/.exec(text.slice(i + 1));
+    if (octal) {
+      bytes.push(parseInt(octal[0], 8));
+      i += 3;
+    } else if (next in C_ESCAPES) {
+      bytes.push(C_ESCAPES[next]);
+      i += 1;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** a whole name that is either C-quoted or written as is */
+function readName(text: string): string | null {
+  if (!text.startsWith('"')) return text === "" ? null : text;
+  const quoted = readQuotedName(text);
+  return quoted?.rest === "" ? quoted.name : null;
+}
+
+/**
+ * the b/ name from `diff --git <a> <b>`. either side may be quoted; when neither is, a binary
+ * section's two names are the same unless it is a rename, which the rename header answers
+ */
+function newNameFromGitHeader(header: string): string | null {
+  let target: string | null = null;
+  if (header.startsWith('"')) {
+    const first = readQuotedName(header);
+    if (first?.rest.startsWith(" ")) target = readName(first.rest.slice(1));
+  } else if (header.endsWith('"')) {
+    for (
+      let i = header.indexOf(' "');
+      i !== -1 && target === null;
+      i = header.indexOf(' "', i + 1)
+    ) {
+      target = readName(header.slice(i + 1));
+    }
+  } else if (header.length % 2 === 1) {
+    const half = (header.length - 1) / 2;
+    const a = header.slice(0, half);
+    const b = header.slice(half + 1);
+    if (header[half] === " " && a.startsWith("a/") && a.slice(2) === b.slice(2)) target = b;
+  }
+  return target?.startsWith("b/") ? target.slice(2) || null : null;
+}
+
+// a binary section has no ---/+++ lines; its path comes from the rename or copy header when there
+// is one, otherwise from the `diff --git` line, decoding any quoted name exactly
+function binaryPatchPath(lines: string[]): string | null {
+  for (const line of lines) {
+    const moved = /^(?:rename|copy) to (.+)$/.exec(line);
+    if (moved) return readName(moved[1]);
+  }
+  return newNameFromGitHeader(lines[0]);
+}
+
 function parseDiff(rawDiff: string): FilePatch[] {
   const patches: FilePatch[] = [];
   const fileSections = rawDiff.split(/^diff --git /m).filter(Boolean);
@@ -138,8 +225,9 @@ function parseDiff(rawDiff: string): FilePatch[] {
     const binaryMatch = section.includes("Binary files");
 
     if (binaryMatch) {
-      const headerMatch = /a\/(.+?) b\/(.+)/.exec(lines[0]);
-      const path = headerMatch?.[2] ?? "unknown";
+      const path = binaryPatchPath(lines);
+      // a name that cannot be read exactly is left out rather than listed under a guess
+      if (path === null) continue;
       patches.push({
         path,
         hunks: [],

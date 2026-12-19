@@ -11,6 +11,7 @@ import type * as TitleModule from "../title/generate.js";
 import type * as DescriptionModule from "../description/generate.js";
 import type * as CodeGraphModule from "../repo/codegraph.js";
 import type * as BudgetModule from "../description/budget.js";
+import type * as ModelModule from "../agent/model.js";
 
 const mocks = vi.hoisted(() => ({
   runCascadeReview: vi.fn(),
@@ -25,7 +26,14 @@ const mocks = vi.hoisted(() => ({
   applyDesignPass: vi.fn(),
   prepareCodeGraph: vi.fn(),
   resolveDescriptionBudget: vi.fn(),
+  resolveModel: vi.fn(),
 }));
+
+vi.mock("../agent/model.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof ModelModule>();
+  mocks.resolveModel.mockImplementation(actual.resolveModel);
+  return { ...actual, resolveModel: mocks.resolveModel };
+});
 
 vi.mock("../description/budget.js", async (importOriginal) => {
   const actual = await importOriginal<typeof BudgetModule>();
@@ -985,6 +993,75 @@ describe("runPrReview title and description", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    ["an answer next to a tool call on a stopped round", "mixed", "openai/gpt-x"],
+    ["an answer next to a tool call on a stopped round", "mixed", "ollama/llama3"],
+    ["a complete answer cut off by the length limit", "length", "openai/gpt-x"],
+    ["a complete answer cut off by the length limit", "length", "ollama/llama3"],
+  ])("never publishes %s from the real generator (%s, %s)", async (_case, mode, modelId) => {
+    const { MockLanguageModelV3 } = await import("ai/test");
+    const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+    mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+    vi.stubEnv("RUSTY_LLM_MODEL", modelId);
+    const answer = JSON.stringify({
+      summary: "PUBLISHED_ANSWER",
+      fileChanges: [],
+      breakingChanges: [],
+      migrationNotes: null,
+    });
+    const usage = {
+      inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: 1, text: 1, reasoning: undefined },
+    };
+    let rounds = 0;
+    mocks.resolveModel.mockReturnValue(
+      new MockLanguageModelV3({
+        doGenerate: async () => {
+          rounds++;
+          return {
+            content: [
+              { type: "text" as const, text: answer },
+              ...(mode === "mixed"
+                ? [
+                    {
+                      type: "tool-call" as const,
+                      toolCallId: `call-${rounds}`,
+                      toolName: "searchCode",
+                      input: JSON.stringify({ query: "load" }),
+                    },
+                  ]
+                : []),
+            ],
+            finishReason:
+              mode === "mixed"
+                ? { unified: "stop" as const, raw: "stop" }
+                : { unified: "length" as const, raw: "length" },
+            usage,
+            warnings: [],
+          };
+        },
+      }),
+    );
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(rounds).toBeGreaterThan(0);
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    // one warning for the failed draft, none for publishing
+    const draftWarnings = mocks.logWarn.mock.calls.filter(
+      ([fields]) =>
+        (fields as { operation?: string } | undefined)?.operation === "description-draft",
+    );
+    expect(draftWarnings).toHaveLength(1);
   });
 
   it("defers optional drafting until required model calls finish when RUSTY_MODEL_CONCURRENCY=1, and overlaps above 1", async () => {

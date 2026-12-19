@@ -348,6 +348,21 @@ describe("generateStructured call shape", () => {
     expect(call.prepareStep).toBe(prepareStep);
     expect(call.onStepFinish).toBe(onStepFinish);
     expect(call.abortSignal).toBe(controller.signal);
+    // other callers keep the sdk's own retry default
+    expect("maxRetries" in call).toBe(false);
+  });
+
+  it("passes an explicit maxRetries through", async () => {
+    generateText.mockResolvedValue(fakeResult({ output: { verdict: "keep", score: 1 } }));
+    await generateStructured({
+      modelConfig: nativeConfig,
+      system: "s",
+      prompt: "p",
+      schema,
+      settings: {},
+      maxRetries: 0,
+    });
+    expect(lastCall().maxRetries).toBe(0);
   });
 
   it("reports usage summed over all steps, not just the last one", async () => {
@@ -706,8 +721,13 @@ describe("generatePRDescription tool loop call shape", () => {
       expect(call.abortSignal).toBe(abort.signal);
       expect(Object.keys(call.tools)).toEqual(["searchCode"]);
       expect(Boolean(call.output)).toBe(native);
-      expect(call.prepareStep({ stepNumber: 2 })).toBeUndefined();
-      expect(call.prepareStep({ stepNumber: 3 })).toEqual({ toolChoice: "none", activeTools: [] });
+      // no generic sdk retries for the writer; its one retry is the explicit tool-free fallback
+      expect(call.maxRetries).toBe(0);
+      expect(call.prepareStep({ stepNumber: 2, steps: [] })).toBeUndefined();
+      expect(call.prepareStep({ stepNumber: 3, steps: [] })).toEqual({
+        toolChoice: "none",
+        activeTools: [],
+      });
     },
   );
 });

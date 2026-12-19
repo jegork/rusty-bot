@@ -34,6 +34,8 @@ export interface StructuredCall<T> {
   abortSignal?: AbortSignal;
   /** defaults to "review" */
   priority?: RequestPriority;
+  /** the sdk's own retries of a failed request; its default when unset */
+  maxRetries?: number;
 }
 
 type GenerateTextResult = Awaited<ReturnType<typeof generateText>>;
@@ -110,6 +112,7 @@ function baseCall(call: Omit<StructuredCall<unknown>, "schema">, system: CachedS
     ...(call.prepareStep && { prepareStep: call.prepareStep }),
     ...(call.onStepFinish && { onStepFinish: call.onStepFinish }),
     ...(call.abortSignal && { abortSignal: call.abortSignal }),
+    ...(call.maxRetries !== undefined && { maxRetries: call.maxRetries }),
   };
 }
 

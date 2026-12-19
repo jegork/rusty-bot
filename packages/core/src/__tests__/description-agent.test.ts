@@ -1058,6 +1058,77 @@ describe.each([
     expect(calls).toHaveLength(1);
   });
 
+  it.each([
+    ["an oversized argument the schema rejects", "searchCode", { q: ["a".repeat(50_000)] }],
+    ["a missing argument", "getFileContext", {}],
+    ["a tool it was never given", "deleteBranch", { name: "main" }],
+  ])(
+    "stops before another request when a call has %s",
+    async (_case, name, input: Record<string, unknown>) => {
+      const { cache, getFileContent, searchCode } = memoryCache({});
+      const { calls } = scriptedModel(async (_options, index) =>
+        index === 0 ? toolCallsResult([{ name, input }]) : textResult(),
+      );
+
+      await expect(
+        generatePRDescription(standard, META, "", {
+          maxSteps: 6,
+          investigation: viewOver(factoriesOver(cache)),
+        }),
+      ).rejects.toThrow();
+
+      // the sdk's own error text for that call, input included, never reaches a model
+      expect(calls).toHaveLength(1);
+      expect(searchCode).not.toHaveBeenCalled();
+      expect(getFileContent).not.toHaveBeenCalled();
+      const [fields] = logMock.info.mock.calls.at(-1) as [Record<string, unknown>];
+      expect(fields).toMatchObject({ stopReason: "failed", steps: 1 });
+    },
+  );
+
+  it("sends a retryable provider failure to the model only once", async () => {
+    const { cache } = memoryCache({});
+    const { calls } = scriptedModel(async () => {
+      throw new APICallError({
+        message: "upstream overloaded",
+        url: "https://example.test",
+        requestBodyValues: {},
+        statusCode: 503,
+        isRetryable: true,
+      });
+    });
+    await expect(
+      generatePRDescription(standard, META, "", {
+        maxSteps: 6,
+        investigation: viewOver(factoriesOver(cache)),
+      }),
+    ).rejects.toThrow("upstream overloaded");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("sends a retryable failure of the tool-free fallback only once", async () => {
+    const { cache } = memoryCache({});
+    const { calls } = scriptedModel(async (options) => {
+      if (options.tools?.length)
+        throw new UnsupportedFunctionalityError({ functionality: "tools" });
+      throw new APICallError({
+        message: "upstream overloaded",
+        url: "https://example.test",
+        requestBodyValues: {},
+        statusCode: 503,
+        isRetryable: true,
+      });
+    });
+    await expect(
+      generatePRDescription(standard, META, "", {
+        maxSteps: 6,
+        investigation: viewOver(factoriesOver(cache)),
+      }),
+    ).rejects.toThrow("upstream overloaded");
+    // the one explicit fallback, and no generic retry of either call
+    expect(calls).toHaveLength(2);
+  });
+
   it("uses a single tool-free call when the budget allows one round", async () => {
     const { cache, searchCode } = memoryCache({});
     const { calls } = scriptedModel(async () => textResult());
@@ -1169,11 +1240,11 @@ describe("description run summaries", () => {
       }),
     ).rejects.toThrow();
 
-    const [fields, message] = logMock.warn.mock.calls.at(-1) as [Record<string, unknown>, string];
+    const [fields, message] = logMock.info.mock.calls.at(-1) as [Record<string, unknown>, string];
     expect(message).toBe("description draft failed");
     expect(fields).toMatchObject({ stopReason: "failed", steps: 2, tokens: 30 });
     expect(fields.toolCalls).toMatchObject({ admitted: 1, started: 1 });
-    const logged = JSON.stringify(logMock.warn.mock.calls);
+    const logged = JSON.stringify([...logMock.info.mock.calls, ...logMock.warn.mock.calls]);
     for (const secret of ["SECRET_BODY", "SECRET_ANSWER", "secret-path", "loader.ts"]) {
       expect(logged).not.toContain(secret);
     }
@@ -1188,9 +1259,37 @@ describe("description run summaries", () => {
     await expect(
       generatePRDescription(standard, META, "", { abortSignal: controller.signal }),
     ).rejects.toThrow();
-    const [fields] = logMock.warn.mock.calls.at(-1) as [Record<string, unknown>];
+    const [fields] = logMock.info.mock.calls.at(-1) as [Record<string, unknown>];
     expect(fields).toMatchObject({ stopReason: "aborted" });
     expect(String(fields.error).length).toBeLessThanOrEqual(60);
+  });
+
+  it("logs one aborted summary when the deadline lands while commits are read", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const controller = new AbortController();
+    controller.abort(new Error("deadline"));
+    await expect(
+      generatePRDescription(standard, META, "", {
+        abortSignal: controller.signal,
+        investigation: {
+          approximate: false,
+          getFileContent: async () => null,
+          peekGraph: () => null,
+          commitRange: {
+            repoPath: tmpdir(),
+            targetSha: "a".repeat(40),
+            headSha: "b".repeat(40),
+          },
+        },
+      }),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    // the caller owns the one warning; the generator leaves exactly one summary
+    expect(logMock.warn).not.toHaveBeenCalled();
+    expect(logMock.info).toHaveBeenCalledTimes(1);
+    const [fields, message] = logMock.info.mock.calls[0] as [Record<string, unknown>, string];
+    expect(message).toBe("description draft failed");
+    expect(fields).toMatchObject({ stopReason: "aborted", steps: 0, error: "Error" });
   });
 });
 

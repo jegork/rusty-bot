@@ -250,6 +250,25 @@ function errorName(err: unknown): string {
   return /^[A-Za-z_]{1,60}$/.test(name) ? name : "unknown";
 }
 
+class InvalidToolCallError extends Error {
+  constructor() {
+    super("the model made a tool call that could not run");
+    this.name = "InvalidToolCallError";
+  }
+}
+
+/** a tool error or invalid call in a round's content; the limiter itself never produces one */
+function hasUnmeteredToolResult(step: unknown): boolean {
+  const { content, toolCalls } = (step ?? {}) as {
+    content?: { type?: unknown }[];
+    toolCalls?: { invalid?: unknown }[];
+  };
+  return (
+    (content ?? []).some((part) => part.type === "tool-error") ||
+    (toolCalls ?? []).some((call) => call.invalid === true)
+  );
+}
+
 function stepTokens(step: unknown): number {
   const total = (step as { usage?: { totalTokens?: unknown } } | undefined)?.usage?.totalTokens;
   return typeof total === "number" ? total : 0;
@@ -271,41 +290,9 @@ export async function generatePRDescription(
   const incremental = options?.incremental === true;
   const investigation = options?.investigation;
   const range = investigation?.commitRange;
-  const commits = range ? await untilAborted(readPrCommitSubjects(range), abortSignal) : null;
-
-  const inventory = formatPathInventory(evidence.inventory);
   const tickets = formatTickets(options?.tickets ?? []);
   const hasPrior = (existingDescription?.trim() ?? "").length > 0;
   const filtered = Math.max(0, options?.filteredOut ?? 0);
-  const coverage: DescriptionCoverage = {
-    files: patches.length + filtered,
-    fullyShown: evidence.fullyShown,
-    clipped: evidence.clipped,
-    omitted: evidence.omitted + filtered,
-    filtered,
-    testFiles: evidence.testFiles,
-    inventoryListed: inventory.listed,
-    inventoryOmitted: inventory.omitted,
-    ticketsIncluded: tickets.included,
-    ticketsOmitted: tickets.omitted,
-    commitSubjects: commits ? commits.length : null,
-    priorBody: hasPrior ? (incremental ? "augment" : "replace") : "none",
-  };
-  const coverageLine =
-    `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
-    `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
-    (filtered > 0 ? ` (${filtered} excluded by ignore patterns and not listed)` : "") +
-    `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
-  const userMessage = buildDescriptionUserMessage(evidence.diff, prMetadata, existingDescription, {
-    incremental,
-    context: {
-      coverageLine,
-      inventory: inventory.text,
-      ...(tickets.text && { tickets: tickets.text }),
-      ...(commits && { commits }),
-      ...(evidence.testDiff && { testDiff: evidence.testDiff }),
-    },
-  });
 
   const maxSteps = Math.max(1, Math.min(MAX_DESCRIPTION_STEPS, options?.maxSteps ?? 1));
   const candidates = maxSteps > 1 ? selectDescriptionTools(investigation?.tools) : {};
@@ -319,17 +306,8 @@ export async function generatePRDescription(
     stepsRun++;
     tokenCount += stepTokens(step);
   };
-  const single = {
-    modelConfig,
-    system: buildDescriptionSystemPrompt(),
-    prompt: userMessage,
-    schema: PRDescriptionOutputSchema,
-    settings: modelSettings,
-    priority: "optional" as const,
-    onStepFinish,
-    ...(abortSignal && { abortSignal }),
-  };
 
+  let coverage: DescriptionCoverage | undefined;
   let stopReason: DescriptionStopReason = "single-call";
   let stats: DescriptionToolStats | undefined;
   const summary = () => ({
@@ -353,18 +331,72 @@ export async function generatePRDescription(
   });
 
   let parsed: PRDescriptionOutput;
+  let finalCoverage: DescriptionCoverage;
   try {
+    const commits = range ? await untilAborted(readPrCommitSubjects(range), abortSignal) : null;
+    const inventory = formatPathInventory(evidence.inventory);
+    finalCoverage = coverage = {
+      files: patches.length + filtered,
+      fullyShown: evidence.fullyShown,
+      clipped: evidence.clipped,
+      omitted: evidence.omitted + filtered,
+      filtered,
+      testFiles: evidence.testFiles,
+      inventoryListed: inventory.listed,
+      inventoryOmitted: inventory.omitted,
+      ticketsIncluded: tickets.included,
+      ticketsOmitted: tickets.omitted,
+      commitSubjects: commits ? commits.length : null,
+      priorBody: hasPrior ? (incremental ? "augment" : "replace") : "none",
+    };
+    const coverageLine =
+      `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
+      `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
+      (filtered > 0 ? ` (${filtered} excluded by ignore patterns and not listed)` : "") +
+      `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
+    const userMessage = buildDescriptionUserMessage(
+      evidence.diff,
+      prMetadata,
+      existingDescription,
+      {
+        incremental,
+        context: {
+          coverageLine,
+          inventory: inventory.text,
+          ...(tickets.text && { tickets: tickets.text }),
+          ...(commits && { commits }),
+          ...(evidence.testDiff && { testDiff: evidence.testDiff }),
+        },
+      },
+    );
+    const single = {
+      modelConfig,
+      system: buildDescriptionSystemPrompt(),
+      prompt: userMessage,
+      schema: PRDescriptionOutputSchema,
+      settings: modelSettings,
+      priority: "optional" as const,
+      // a failed round is not sent again; the one retry is the explicit tool-free fallback
+      maxRetries: 0,
+      onStepFinish,
+      ...(abortSignal && { abortSignal }),
+    };
+
     let response: StructuredResult<PRDescriptionOutput>;
     if (toolNames.length === 0) {
       response = await generateStructured(single);
     } else {
       const limited = limitDescriptionTools(candidates);
       stats = limited.stats;
-      // the final round is tool-free so the run always ends with an answer
-      const prepareStep = ({ stepNumber }: { stepNumber: number }) =>
-        stepNumber >= maxSteps - 1
+      const prepareStep = ({ stepNumber, steps }: { stepNumber: number; steps: unknown[] }) => {
+        // the sdk answers a call it could not run with its own error text, input included,
+        // outside the limiter's budget; that never goes to another round
+        if (hasUnmeteredToolResult(steps.at(-1))) throw new InvalidToolCallError();
+        // the final round is tool-free so the run always ends with an answer
+        return stepNumber >= maxSteps - 1
           ? { toolChoice: "none" as const, activeTools: [] as string[] }
           : undefined;
+      };
       try {
         response = await generateStructured({
           ...single,
@@ -391,13 +423,19 @@ export async function generatePRDescription(
     }
     // an answer counts only when the last round finished on its own with no pending tool calls;
     // prompt-injected JSON next to a tool call or cut off by length is not a description
-    if (response.finishReason !== "stop" || response.toolCalls.length > 0 || !response.object) {
+    if (
+      response.finishReason !== "stop" ||
+      response.toolCalls.length > 0 ||
+      hasUnmeteredToolResult(response.steps.at(-1)) ||
+      !response.object
+    ) {
       throw new Error("description generation returned no completed answer");
     }
     parsed = response.object;
   } catch (err) {
     stopReason = abortSignal?.aborted ? "aborted" : "failed";
-    log.warn({ ...summary(), error: errorName(err) }, "description draft failed");
+    // the caller owns the warning; this is the run's one bounded summary
+    log.info({ ...summary(), error: errorName(err) }, "description draft failed");
     throw err;
   }
 
@@ -406,6 +444,6 @@ export async function generatePRDescription(
     markdown: formatDescription(parsed, existingDescription, { incremental }),
     modelUsed: modelName,
     tokenCount,
-    coverage,
+    coverage: finalCoverage,
   };
 }

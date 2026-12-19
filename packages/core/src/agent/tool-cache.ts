@@ -37,6 +37,14 @@ export function providerCodeSource(
   };
 }
 
+/**
+ * whether files read through `cache` are this PR's code: a checkout, a remote read pinned to a
+ * commit, or an explicit source ref. the implicit HEAD fallback stays search-only
+ */
+export function readsPrFiles(cache: ToolCache, sourceRef: string | undefined): boolean {
+  return cache.scope === "pr-head" || !cache.approximate || Boolean(sourceRef);
+}
+
 export function checkoutCodeSource(checkout: RepoCheckout): CodeSource {
   return {
     scope: "pr-head",

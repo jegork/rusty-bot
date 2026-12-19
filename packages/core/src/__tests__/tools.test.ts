@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { buildTools, createToolCache } from "../agent/review.js";
 import { SearchUnavailableError } from "../agent/search-errors.js";
+import { ToolCache, checkoutCodeSource, providerCodeSource } from "../agent/tool-cache.js";
+import type { GitProvider } from "../types.js";
 import {
   createSearchCodeTool,
   createGetFileContextTool,
@@ -226,6 +228,62 @@ describe("tool descriptions by search scope", () => {
     expect(head.description).toContain("PR head");
     expect(remote.description).toContain("source branch");
     expect(remote.description).not.toContain("PR head");
+  });
+});
+
+describe("file read eligibility", () => {
+  const fileProvider = () =>
+    ({
+      searchCode: vi.fn(async () => []),
+      getFileContent: vi.fn(async (path: string) => `body of ${path}`),
+    }) as unknown as GitProvider & { getFileContent: ReturnType<typeof vi.fn> };
+
+  function run(tool: unknown, input: object) {
+    return (tool as { execute: (i: object, o: object) => Promise<any> }).execute(input, {});
+  }
+
+  it("reads files from an exact checkout", async () => {
+    const readFile = vi.fn(async () => "from disk");
+    const checkout = { approximate: false, grep: vi.fn(), readFile } as any;
+
+    const tools = buildTools({ toolCache: new ToolCache(checkoutCodeSource(checkout)) });
+
+    expect(Object.keys(tools).sort()).toEqual(["getFileContext", "searchCode"]);
+    await expect(run(tools.getFileContext, { path: "src/a.ts" })).resolves.toMatchObject({
+      content: "from disk",
+    });
+  });
+
+  it("reads files through an explicitly pinned remote cache alone, at the pinned commit", async () => {
+    const provider = fileProvider();
+    const toolCache = new ToolCache(providerCodeSource(provider, "abc123", "commit"));
+
+    const tools = buildTools({ toolCache });
+
+    expect(Object.keys(tools).sort()).toEqual(["getFileContext", "searchCode"]);
+    await expect(run(tools.getFileContext, { path: "src/a.ts" })).resolves.toMatchObject({
+      content: "body of src/a.ts",
+    });
+    expect(provider.getFileContent).toHaveBeenCalledWith("src/a.ts", "abc123", "commit");
+  });
+
+  it("reads files from the source branch when a sourceRef is given", async () => {
+    const provider = fileProvider();
+
+    const tools = buildTools({ provider, sourceRef: "feature/x" });
+
+    await run(tools.getFileContext, { path: "src/a.ts" });
+    expect(provider.getFileContent).toHaveBeenCalledWith("src/a.ts", "feature/x");
+  });
+
+  it("keeps the implicit HEAD fallback search-only, with or without an explicit cache", () => {
+    const provider = fileProvider();
+
+    expect(Object.keys(buildTools({ provider }))).toEqual(["searchCode"]);
+    expect(
+      Object.keys(buildTools({ toolCache: new ToolCache(providerCodeSource(provider, "HEAD")) })),
+    ).toEqual(["searchCode"]);
+    expect(provider.getFileContent).not.toHaveBeenCalled();
   });
 });
 

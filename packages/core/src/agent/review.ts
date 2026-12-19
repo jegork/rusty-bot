@@ -47,7 +47,7 @@ import {
 } from "./tools.js";
 import type { GitHistory } from "../repo/history.js";
 import type { SkillIndex } from "../skills.js";
-import { ToolCache, checkoutCodeSource, providerCodeSource } from "./tool-cache.js";
+import { ToolCache, checkoutCodeSource, providerCodeSource, readsPrFiles } from "./tool-cache.js";
 import { logger } from "../logger.js";
 
 const log = logger.child({ module: "review" });
@@ -548,8 +548,7 @@ export function buildTools(options?: RunReviewOptions): ToolSet {
   const cache = options.toolCache ?? createToolCache(options);
   if (!cache) return {};
   const tools: ToolSet = { searchCode: createSearchCodeTool(cache) };
-  // the provider source needs a ref to read files at; a checkout always has its tree
-  if (cache.scope === "pr-head" || options.sourceRef) {
+  if (readsPrFiles(cache, options.sourceRef)) {
     tools.getFileContext = createGetFileContextTool(cache);
   }
   if (options.codeGraph) {

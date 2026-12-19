@@ -37,6 +37,7 @@ import type { McpServerConfig } from "../mcp/types.js";
 import { connectMcpServers } from "../mcp/client.js";
 import { prepareCodeGraph, type CodeGraphIndex } from "../repo/codegraph.js";
 import { logger } from "../logger.js";
+import { readsPrFiles } from "./tool-cache.js";
 
 export interface MultiCallReviewOptions extends RunReviewOptions {
   mcpServers?: McpServerConfig;
@@ -131,11 +132,9 @@ async function buildRankedContextForPatches(
 ): Promise<string | undefined> {
   if (!config.enabled || patches.length === 0) return undefined;
 
-  // both entry points resolve the run's cache first. a remote cache pinned to a commit is
-  // exact on its own; an unpinned one without a ref is the automatic HEAD fallback, not the PR head
+  // both entry points resolve the run's cache first; the same rule as buildTools' getFileContext
   const { sourceRef, toolCache } = options;
-  if (!toolCache) return undefined;
-  if (toolCache.scope === "remote" && toolCache.approximate && !sourceRef) return undefined;
+  if (!toolCache || !readsPrFiles(toolCache, sourceRef)) return undefined;
   const fetchFile = (path: string) => toolCache.getFileContent(path).then((r) => r.content);
   const result = await buildGraphRankedContext(patches, fetchFile, prMetadata, config);
 

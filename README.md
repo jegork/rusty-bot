@@ -1153,28 +1153,37 @@ pnpm test
 
 ### Description evaluation
 
-`packages/core/src/description/evaluation/` compares generated PR descriptions with the last release before the evidence-backed briefing, `d0f200ff6e9658f3071b519abb754da8f0b60ff1`, on 12 frozen historical commits. It also measures whether the description writer delays reviews. A plain `pnpm test` runs it offline only: a scripted model, git objects read from this repository, and every fetch or socket refused. It needs no baseline checkout and spends nothing.
+`packages/core/src/description/evaluation/` compares generated PR descriptions with the last release before the evidence-backed briefing, `d0f200ff6e9658f3071b519abb754da8f0b60ff1`, on 12 frozen historical commits. It also measures whether the description writer delays reviews. A plain `pnpm test` runs it offline only: a scripted model, fake transports, git objects read from this repository, and every fetch or socket refused. It needs no baseline checkout and spends nothing. In a shallow clone the tests that read the 12 commits are skipped by name; a full local checkout runs them all.
+
+Each case is replayed from git alone. The source is read at the commit and the target branch's config, conventions and skills at its first parent. The title is the commit subject; the PR body, author and branches are not in git, so they are recorded as unknown rather than made up. Paths are read exactly from NUL-delimited git output.
 
 The live run calls a real model and costs money. Run it only with an operator's approval:
 
 1. Make a separate worktree at `d0f200ff6e9658f3071b519abb754da8f0b60ff1` with no local changes. In it, run `pnpm install --frozen-lockfile` and `pnpm --filter @rusty-bot/core build`. The run checks the revision and the build before it imports anything from that worktree.
-2. In the candidate checkout, set the model variables as for a review. Also set these:
+2. In the candidate checkout, set `RUSTY_LLM_MODEL` and its API key as for a review. Also set these:
 
    | Variable | Meaning |
    | --- | --- |
    | `EVAL_BASE` | absolute path of the baseline worktree |
-   | `EVAL_OUT` | absolute, private directory outside the checkout for outputs and ratings |
-   | `EVAL_APPROVED_MODEL` | the approved model, exactly as the run resolves it (for example `openrouter/vendor/model`) |
+   | `EVAL_OUT` | absolute path, outside the checkout, of a directory that does not exist yet; each run needs a new one |
+   | `EVAL_APPROVED_MODEL` | the approved model, exactly as `RUSTY_LLM_MODEL` names it |
    | `EVAL_INPUTS_SANITIZED=yes` | a person confirmed the 12 commits contain no secrets |
-   | `EVAL_MAX_TOKENS` | hard token bound for the whole run |
-   | `EVAL_REVIEW_RUN_TOKENS` | worst-case tokens for one review run |
-   | `EVAL_SEED` | optional; fixes the blind A/B order |
+   | `EVAL_MAX_TOKENS` | hard token bound for the whole run: a positive integer of at most 15 digits |
+   | `EVAL_REVIEW_RUN_TOKENS` | hard token bound for the review traffic of one pipeline run, same format |
+   | `EVAL_SEED` | optional; fixes the blind A/B order, random when unset |
+   | `EVAL_BASELINE_TIMEOUT_MS` | optional; the baseline's draft is aborted after this long, 15 minutes by default |
    | `EVAL_TIMEOUT_MS` | optional; test timeout, 4 hours by default |
 
-   The run estimates its worst-case token use before the first model call. If that exceeds `EVAL_MAX_TOKENS`, it stops; it never drops cases to fit.
-3. `EVAL_MODE=live pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` produces 12 paired drafts and 72 review runs: writer off and on, 3 repeats, alternating order. Writes go to an in-memory provider; nothing is posted.
-4. A person fills in `$EVAL_OUT/blind/ratings.json` from `$EVAL_OUT/blind/outputs.json`, scoring each output 0 to 2 for accuracy, usefulness, concision and, where it applies, the diagram. The arm behind each label stays in `$EVAL_OUT/private/`.
-5. `EVAL_MODE=report pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` writes `$EVAL_OUT/report.md` and `$EVAL_OUT/verdict.json`. To report USD, set `EVAL_RATE_CARD` to a versioned rate card. Without one, the report gives tokens and marks the price unknown.
+   Only `anthropic/`, `openai/`, `openrouter/` and `requesty/` models without an effort suffix are accepted. The run refuses to start when a per-role model (`RUSTY_LLM_STRUCTURING_MODEL`, `RUSTY_LLM_TRIAGE_MODEL`, `RUSTY_JUDGE_MODEL`, `RUSTY_REVIEW_MODELS`) names another model, when `RUSTY_LLM_BASE_URL`, `RUSTY_OLLAMA_BASE_URL` or `RUSTY_AZURE_ANTHROPIC_BASE_URL` is set, or when `RUSTY_CODEGRAPH=true`. Every resolved model must be the approved one. MCP servers, OpenGrep and the code graph are off for the whole run, whatever the host has configured. Log lines are counted, not printed.
+3. `EVAL_MODE=live pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` reserves `EVAL_OUT` first, then produces 12 paired drafts and 72 review runs: writer off and on, 3 repeats, alternating order. Writes go to an in-memory provider; nothing is posted.
+
+   Every model request of both arms and every pipeline stage passes one gate installed as the global fetch. Before a request is sent, the gate checks the route, the model and the body shape, caps the output tokens, and reserves the attempt's worst case against `EVAL_MAX_TOKENS` and, for review traffic, against that run's `EVAL_REVIEW_RUN_TOKENS`. The baseline gets 3 attempts and each description writer its tool rounds plus one fallback. A reservation is released down to the billed usage only when the provider reports it; otherwise it is kept. A provider that bills more than was reserved stops all further dispatch. Before the first call, the run checks that the worst case of the whole plan fits `EVAL_MAX_TOKENS`; it never drops cases to fit. The run records hashes of the system prompt and tool names actually sent, per role. A failure is recorded by error class and HTTP status only, never by its message.
+4. A person fills in `$EVAL_OUT/blind/ratings.json` from `$EVAL_OUT/blind/outputs.json`, scoring each output 0 to 2 for accuracy, usefulness, concision and, where it applies, the diagram. The blind copies carry no description header, so neither arm can be told apart by it. The arm behind each label stays in `$EVAL_OUT/private/`.
+5. `EVAL_MODE=report pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` reads that existing directory and writes `$EVAL_OUT/report.md` and `$EVAL_OUT/verdict.json`. To report USD, set `EVAL_RATE_CARD` to a versioned rate card. Without one, or while any attempt's billed usage is unknown, the report gives tokens and marks the price unknown.
+
+The report checks every record against its schema and against the plan first: the 12 cases in order, the blind key its seed gives, one pair per case, exactly one sample per case, repeat, writer setting and order, and a blind sheet that matches the private records. Any gap, duplicate or malformed record makes the evaluation `broken`. A broken report names the problems only: no seed, mapping, per-arm figures or scores.
+
+Each writer-off and writer-on pair is classified. It is usable only when both reviews returned 0 and posted a summary, the writer-off run wrote no description and the writer-on run wrote one. A failed writer-off review loses the comparison without blaming the writer. A writer-on review that fails where its control succeeded is a failure the writer introduced. A writer-off run that wrote a description means the harness is broken.
 
 The verdict is `adopt` only when all of these hold:
 
@@ -1182,10 +1191,10 @@ The verdict is `adopt` only when all of these hold:
 - it makes no unsupported safety claims;
 - its mean accuracy is not lower;
 - it emits no broken diagrams;
-- no draft or review run fails;
+- no draft fails, and every review pair is usable;
 - the p95 paired delay to the summary is at most 10% of the p95 with the writer off.
 
-Any other complete result is `revise`. Missing samples or ratings make the evaluation `broken`, not negative. Keep everything under `EVAL_OUT` out of the repository.
+Any other complete result is `revise`. Keep everything under `EVAL_OUT` out of the repository.
 
 ## Claude Code skills
 

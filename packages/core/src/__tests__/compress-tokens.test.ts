@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { compressDiff, compressDiffDetailed, countTokens } from "../diff/compress.js";
+import {
+  compressDiff,
+  compressDiffDetailed,
+  compressDiffLabelled,
+  countTokens,
+} from "../diff/compress.js";
 import type { FilePatch } from "../types.js";
 
 /**
@@ -229,5 +234,112 @@ describe("compressDiff emission order", () => {
       clippedPaths: [],
       usedTokens: 0,
     });
+  });
+});
+
+function hunks(path: string, list: [number, number, number, number, string][]): FilePatch {
+  return {
+    path,
+    additions: 0,
+    deletions: 0,
+    isBinary: false,
+    hunks: list.map(([oldStart, oldLines, newStart, newLines, content]) => ({
+      oldStart,
+      oldLines,
+      newStart,
+      newLines,
+      content,
+    })),
+  };
+}
+
+describe("compressDiffLabelled", () => {
+  const mixed = hunks("src/a.ts", [
+    [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
+    [20, 2, 21, 0, "-gone\n-also"],
+    [30, 0, 30, 0, "\\ No newline at end of file"],
+    [40, 0, 40, 1, "+tail"],
+  ]);
+  const label = (_p: FilePatch, i: number) => `H${i + 1}`;
+
+  it("leaves the unlabelled output exactly as before", () => {
+    const expected = [
+      "## src/a.ts",
+      "__new hunk__",
+      "1  keep",
+      "2 +new",
+      "3 +more",
+      "__old hunk__",
+      "2 -old",
+      "__old hunk__",
+      "20 -gone",
+      "21 -also",
+      "__new hunk__",
+      "40 +tail",
+    ].join("\n");
+    expect(compressDiffDetailed([mixed], 10_000).compressed).toBe(expected);
+    expect(compressDiff([mixed], 10_000).compressed).toBe(expected);
+  });
+
+  it("labels the first marker of each emitted hunk and reports which hunks it emitted", () => {
+    const result = compressDiffLabelled([mixed], 10_000, label);
+    expect(result.compressed.split("\n").filter((l) => l.startsWith("__"))).toEqual([
+      "__new hunk__ [H1]",
+      "__old hunk__",
+      "__old hunk__ [H2]",
+      "__new hunk__ [H4]",
+    ]);
+    // a hunk with nothing but a no-newline note prints nothing, so it is not evidence
+    expect(result.emittedHunks.map((h) => h.hunkIndex)).toEqual([0, 1, 3]);
+    expect(result.emittedHunks.every((h) => h.patch === mixed)).toBe(true);
+  });
+
+  it("counts labels against the budget at every size", () => {
+    const big = hunks(
+      "src/big.ts",
+      Array.from({ length: 6 }, (_, i): [number, number, number, number, string] => [
+        i * 10 + 1,
+        0,
+        i * 10 + 1,
+        3,
+        `+a${i}\n+b${i}\n+c${i}`,
+      ]),
+    );
+    for (let budget = 1; budget <= 80; budget++) {
+      const result = compressDiffLabelled([big, mixed], budget, label);
+      expect(result.usedTokens).toBeLessThanOrEqual(budget);
+      expect(countTokens(result.compressed)).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it("gives no hunk to a cut that ends on its heading or marker", () => {
+    const two = hunks("src/two.ts", [
+      [1, 0, 1, 4, "+one\n+two\n+three\n+four"],
+      [50, 0, 50, 2, "+late\n+later"],
+    ]);
+    const endsAtMarker = Array.from({ length: 40 }, (_, b) =>
+      compressDiffLabelled([two], b + 1, label),
+    ).find((r) => r.compressed.endsWith("__new hunk__ [H2]"));
+    expect(endsAtMarker).toBeDefined();
+    expect(endsAtMarker?.emittedHunks.map((h) => h.hunkIndex)).toEqual([0]);
+
+    const headingOnly = Array.from({ length: 40 }, (_, b) =>
+      compressDiffLabelled([two], b + 1, label),
+    ).find((r) => r.compressed.endsWith("__new hunk__ [H1]"));
+    expect(headingOnly?.emittedHunks).toEqual([]);
+  });
+
+  it("follows the patch, not the text, for a path containing a newline", () => {
+    const odd = hunks("odd\n## fake.ts", [[1, 0, 1, 1, "+x"]]);
+    const result = compressDiffLabelled([odd, mixed], 10_000, (p, i) =>
+      p === odd ? "ODD" : `H${i + 1}`,
+    );
+    expect(result.compressed).toContain("__new hunk__ [ODD]");
+    expect(result.emittedHunks.filter((h) => h.patch === odd).map((h) => h.hunkIndex)).toEqual([0]);
+  });
+
+  it("matches the unlabelled selection when no label is given", () => {
+    const result = compressDiffLabelled([mixed], 10_000, () => undefined);
+    expect(result.compressed).toBe(compressDiffDetailed([mixed], 10_000).compressed);
   });
 });

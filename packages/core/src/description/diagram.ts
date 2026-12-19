@@ -218,12 +218,23 @@ export function renderDiagram(
     format === "mermaid"
       ? "```mermaid\n" + compileMermaid(checked.diagram) + "\n```"
       : diagramText(checked.diagram);
-  const sources = evidence
-    ? sourcePointers(
-        evidence,
-        checked.diagram.edges.flatMap((e) => e.evidence),
-        { max: MAX_DIAGRAM_SOURCES, withTickets: false },
-      )
-    : [];
+  if (!evidence) return body;
+  // every edge first gets its own best source, so none is left without a visible one; further
+  // citations fill up to the cap only after that
+  const sources: string[] = [];
+  const add = (pointer: string | undefined) => {
+    if (pointer !== undefined && !sources.includes(pointer)) sources.push(pointer);
+  };
+  for (const e of checked.diagram.edges) {
+    add(sourcePointers(evidence, e.evidence, { max: 1, withTickets: false })[0]);
+  }
+  for (const pointer of sourcePointers(
+    evidence,
+    checked.diagram.edges.flatMap((e) => e.evidence),
+    { max: MAX_DIAGRAM_EDGES, withTickets: false },
+  )) {
+    if (sources.length >= Math.max(MAX_DIAGRAM_SOURCES, checked.diagram.edges.length)) break;
+    add(pointer);
+  }
   return sources.length > 0 ? `${body}\n\nSources: ${sources.join(", ")}` : body;
 }

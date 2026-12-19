@@ -35,6 +35,7 @@ const {
   describeCommitRange,
   isUnsupportedToolError,
   limitDescriptionTools,
+  lookupPointer,
   readPrCommitSubjects,
   selectDescriptionTools,
   MAX_CONCURRENT_DESCRIPTION_TOOLS,
@@ -1930,6 +1931,93 @@ describe("description evidence ids", () => {
       "- **Unused export:** a caller uses it (lookup `src/caller.ts:3`)",
     );
     expect(result.markdown).not.toContain("QUERY_TEXT");
+  });
+
+  it("never labels a lookup the output cap cut short, and keeps the cap", async () => {
+    const lengths = [12_000, 12_000, 12_000, 11_479, 12_000];
+    const files = Object.fromEntries(lengths.map((n, i) => [`src/f${i + 1}.ts`, "x".repeat(n)]));
+    const { calls } = scriptedModel(async (_options, index) =>
+      index < lengths.length
+        ? toolCallsResult([{ name: "getFileContext", input: { path: `src/f${index + 1}.ts` } }])
+        : textResult(
+            answer({
+              impacts: [
+                { area: "Fourth", effect: "read whole", evidence: ["R4"] },
+                { area: "Fifth", effect: "read cut short", evidence: ["R5"] },
+              ],
+            }),
+          ),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 12,
+      investigation: viewOver(factoriesOver(cacheWith(async () => [], files))),
+    });
+    const results = calls[lengths.length].prompt
+      .filter((m) => m.role === "tool")
+      .map((m) => JSON.stringify(m.content));
+    expect(results).toHaveLength(5);
+    expect(results[4]).toContain("investigation output budget reached");
+    expect(results[4]).not.toContain("[R5]");
+    expect(results.slice(0, 4).every((r, i) => r.includes(`[R${i + 1}]`))).toBe(true);
+    expect(result.markdown).toContain("**Fourth:**");
+    expect(result.markdown).not.toContain("Fifth");
+    const summary = logMock.info.mock.calls.find(
+      ([, msg]) => msg === "drafted description",
+    )?.[0] as {
+      toolCalls: { returnedChars: number };
+    };
+    expect(summary.toolCalls.returnedChars).toBeLessThanOrEqual(MAX_DESCRIPTION_TOOL_CHARS);
+  });
+
+  it("keeps a search with several hits as context without citing any one of them", async () => {
+    const search = async () => [
+      { file: "src/a.ts", line: 3, content: "load()" },
+      { file: "src/b.ts", line: 9, content: "load()" },
+    ];
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([{ name: "searchCode", input: { query: "load" } }])
+        : textResult(claims(["R1"])),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      investigation: viewOver(factoriesOver(cacheWith(search))),
+    });
+    expect(toolText(calls)).toContain("src/b.ts");
+    expect(toolText(calls)).not.toContain("[R1]");
+    expect(result.markdown).not.toContain("src/a.ts:3");
+    expect(result.markdown).toContain("_Unproven");
+  });
+
+  it("cites the path of a single hit reported at line 0", async () => {
+    const search = async () => [{ file: "src/config.json", line: 0, content: "{}" }];
+    scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([{ name: "searchCode", input: { query: "QUERY_TEXT" } }])
+        : textResult(claims(["R1"])),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      investigation: viewOver(factoriesOver(cacheWith(search))),
+    });
+    expect(result.markdown).toContain("Observed in lookup `src/config.json`.");
+  });
+
+  it.each([
+    [
+      "one commit",
+      { commits: [{ sha: "a".repeat(40), files: [] }], truncated: false },
+      `commit ${"a".repeat(12)}`,
+    ],
+    [
+      "several commits",
+      { commits: [{ sha: "a".repeat(40) }, { sha: "b".repeat(40) }], truncated: false },
+      null,
+    ],
+    ["no commits", { commits: [], truncated: false }, null],
+    ["an error", { commits: [], truncated: false, error: "x" }, null],
+  ])("points a history answer with %s at %s", (_name, output, expected) => {
+    expect(lookupPointer("gitHistory", { query: "QUERY_TEXT" }, output)).toBe(expected);
   });
 
   it("drops lookups from an abandoned tool attempt but keeps hunk and ticket ids", async () => {

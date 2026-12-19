@@ -335,6 +335,39 @@ describe("How it works in the briefing", () => {
     );
   });
 
+  it.each(["mermaid", "text"] as const)(
+    "shows a source for every edge before any extra citation (%s)",
+    (format) => {
+      const ids = ["H1", "H2", "H3", "H4", "H5", "H6", "H7"];
+      const lookup = {
+        get: (id: string) =>
+          ids.includes(id)
+            ? { kind: "hunk" as const, pointer: `${id.toLowerCase()}.ts:1` }
+            : undefined,
+      };
+      const diagram = graph(
+        "flow",
+        ["A", "B", "C", "D", "E", "F", "G"],
+        Array.from({ length: 6 }, (_, i): [number, number, string] => [i, i + 1, `step ${i}`]),
+      );
+      // the first edge also cites H7; with six edges every one keeps its own source visible,
+      // so the extra citation is what gives way
+      diagram.edges.forEach((e, i) => (e.evidence = i === 0 ? ["H1", "H7"] : [`H${i + 1}`]));
+      const body = renderDiagram(diagram, format, lookup) ?? "";
+      const sources = body.slice(body.indexOf("Sources: "));
+      for (const e of diagram.edges) {
+        expect(e.evidence.some((id) => sources.includes(`\`${id.toLowerCase()}.ts:1\``))).toBe(
+          true,
+        );
+      }
+      expect(sources).toBe(
+        "Sources: " + ["h1", "h2", "h3", "h4", "h5", "h6"].map((h) => `\`${h}.ts:1\``).join(", "),
+      );
+      if (format === "mermaid")
+        expect(body.indexOf("Sources: ")).toBeGreaterThan(body.lastIndexOf("```"));
+    },
+  );
+
   it("rejects a diagram whose labels claim a check ran", () => {
     expect(checkDiagram({ ...FIXTURES.flow, nodes: ["Tests passed", "B", "C", "D"] })).toEqual({
       ok: false,

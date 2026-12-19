@@ -315,18 +315,19 @@ export function limitDescriptionTools(
   // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
   // a result that found something is labelled with the evidence id it can cite
   const emitWrapped = (pointer: string | null, body: string): string => {
-    const label = evidence && pointer ? `[${evidence.nextLookupId()}]\n` : "";
-    const whole = label + wrapUntrusted("tool-output", body);
-    let text: string;
-    if (whole.length <= room()) {
-      text = emit(whole);
-    } else {
-      const keep = room() - label.length - WRAP_OVERHEAD - OUTPUT_CUT.length;
-      if (keep <= 0) return "";
-      text = emit(label + wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
+    const wrapped = wrapUntrusted("tool-output", body);
+    // only an answer handed back whole can back a claim; a cut-off one stays unlabelled context
+    if (evidence && pointer) {
+      const labelled = `[${evidence.nextLookupId()}]\n${wrapped}`;
+      if (labelled.length <= room()) {
+        evidence.addLookup(pointer);
+        return emit(labelled);
+      }
     }
-    if (text !== "" && label !== "" && pointer) evidence?.addLookup(pointer);
-    return text;
+    if (wrapped.length <= room()) return emit(wrapped);
+    const keep = room() - WRAP_OVERHEAD - OUTPUT_CUT.length;
+    if (keep <= 0) return "";
+    return emit(wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
   };
 
   const release = () => {
@@ -482,8 +483,9 @@ function nonEmpty(value: unknown): boolean {
 
 /**
  * where a lookup's answer came from, or null when it found nothing a claim could rest on: an
- * error, an unavailable or empty search, a missing file or an empty history. the pointer is taken
- * from the answer itself; free-text queries the model wrote are never shown
+ * error, an unavailable or empty search, a missing file or an empty history. a search or history
+ * with several hits is context only, since no one of them is the location a claim rests on. the
+ * pointer is taken from the answer itself; free-text queries the model wrote are never shown
  */
 export function lookupPointer(tool: string, input: unknown, output: unknown): string | null {
   if (typeof output !== "object" || output === null) return null;
@@ -492,14 +494,14 @@ export function lookupPointer(tool: string, input: unknown, output: unknown): st
   switch (tool) {
     case "searchCode": {
       const results = Array.isArray(o.results) ? (o.results as Record<string, unknown>[]) : [];
-      if (results.length === 0) return null;
-      for (const r of results) {
-        const file = safePath(r.file);
-        if (file && typeof r.line === "number" && Number.isInteger(r.line) && r.line > 0) {
-          return `${file}:${r.line}`;
-        }
-      }
-      return "code search result";
+      // several hits are context: citing one of them would claim a location the model never chose
+      if (results.length !== 1) return null;
+      const file = safePath(results[0].file);
+      if (!file) return "code search result";
+      const line = results[0].line;
+      return typeof line === "number" && Number.isInteger(line) && line > 0
+        ? `${file}:${line}`
+        : file;
     }
     case "getFileContext":
       if (!nonEmpty(o.content)) return null;
@@ -507,7 +509,7 @@ export function lookupPointer(tool: string, input: unknown, output: unknown): st
       return safePath((input as { path?: unknown } | null)?.path) ?? "file read";
     case "gitHistory": {
       const commits = Array.isArray(o.commits) ? (o.commits as Record<string, unknown>[]) : [];
-      if (commits.length === 0) return null;
+      if (commits.length !== 1) return null;
       const sha = commits[0].sha;
       return typeof sha === "string" && FULL_OR_SHORT_SHA.test(sha)
         ? `commit ${sha.slice(0, 12)}`

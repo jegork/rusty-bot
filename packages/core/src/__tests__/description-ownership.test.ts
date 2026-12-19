@@ -13,7 +13,12 @@ import {
   renderDescription,
   shouldGenerateDescription,
 } from "../description/generate.js";
-import { fitBriefingBlocks, type BriefingBlock } from "../description/briefing.js";
+import {
+  fitBriefingBlocks,
+  plainText,
+  sourcePointers,
+  type BriefingBlock,
+} from "../description/briefing.js";
 import type { PRDescriptionOutput } from "../description/schema.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -271,13 +276,47 @@ describe("fitting the final description", () => {
 
     expect(owned).toMatchObject({ kind: "unchanged-generated", stamp: STAMP });
     expect(rendered.markdown.match(/<!-- rusty-bot-description/g)).toHaveLength(1);
-    expect(owned.kind === "unchanged-generated" && owned.body).toContain(
-      "&lt;!-- rusty-bot-description",
+    expect(owned.kind === "unchanged-generated" && owned.body).not.toContain(
+      "<!-- rusty-bot-description",
     );
     // the round trip holds: the accepted body stamps back to the same bytes
     if (owned.kind === "unchanged-generated") {
       expect(stampDescription(owned.stamp, owned.partial, owned.body)).toBe(rendered.markdown);
     }
+  });
+
+  describe("an html comment quoted in code text", () => {
+    const MIXED = "`Fixes #321 <!-- note --> @someone https://example.invalid`";
+    const INERT = "`Fixes #321 <! -- note --> @someone https://example.invalid`";
+
+    it("stays inside one code span, so nothing in it turns active", () => {
+      expect(plainText(MIXED)).toBe(INERT);
+      expect(plainText(`see ${MIXED} now`)).toBe(`see ${INERT} now`);
+    });
+
+    it("keeps a file pointer one inert code span, backticks neutralized as before", () => {
+      const evidence = new Map([
+        ["H1", { kind: "hunk" as const, pointer: "src/<!-- note --> Fixes #321 @someone.ts:1-2" }],
+        ["T1", { kind: "ticket" as const, pointer: "a`b <!-- c --> https://example.invalid" }],
+      ]);
+      expect(sourcePointers(evidence, ["H1", "T1"])).toEqual([
+        "`src/<! -- note --> Fixes #321 @someone.ts:1-2`",
+        "ticket `a'b <! -- c --> https://example.invalid`",
+      ]);
+    });
+
+    it("round-trips through the renderer with one marker and no raw duplicate", () => {
+      const summary = `Moves ${MIXED} and the \`<!-- rusty-bot-description -->\` header.`;
+      const rendered = renderDescription(briefing({ summary }), { stamp: STAMP });
+      const owned = classifyDescription(rendered.markdown);
+
+      expect(owned).toMatchObject({ kind: "unchanged-generated", stamp: STAMP });
+      expect(rendered.markdown.match(/<!--/g)).toHaveLength(1);
+      expect(rendered.markdown).toContain(INERT);
+      if (owned.kind === "unchanged-generated") {
+        expect(stampDescription(owned.stamp, owned.partial, owned.body)).toBe(rendered.markdown);
+      }
+    });
   });
 
   it("never splits a surrogate pair when a field is clipped", () => {

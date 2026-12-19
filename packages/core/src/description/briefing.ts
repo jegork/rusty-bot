@@ -290,10 +290,9 @@ function clip(text: string, max: number): string {
 }
 
 function codeSpan(text: string): string {
-  // a quoted html comment, such as the bot's own marker, is shown escaped instead: inside a code
-  // span it would stay literal in the stored body and read as a second marker
-  if (text.includes("<!--")) return escapeMarkdown(text);
-  return "`" + text.replace(/`/g, "'") + "`";
+  // a code span keeps its text literal in the stored body, where a comment opener such as the
+  // bot's own marker would read as a second one; a code span has no escapes, so a space breaks it
+  return "`" + text.replace(/`/g, "'").replace(/<!--/g, "<! --") + "`";
 }
 
 /**

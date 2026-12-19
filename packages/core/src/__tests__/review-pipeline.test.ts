@@ -3848,6 +3848,49 @@ describe("runPrReview description baseline and write guard", () => {
     expect(atC.updatePRDescription).toHaveBeenCalledTimes(1);
   });
 
+  it("after a drafted B whose write failed advanced the review marker, writes C from the whole PR", async () => {
+    const A = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const B = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const C = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    const atA = generatedBody("Written at A.", { revision: A, headSha: A });
+    // run at B: the body from A extends with A→B, the draft passes the reread, the write fails once
+    draft("written at B");
+    const atB = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(A),
+      getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: B, description: atA }),
+      updatePRDescription: vi.fn().mockRejectedValueOnce(new Error("502 bad gateway")),
+    });
+    await runPrReview(makePlatform(atB, { generateDescription: true }));
+    expect(mocks.generatePRDescription.mock.calls[0][2]).toBe("Written at A.");
+    expect(atB.readDescriptionSnapshot).toHaveBeenCalledTimes(1);
+    expect(atB.updatePRDescription).toHaveBeenCalledTimes(1);
+    expect(atB.postSummaryComment.mock.calls[0][1]).toMatchObject({ lastReviewedSha: B });
+
+    // run at C: the marker says B, the body still says A, so B→C alone would lose A→B
+    draft();
+    const deltaC = [{ ...PATCH, path: "src/c.ts" }];
+    const atC = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(B),
+      getDiffSinceSha: vi.fn().mockResolvedValue(deltaC),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: C, description: atA }),
+    });
+    await runPrReview(makePlatform(atC, { generateDescription: true }));
+
+    expect(atC.getDiffSinceSha).toHaveBeenCalledWith(B, C);
+    expect(mocks.runMultiCallReview.mock.calls[1][0]).toEqual(deltaC);
+    expect(atC.readFullDiff).toHaveBeenCalledTimes(1);
+    const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[1];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(options.stamp).toEqual({ revision: C, headSha: C });
+    expect(atC.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
   it("reuses the review's own read on a forced full run", async () => {
     draft();
     const provider = incrementalProvider(generatedBody("Earlier briefing."), {

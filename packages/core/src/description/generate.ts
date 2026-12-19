@@ -29,6 +29,7 @@ import {
 } from "./investigate.js";
 import { MAX_DESCRIPTION_STEPS } from "./budget.js";
 import { renderBriefingBlocks, validateBriefing, type EvidenceLookup } from "./briefing.js";
+import { renderDiagram, type DiagramFormat } from "./diagram.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 import type { CodeGraphIndex } from "../repo/codegraph.js";
 
@@ -102,6 +103,8 @@ export interface FormatDescriptionOptions {
   evidence?: EvidenceLookup;
   /** what the writer did not see in full, for the coverage caveat */
   coverage?: DescriptionCoverage;
+  /** how the platform shows a diagram; defaults to readable text */
+  diagramFormat?: DiagramFormat;
 }
 
 export function formatDescription(
@@ -109,9 +112,15 @@ export function formatDescription(
   originalDescription?: string,
   options?: FormatDescriptionOptions,
 ): string {
+  const evidence = options?.evidence;
+  // with this run's evidence an edge needs code behind it; without it, any cited id
+  const supported = evidence
+    ? (ids: string[]) => ids.some((i) => (evidence.get(i)?.kind ?? "ticket") !== "ticket")
+    : undefined;
   const blocks = renderBriefingBlocks(output, {
-    ...(options?.evidence && { evidence: options.evidence }),
+    ...(evidence && { evidence }),
     ...(options?.coverage && { coverage: options.coverage }),
+    howItWorks: renderDiagram(output.diagram, options?.diagramFormat ?? "text", supported),
   });
   const parts: string[] = [DESCRIPTION_MARKER, ...blocks.map((b) => b.markdown)];
 
@@ -147,6 +156,8 @@ export interface GeneratePRDescriptionOptions {
   maxSteps?: number;
   /** changed files left out by ignore patterns; counted as omitted, never named */
   filteredOut?: number;
+  /** how the platform shows a diagram; defaults to readable text */
+  diagramFormat?: DiagramFormat;
 }
 
 export interface DescriptionInvestigationView {
@@ -425,6 +436,7 @@ export async function generatePRDescription(
       incremental,
       evidence: evidence.map,
       coverage: finalCoverage,
+      diagramFormat: options?.diagramFormat ?? "text",
     }),
     modelUsed: modelName,
     tokenCount,

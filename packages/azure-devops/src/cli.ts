@@ -149,6 +149,8 @@ export function buildPlatform(parsed: ReturnType<typeof parseConfig>): ReviewPla
     incrementalReview,
     renameTitleToConventional: process.env.RUSTY_RENAME_TITLE_TO_CONVENTIONAL === "true",
     generateDescription: process.env.RUSTY_GENERATE_DESCRIPTION === "true",
+    // the text list until mermaid is checked in an azure devops pull request preview
+    descriptionDiagramFormat: "text",
     maxTokens: MAX_TOKENS,
     // the pipeline's shallow checkout is the merge commit; the PR head is fetched with System.AccessToken
     workspacePath: process.env.BUILD_SOURCESDIRECTORY,

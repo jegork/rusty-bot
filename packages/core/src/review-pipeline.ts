@@ -19,6 +19,7 @@ import {
 import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
 import { resolveDescriptionBudget, type DescriptionBudget } from "./description/budget.js";
+import type { DiagramFormat } from "./description/diagram.js";
 import {
   createDescriptionToolFactories,
   descriptionPathGuard,
@@ -341,6 +342,8 @@ export interface ReviewPlatform {
   incrementalReview: boolean;
   renameTitleToConventional: boolean;
   generateDescription: boolean;
+  /** how a generated description shows its diagram; text unless the platform renders mermaid */
+  descriptionDiagramFormat?: DiagramFormat;
   maxTokens: number;
   /** where the CI job checked out the repository, if anywhere */
   workspacePath: string | undefined;
@@ -705,6 +708,7 @@ async function draftDescription(
         tickets,
         maxSteps: job.budget.maxSteps,
         filteredOut: job.filteredOut,
+        diagramFormat: platform.descriptionDiagramFormat ?? "text",
       },
     );
     if (isSignalAborted(signal)) {

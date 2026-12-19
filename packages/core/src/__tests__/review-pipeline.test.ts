@@ -2348,6 +2348,33 @@ describe("runPrReview shared investigation context", () => {
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [undefined, "text"],
+    ["text", "text"],
+    ["mermaid", "mermaid"],
+  ] as const)(
+    "passes the platform's diagram format %s to the writer as %s",
+    async (format, expected) => {
+      mocks.generatePRDescription.mockResolvedValueOnce({
+        markdown: "generated",
+        modelUsed: "m",
+        tokenCount: 1,
+      });
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+
+      await runPrReview(
+        makePlatform(provider, {
+          generateDescription: true,
+          ...(format && { descriptionDiagramFormat: format }),
+        }),
+      );
+
+      expect(mocks.generatePRDescription.mock.calls[0][3].diagramFormat).toBe(expected);
+    },
+  );
+
   it("sizes the budget on every selected patch but never shows ignored files to the writer", async () => {
     mocks.generatePRDescription.mockResolvedValueOnce({
       markdown: "generated",

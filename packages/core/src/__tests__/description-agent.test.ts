@@ -1838,6 +1838,35 @@ describe("description evidence ids", () => {
     );
   });
 
+  it("draws a diagram only from edges backed by code, in the platform's format", async () => {
+    const diagram = {
+      kind: "dependency",
+      nodes: ["Pipeline", "Writer", "Renderer"],
+      edges: [
+        { from: 0, to: 1, label: "calls", evidence: ["H1"] },
+        { from: 1, to: 2, label: "renders with", evidence: ["H2"] },
+      ],
+    };
+    scriptedModel(async () => textResult(answer({ diagram })));
+    const mermaid = await generatePRDescription(standard, META, "", { diagramFormat: "mermaid" });
+    expect(mermaid.markdown).toContain("```mermaid\nflowchart LR\n");
+    scriptedModel(async () => textResult(answer({ diagram })));
+    const text = await generatePRDescription(standard, META, "");
+    expect(text.markdown).toContain("1. Pipeline: calls → Writer");
+
+    const ticketBacked = {
+      ...diagram,
+      edges: [diagram.edges[0], { ...diagram.edges[1], evidence: ["T1"] }],
+    };
+    scriptedModel(async () => textResult(answer({ diagram: ticketBacked })));
+    const dropped = await generatePRDescription(standard, META, "", {
+      tickets: [ticket],
+      diagramFormat: "mermaid",
+    });
+    expect(dropped.markdown).not.toContain("How it works");
+    expect(dropped.markdown).toContain("Reworks the loader.");
+  });
+
   it("gives a failed lookup no id", async () => {
     const { cache } = memoryCache(
       {},

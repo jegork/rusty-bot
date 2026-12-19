@@ -192,6 +192,7 @@ export function buildPlatform(config: GitLabCliConfig): ReviewPlatform {
     incrementalReview: config.incrementalReview,
     renameTitleToConventional: process.env.RUSTY_RENAME_TITLE_TO_CONVENTIONAL === "true",
     generateDescription: process.env.RUSTY_GENERATE_DESCRIPTION === "true",
+    descriptionDiagramFormat: "mermaid",
     maxTokens: MAX_TOKENS,
     workspacePath: process.env.CI_PROJECT_DIR,
     fetchAuthHeader: jobToken

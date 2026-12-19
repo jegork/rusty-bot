@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { GitHubProvider } from "../provider.js";
 import type { Octokit } from "octokit";
-import type { Finding, PriorReviewContext } from "@rusty-bot/core";
+import type { Finding, GitProvider, PriorReviewContext } from "@rusty-bot/core";
 import { encodePriorReviewContext, extractPriorReviewContext } from "@rusty-bot/core";
 
 function createMockOctokit() {
@@ -1069,6 +1069,64 @@ describe("GitHubProvider", () => {
       const patches = await provider.getDiff();
 
       expect(patches).toHaveLength(0);
+    });
+  });
+
+  describe("readDescriptionSnapshot", () => {
+    it("rereads the body and head with the metadata request, without other state", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          number: 42,
+          title: "t",
+          body: "<!-- header -->\r\nBody",
+          user: null,
+          head: { ref: "src", sha: "a".repeat(40) },
+          base: { ref: "main" },
+          html_url: "https://example.com",
+        },
+      });
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "a".repeat(40),
+      });
+      expect(octokit.request).toHaveBeenCalledTimes(1);
+      expect(octokit.request).toHaveBeenCalledWith(
+        "GET /repos/{owner}/{repo}/pulls/{pull_number}",
+        { owner: OWNER, repo: REPO, pull_number: PULL_NUMBER },
+      );
+    });
+
+    it("reads a missing body as empty", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          number: 1,
+          body: null,
+          head: { ref: "s", sha: "0".repeat(40) },
+          base: { ref: "m" },
+        },
+      });
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toMatchObject({ description: "" });
+    });
+  });
+
+  describe("updatePRDescription", () => {
+    it("PATCHes the body exactly as given, with no version check", async () => {
+      octokit.request.mockResolvedValueOnce({ data: {} });
+      const description = "<!-- rusty-bot-description:v2 -->\nBody 😀";
+
+      await provider.updatePRDescription(description);
+
+      expect(octokit.request).toHaveBeenCalledWith(
+        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+        { owner: OWNER, repo: REPO, pull_number: PULL_NUMBER, body: description },
+      );
+    });
+
+    it("leaves the length to the caller: no limit is declared", () => {
+      const asProvider: GitProvider = provider;
+      expect(asProvider.maxDescriptionLength).toBeUndefined();
     });
   });
 

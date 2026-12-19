@@ -421,6 +421,78 @@ describe("GitLabProvider", () => {
     });
   });
 
+  describe("readDescriptionSnapshot", () => {
+    const MR = {
+      iid: 42,
+      title: "t",
+      description: "<!-- header -->\r\nBody",
+      source_branch: "feature",
+      target_branch: "main",
+      sha: "H1",
+      diff_refs: { base_sha: "B1", start_sha: "S1", head_sha: "H1" },
+    };
+    const finding: Finding = {
+      file: "src/a.ts",
+      line: 5,
+      endLine: null,
+      severity: "warning",
+      category: "bugs",
+      message: "be careful",
+      suggestedFix: null,
+    };
+
+    it("returns the raw body and head without moving the captured anchors", async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+      await provider.getPRMetadata();
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse({
+          ...MR,
+          sha: "H2",
+          diff_refs: { base_sha: "B2", start_sha: "S2", head_sha: "H2" },
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "H2",
+      });
+      expect(fetchSpy).toHaveBeenLastCalledWith(MR_BASE, expect.any(Object));
+
+      // the drift check still compares against what getPRMetadata captured
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "H1", targetBranch: "main" }),
+      ).resolves.toBeNull();
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "discussion-1" }));
+      await provider.postInlineComments([finding]);
+      const body = JSON.parse((fetchSpy.mock.calls[3]?.[1] as { body: string }).body) as {
+        position: Record<string, unknown>;
+      };
+      expect(body.position).toMatchObject({ base_sha: "B1", start_sha: "S1", head_sha: "H1" });
+    });
+
+    it("reads a missing body as empty and a missing head as unknown", async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ ...MR, description: null, sha: null }));
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "",
+        headSha: null,
+      });
+    });
+
+    it("writes the description exactly as given, so its checksum still verifies", async () => {
+      const description = "<!-- rusty-bot-description:v2 -->\nBody 😀";
+      fetchSpy.mockResolvedValueOnce(jsonResponse({}));
+
+      await provider.updatePRDescription(description);
+
+      const [url, init] = fetchSpy.mock.calls[0] as [string, { method: string; body: string }];
+      expect(url).toBe(MR_BASE);
+      expect(init.method).toBe("PUT");
+      expect((JSON.parse(init.body) as { description: string }).description).toBe(description);
+    });
+  });
+
   describe("metadata, diff and revision check lifecycle", () => {
     const COMPLETE = { base_sha: "B1", start_sha: "S1", head_sha: "H1" };
     const PARTIAL = { base_sha: "B1", start_sha: null, head_sha: "H1" };

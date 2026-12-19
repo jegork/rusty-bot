@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { AzureDevOpsProvider, identitiesBaseUrl, truncatePRDescription } from "../provider.js";
 import type { Finding } from "@rusty-bot/core";
+import { classifyDescription, renderDescription } from "@rusty-bot/core";
 
 const ORG_URL = "https://dev.azure.com/test-org";
 const PROJECT = "test-project";
@@ -1150,6 +1151,64 @@ describe("AzureDevOpsProvider", () => {
       expect(itemUrls().some((u) => u.includes("version=main"))).toBe(false);
     });
 
+    it("keeps inline anchors while a second read of the same iteration is in flight", async () => {
+      const target = "    const value = compute();";
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      const typedFetch = fetchSpy as Mock<(url: string, init?: RequestInit) => Promise<Response>>;
+      typedFetch.mockImplementation(async (url, init) => {
+        if (init?.method === "POST") return mockFetchResponse({});
+        if (/\/iterations\/\d+\/changes/.test(url)) {
+          return mockFetchResponse({
+            changeEntries: [
+              { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
+            ],
+          });
+        }
+        if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+        if (url.includes("/items?")) {
+          if (url.includes("base")) return mockFileContentResponse("a\nb\nc\n");
+          // the second read's new side waits, as a slow whole-PR baseline would
+          if (++reads > 1) await held;
+          return mockFileContentResponse(["a", "b", target, "d"].join("\n"));
+        }
+        return mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        });
+      });
+      const finding: Finding = {
+        file: "src/a.ts",
+        line: 3,
+        endLine: null,
+        severity: "warning",
+        category: "bugs",
+        message: "m",
+        suggestedFix: "    const value = computeSafely();",
+      };
+      const anchor = () => {
+        const post = fetchSpy.mock.calls.filter(
+          (c) => (c[1] as RequestInit | undefined)?.method === "POST",
+        );
+        return JSON.parse((post.at(-1)![1] as { body: string }).body).threadContext.rightFileEnd;
+      };
+
+      await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      const second = provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      await provider.postInlineComments([finding]);
+      expect(anchor()).toEqual({ line: 3, offset: target.length });
+
+      release();
+      await second;
+      await provider.postInlineComments([finding]);
+      expect(anchor()).toEqual({ line: 3, offset: target.length });
+    });
+
     it("keeps the branch read when no head sha was ever available", async () => {
       routeFetch([{ id: 1, commonRefCommit: { commitId: "base1" } }]);
 
@@ -1393,6 +1452,97 @@ describe("AzureDevOpsProvider", () => {
       const oldContentUrl = decodeURIComponent(fetchSpy.mock.calls[4][0] as string);
       expect(oldContentUrl).toContain("src/original.ts");
       expect(oldContentUrl).not.toContain("src/renamed.ts");
+    });
+  });
+
+  describe("readDescriptionSnapshot", () => {
+    it("rereads the raw body and the last merge source commit", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          description: "<!-- header -->\r\nBody",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+          lastMergeSourceCommit: { commitId: "c".repeat(40) },
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "c".repeat(40),
+      });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        `${BASE_URL}/pullRequests/${PULL_REQUEST_ID}?${API_VERSION}`,
+        expect.anything(),
+      );
+    });
+
+    it("reads a missing body as empty and a missing commit as unknown", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "",
+        headSha: null,
+      });
+    });
+  });
+
+  describe("generated descriptions at the 4000-char limit", () => {
+    const stamp = { revision: "12", headSha: "c".repeat(40) };
+    const output = (summary: string) => ({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: ["Run the migration twice and compare the schema."],
+      breakingChanges: Array.from({ length: 12 }, (_, i) => `Change ${i} 😀 `.padEnd(280, "x")),
+      migrationNotes: null,
+      diagram: null,
+    });
+
+    it("declares the limit generated descriptions are fitted to", () => {
+      expect(provider.maxDescriptionLength).toBe(4000);
+    });
+
+    it.each([3999, 4000, 4001])(
+      "posts a fitted %i-character draft verbatim, so its checksum still verifies",
+      async (total) => {
+        const base = renderDescription(output("s"), { stamp }).markdown.length;
+        const summary = "s".repeat(total - base + 1);
+        expect(renderDescription(output(summary), { stamp }).markdown).toHaveLength(total);
+        const fitted = renderDescription(output(summary), {
+          stamp,
+          maxLength: provider.maxDescriptionLength,
+        }).markdown;
+        fetchSpy.mockResolvedValueOnce(mockFetchResponse({}));
+
+        await provider.updatePRDescription(fitted);
+
+        const posted = JSON.parse(fetchSpy.mock.calls[0][1].body).description as string;
+        expect(posted).toBe(fitted);
+        expect(posted.length).toBeLessThanOrEqual(4000);
+        expect(posted).not.toContain("…(truncated)");
+        expect(classifyDescription(posted)).toMatchObject({
+          kind: "unchanged-generated",
+          partial: total > 4000,
+        });
+      },
+    );
+
+    it("leaves a body the guard truncated protected, never regenerated", () => {
+      const long = renderDescription(output("s".repeat(600)), { stamp }).markdown;
+      expect(long.length).toBeGreaterThan(4000);
+      expect(classifyDescription(truncatePRDescription(long)).kind).toBe("protected");
     });
   });
 

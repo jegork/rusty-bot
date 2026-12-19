@@ -61,6 +61,10 @@ function snapshotDiffRefs(
   };
 }
 
+function descriptionOf(data: { description?: string | null }): string {
+  return data.description ?? "";
+}
+
 function sameDiffRefs(a: DiffRefsSnapshot, b: DiffRefsSnapshot): boolean {
   return a.base_sha === b.base_sha && a.start_sha === b.start_sha && a.head_sha === b.head_sha;
 }
@@ -223,13 +227,22 @@ export class GitLabProvider implements GitProvider {
     return {
       id: String(data.iid),
       title: data.title,
-      description: data.description ?? "",
+      description: descriptionOf(data),
       author: data.author?.username ?? data.author?.name ?? "",
       sourceBranch: data.source_branch,
       targetBranch: data.target_branch,
       url: data.web_url ?? "",
       ...(data.sha ? { headSha: data.sha } : {}),
     };
+  }
+
+  /**
+   * rereads the MR body and head without touching cachedDiffRefs or metadataDiffRefs, so inline
+   * anchors and the drift check keep what getPRMetadata captured
+   */
+  async readDescriptionSnapshot(): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.request(this.mrBase, GitLabMergeRequestSchema);
+    return { description: descriptionOf(data), headSha: data.sha ?? null };
   }
 
   /**

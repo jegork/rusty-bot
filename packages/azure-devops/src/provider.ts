@@ -159,6 +159,8 @@ export class AzureDevOpsProvider implements GitProvider {
   // source-branch file contents indexed by path; populated by getDiff and used
   // by postInlineComments to compute exact line-end offsets for suggestion anchors
   private readonly fileLineCache = new Map<string, string[]>();
+  /** generated descriptions are fitted to this before the write; truncation stays as a guard */
+  readonly maxDescriptionLength = ADO_MAX_PR_DESCRIPTION_LENGTH;
 
   constructor(config: AzureDevOpsProviderConfig) {
     this.orgUrl = config.orgUrl.replace(/\/$/, "");
@@ -412,7 +414,9 @@ export class AzureDevOpsProvider implements GitProvider {
    * tip is only the old side of a plain, uncaptured getDiff.
    */
   async getDiffAtIteration(pin: { iterationId?: string; headSha?: string }): Promise<FilePatch[]> {
-    this.fileLineCache.clear();
+    // merged in only once the read completes, so a second read of the same iteration (the
+    // description's whole-PR baseline) never empties anchors an inline comment is using
+    const readLines = new Map<string, string[]>();
 
     const pr = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}?${API_VERSION}`,
@@ -487,7 +491,7 @@ export class AzureDevOpsProvider implements GitProvider {
         if (newContent !== null) {
           // split on both lf and crlf so windows line endings don't leak a trailing \r
           // into cached line contents — that would inflate the offset passed to ado
-          this.fileLineCache.set(filePath, newContent.split(/\r?\n/));
+          readLines.set(filePath, newContent.split(/\r?\n/));
           const patch = buildPatchFromContent(filePath, oldContent, newContent);
           if (patch.hunks.length > 0) {
             patches.push(patch);
@@ -507,14 +511,19 @@ export class AzureDevOpsProvider implements GitProvider {
       });
     }
 
+    for (const [path, lines] of readLines) this.fileLineCache.set(path, lines);
     return patches;
   }
 
-  async getPRMetadata(): Promise<PRMetadata> {
-    const data = await this.request(
+  private readPullRequest() {
+    return this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}?${API_VERSION}`,
       AdoPullRequestSchema,
     );
+  }
+
+  async getPRMetadata(): Promise<PRMetadata> {
+    const data = await this.readPullRequest();
 
     return {
       id: String(data.pullRequestId),
@@ -527,6 +536,15 @@ export class AzureDevOpsProvider implements GitProvider {
       ...(data.lastMergeSourceCommit?.commitId
         ? { headSha: data.lastMergeSourceCommit.commitId }
         : {}),
+    };
+  }
+
+  /** the same read and decoding as getPRMetadata; the head is the last merge source commit */
+  async readDescriptionSnapshot(): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.readPullRequest();
+    return {
+      description: data.description ?? "",
+      headSha: data.lastMergeSourceCommit?.commitId ?? null,
     };
   }
 

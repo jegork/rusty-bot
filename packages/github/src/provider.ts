@@ -449,13 +449,17 @@ export class GitHubProvider implements GitProvider {
     return null;
   }
 
-  async getPRMetadata(): Promise<PRMetadata> {
+  private async readPullRequest() {
     const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
       pull_number: this.pullNumber,
     });
+    return data;
+  }
 
+  async getPRMetadata(): Promise<PRMetadata> {
+    const data = await this.readPullRequest();
     return {
       id: String(data.number),
       title: data.title,
@@ -467,6 +471,12 @@ export class GitHubProvider implements GitProvider {
       url: data.html_url,
       headSha: data.head.sha,
     };
+  }
+
+  /** the same read as getPRMetadata, decoded the same way; the pull endpoint has no side effects */
+  async readDescriptionSnapshot(): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.readPullRequest();
+    return { description: data.body ?? "", headSha: data.head.sha };
   }
 
   async getFileContent(path: string, ref: string): Promise<string | null> {

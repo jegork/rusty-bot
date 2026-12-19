@@ -15,7 +15,7 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 1. Rusty Bot snapshots the original PR metadata at the start of the run
 2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
-3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten of the PR's own commits
+3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown
 4. For larger changes the agent may investigate before writing, read-only and on a budget picked from the diff (see below). Trivial changes, and models that reject tools, keep a single call
 5. The description is updated on the PR via the platform API independently of review publication (after any title update)
 6. The review and description-based ticket extraction use only author-written text — generated descriptions (including marked bot bodies on subsequent runs, even when generation is disabled) are excluded from review prompts and description parsing, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
@@ -24,19 +24,19 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 The first matching rule sets how many model rounds the writer gets and one deadline that covers waiting for a model slot, reading evidence, and every round. A model round can make several lookups at once.
 
-| Change | Rounds | Deadline |
-|--------|--------|----------|
-| touches a migration path, or more than 30 files | 12 | 180s |
-| more than 10 files, or files in more than one top-level directory | 10 | 120s |
-| one file with at most 5 changed lines | 1 (no tools) | 15s |
-| at most 3 files and 60 changed lines | 3 | 30s |
-| anything else | 6 | 60s |
+| Change                                                            | Rounds       | Deadline |
+| ----------------------------------------------------------------- | ------------ | -------- |
+| touches a migration path, or more than 30 files                   | 12           | 180s     |
+| more than 10 files, or files in more than one top-level directory | 10           | 120s     |
+| one file with at most 5 changed lines                             | 1 (no tools) | 15s      |
+| at most 3 files and 60 changed lines                              | 3            | 30s      |
+| anything else                                                     | 6            | 60s      |
 
-`RUSTY_DESCRIPTION_MAX_STEPS` (a whole number from `1` to `12`) can only lower the round count; `1` turns the tools off. Other values are ignored. The last round offers no tools, so the writer has to finish with a description there. The writer can search code, read files, look up symbols in an already-built CodeGraph index (it never starts indexing), and search target-branch history; file reads and graph lookups are offered only when they come from the PR head commit itself. Across the whole run it may make at most 12 lookups, 3 at a time, returning at most 48,000 characters in total; lookups past those limits are refused without running.
+`RUSTY_DESCRIPTION_MAX_STEPS` (a whole number from `1` to `12`) can only lower the round count; `1` turns the tools off. Other values are ignored. The last round offers no tools, so the writer has to finish with a description there. The writer can search code, read files, look up symbols in an already-built CodeGraph index (it never starts indexing), and search target-branch history; file reads and graph lookups are offered only when they come from the PR head commit itself. Across the whole run it may make at most 12 lookups, 3 at a time, and everything handed back to it, notices and refusals included, adds up to at most 48,000 characters; lookups past those limits are refused without running.
 
 ## Limitations
 
-With a hosted-platform search (no checkout), `searchCode` sees the default branch, not the PR head, so code the PR adds will not be found. A model that ignores the tool-free last round, a malformed answer, or the deadline leaves the description unchanged. A model that rejects tools outright gets one retry without them, inside the same deadline.
+With a hosted-platform search (no checkout), `searchCode` sees the default branch, not the PR head, so code the PR adds will not be found; GitHub results from any other repository are dropped. Until the review is done, hosted searches only answer from what the review already searched, so the writer never spends search quota the review needs; anything else is reported as unavailable. A checkout that is only the merge commit is not searched at all. The commit subjects come from the checkout's copy of the target branch, which can lag, so they may include commits already merged. An answer that does not finish on its own (a pending tool call, or output cut off by length), a malformed answer, or the deadline leaves the description unchanged. A model that rejects tools outright gets one retry without them, inside the same deadline.
 
 ## Safety
 

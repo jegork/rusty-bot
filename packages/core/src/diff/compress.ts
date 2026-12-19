@@ -4,15 +4,13 @@ export function countTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-/** a printed line and the hunk it belongs to; -1 for the file heading */
-interface FormattedLine {
-  text: string;
-  hunk: number;
-  kind: "heading" | "marker" | "content";
-}
+type LineKind = "heading" | "marker" | "content";
+type LineSink = (text: string, hunk: number, kind: LineKind) => void;
 
-function formatLines(patch: FilePatch, label?: HunkLabel): FormattedLine[] {
-  const out: FormattedLine[] = [{ text: `## ${patch.path}`, hunk: -1, kind: "heading" }];
+// one formatter for both views: ordinary calls collect only the strings, labelled calls also
+// learn which hunk each printed line belongs to
+function formatPatch(patch: FilePatch, sink: LineSink, label?: HunkLabel): void {
+  sink(`## ${patch.path}`, -1, "heading");
 
   patch.hunks.forEach((hunk, index) => {
     const lines = hunk.content.split("\n");
@@ -53,19 +51,13 @@ function formatLines(patch: FilePatch, label?: HunkLabel): FormattedLine[] {
     let first = true;
     const block = (marker: string, body: string[]) => {
       if (body.length === 0) return;
-      out.push({
-        text: first && tag ? `${marker} [${tag}]` : marker,
-        hunk: index,
-        kind: "marker",
-      });
+      sink(first && tag ? `${marker} [${tag}]` : marker, index, "marker");
       first = false;
-      for (const text of body) out.push({ text, hunk: index, kind: "content" });
+      for (const text of body) sink(text, index, "content");
     };
     block("__new hunk__", newSideLines);
     block("__old hunk__", oldRemovedLines);
   });
-
-  return out;
 }
 
 /** a label for a hunk's first marker, such as an evidence id; undefined leaves it bare */
@@ -112,6 +104,19 @@ export function compressDiffLabelled(
   return compress(patches, maxTokens, label);
 }
 
+// a file after the first is joined with a blank line, which costs at most this much
+const SEPARATOR_TOKENS = countTokens("\n\n");
+
+interface Formatted {
+  patch: FilePatch;
+  text: string;
+  tokens: number;
+  /** labelled view only: the printed lines with their hunk and kind */
+  lines?: { texts: string[]; hunks: number[]; kinds: LineKind[] };
+  /** how many printed lines are shown: all of them, a prefix, or none */
+  shown?: number;
+}
+
 function compress(
   patches: FilePatch[],
   maxTokens: number,
@@ -121,20 +126,27 @@ function compress(
     return { compressed: "", skippedFiles: [], clippedPaths: [], usedTokens: 0, emittedHunks: [] };
   }
 
-  const formatted = patches.map((p) => {
-    const lines = formatLines(p, label);
-    return {
-      patch: p,
-      lines,
-      text: lines.map((l) => l.text).join("\n"),
-      tokens: 0,
-      emitted: undefined as FormattedLine[] | undefined,
-    };
+  const formatted: Formatted[] = patches.map((patch) => {
+    if (!label) {
+      const texts: string[] = [];
+      formatPatch(patch, (t) => texts.push(t));
+      const text = texts.join("\n");
+      return { patch, text, tokens: countTokens(text) };
+    }
+    const lines = { texts: [] as string[], hunks: [] as number[], kinds: [] as LineKind[] };
+    formatPatch(
+      patch,
+      (t, h, k) => {
+        lines.texts.push(t);
+        lines.hunks.push(h);
+        lines.kinds.push(k);
+      },
+      label,
+    );
+    const text = lines.texts.join("\n");
+    // a labelled diff charges the blank line that joins it to the next file
+    return { patch, text, tokens: countTokens(text) + SEPARATOR_TOKENS, lines };
   });
-
-  for (const f of formatted) {
-    f.tokens = countTokens(f.text);
-  }
 
   // selection favors the largest files, but emission keeps the caller's order so
   // per-pass shuffles survive into the rendered diff
@@ -146,22 +158,30 @@ function compress(
 
   for (const f of bySize) {
     if (f.tokens <= remaining) {
-      f.emitted = f.lines;
+      f.shown = Infinity;
       remaining -= f.tokens;
     } else if (remaining > 0) {
-      // try to include partial hunks
-      const clipped: FormattedLine[] = [];
-      let usedTokens = 0;
+      // try to include partial hunks; the plain view splits the printed text exactly as it always
+      // has, so a path containing a newline is clipped line by line as before
+      const pieces = f.lines ? f.lines.texts : f.text.split("\n");
+      const costs: number[] = [];
+      let usedTokens = f.lines ? SEPARATOR_TOKENS : 0;
 
-      for (const line of f.lines) {
-        const lineTokens = countTokens(line.text + "\n");
+      for (const piece of pieces) {
+        const lineTokens = countTokens(piece + "\n");
         if (usedTokens + lineTokens > remaining) break;
-        clipped.push(line);
+        costs.push(lineTokens);
         usedTokens += lineTokens;
       }
+      // a labelled marker is printed only together with a line of its hunk
+      if (f.lines) {
+        while (costs.length > 0 && f.lines.kinds[costs.length - 1] === "marker") {
+          usedTokens -= costs.pop() ?? 0;
+        }
+      }
 
-      if (clipped.length > 1) {
-        f.emitted = clipped;
+      if (costs.length > 1) {
+        f.shown = costs.length;
         remaining -= usedTokens;
         clippedPaths.push(f.patch.path);
       } else {
@@ -172,13 +192,28 @@ function compress(
     }
   }
 
-  const included = formatted.flatMap((f) =>
-    f.emitted === undefined ? [] : [f.emitted.map((l) => l.text).join("\n")],
-  );
-  const emittedHunks = formatted.flatMap((f) => {
-    const shown = new Set((f.emitted ?? []).filter((l) => l.kind === "content").map((l) => l.hunk));
-    return [...shown].sort((a, b) => a - b).map((hunkIndex) => ({ patch: f.patch, hunkIndex }));
-  });
+  const included: string[] = [];
+  const emittedHunks: EmittedHunk[] = [];
+  for (const f of formatted) {
+    if (f.shown === undefined) continue;
+    if (f.shown === Infinity) {
+      included.push(f.text);
+    } else {
+      const pieces = f.lines ? f.lines.texts : f.text.split("\n");
+      included.push(pieces.slice(0, f.shown).join("\n"));
+    }
+    if (!f.lines) continue;
+    // lines come in hunk order, so the shown hunks are found in one pass without sorting
+    const end = Math.min(f.shown, f.lines.texts.length);
+    let last = -1;
+    for (let i = 0; i < end; i++) {
+      const hunk = f.lines.hunks[i];
+      if (f.lines.kinds[i] === "content" && hunk !== last) {
+        emittedHunks.push({ patch: f.patch, hunkIndex: hunk });
+        last = hunk;
+      }
+    }
+  }
 
   return {
     compressed: included.join("\n\n"),

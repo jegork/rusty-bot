@@ -312,21 +312,74 @@ describe("compressDiffLabelled", () => {
     }
   });
 
-  it("gives no hunk to a cut that ends on its heading or marker", () => {
+  it("never prints a labelled marker whose first line does not fit", () => {
     const two = hunks("src/two.ts", [
       [1, 0, 1, 4, "+one\n+two\n+three\n+four"],
       [50, 0, 50, 2, "+late\n+later"],
     ]);
-    const endsAtMarker = Array.from({ length: 40 }, (_, b) =>
-      compressDiffLabelled([two], b + 1, label),
-    ).find((r) => r.compressed.endsWith("__new hunk__ [H2]"));
-    expect(endsAtMarker).toBeDefined();
-    expect(endsAtMarker?.emittedHunks.map((h) => h.hunkIndex)).toEqual([0]);
+    let sawFirstOnly = false;
+    for (let budget = 1; budget <= 40; budget++) {
+      const result = compressDiffLabelled([two], budget, label);
+      const last = result.compressed.split("\n").at(-1) ?? "";
+      expect(last.startsWith("__")).toBe(false);
+      expect(last.startsWith("## ")).toBe(false);
+      if (result.compressed.includes("[H1]") && !result.compressed.includes("[H2]")) {
+        expect(result.emittedHunks.map((h) => h.hunkIndex)).toEqual([0]);
+        sawFirstOnly = true;
+      }
+      if (!result.compressed.includes("[H1]")) expect(result.emittedHunks).toEqual([]);
+    }
+    expect(sawFirstOnly).toBe(true);
+  });
 
-    const headingOnly = Array.from({ length: 40 }, (_, b) =>
-      compressDiffLabelled([two], b + 1, label),
-    ).find((r) => r.compressed.endsWith("__new hunk__ [H1]"));
-    expect(headingOnly?.emittedHunks).toEqual([]);
+  it("charges the separators between files", () => {
+    const a = hunks("a", [[1, 0, 1, 1, "+ab"]]);
+    const b = hunks("b", [[1, 0, 1, 1, "+ab"]]);
+    const result = compressDiffLabelled([a, b], 14, label);
+    expect(countTokens(result.compressed)).toBeLessThanOrEqual(14);
+    expect(result.usedTokens).toBeLessThanOrEqual(14);
+  });
+
+  it("fits exactly at the budget it needs and cuts earlier below it", () => {
+    const files = ["a", "b", "c"].map((p) => hunks(p, [[1, 0, 1, 2, `+${p}1\n+${p}2`]]));
+    const full = compressDiffLabelled(files, 10_000, label);
+    const exact = Array.from({ length: 200 }, (_, b) => b + 1).find(
+      (b) => compressDiffLabelled(files, b, label).compressed === full.compressed,
+    );
+    expect(exact).toBeDefined();
+    const at = compressDiffLabelled(files, exact ?? 0, label);
+    expect(countTokens(at.compressed)).toBeLessThanOrEqual(exact ?? 0);
+    expect(at.emittedHunks).toHaveLength(3);
+    for (let b = 1; b < (exact ?? 0); b++) {
+      const cut = compressDiffLabelled(files, b, label);
+      expect(cut.compressed).not.toBe(full.compressed);
+      expect(countTokens(cut.compressed)).toBeLessThanOrEqual(b);
+      // every id printed belongs to a hunk with at least one shown line
+      const printed = cut.compressed.match(/\[H\d+\]/g) ?? [];
+      expect(printed).toHaveLength(cut.emittedHunks.length);
+    }
+  });
+
+  it("keeps legacy clipping of a newline-containing path line by line", () => {
+    const odd = hunks("odd\nname.ts", [
+      [1, 0, 1, 8, Array.from({ length: 8 }, (_, i) => `+line ${i}`).join("\n")],
+    ]);
+    const lines = compressDiffDetailed([odd], Infinity).compressed.split("\n");
+    expect(lines.slice(0, 2)).toEqual(["## odd", "name.ts"]);
+    for (let budget = 1; budget <= 30; budget++) {
+      // the rule before labels existed: the longest prefix of lines whose per-line cost fits
+      const kept: string[] = [];
+      let used = 0;
+      for (const line of lines) {
+        const cost = countTokens(line + "\n");
+        if (used + cost > budget) break;
+        kept.push(line);
+        used += cost;
+      }
+      const full = countTokens(lines.join("\n")) <= budget;
+      const expected = full ? lines.join("\n") : kept.length > 1 ? kept.join("\n") : "";
+      expect(compressDiffDetailed([odd], budget).compressed).toBe(expected);
+    }
   });
 
   it("follows the patch, not the text, for a path containing a newline", () => {

@@ -75,6 +75,13 @@ export function parseConfig(): {
   };
 }
 
+// stops a run whose diff would be read at an iteration it never captured and cannot recheck
+function unpinnable(): Error {
+  return new Error(
+    "there is no iteration to pin the diff to; stopping instead of reading an unchecked revision",
+  );
+}
+
 export function iterationIncremental(provider: AzureDevOpsProvider): IncrementalStrategy {
   return {
     async readState(_metadata, enabled) {
@@ -86,21 +93,60 @@ export function iterationIncremental(provider: AzureDevOpsProvider): Incremental
           return { lastReviewed: null, current: null };
         }
       }
-      try {
-        const [lastReviewed, current] = await Promise.all([
-          provider.getLastReviewedIteration(),
-          provider.getLatestIterationId(),
-        ]);
-        return { lastReviewed, current };
-      } catch (err) {
-        log.warn({ err }, "failed to read iteration state, falling back to full review");
+      // the latest iteration is read on its own: a failed marker lookup only costs the delta
+      const [marker, latest] = await Promise.allSettled([
+        provider.getLastReviewedIteration(),
+        provider.getLatestIterationId(),
+      ]);
+      if (latest.status === "rejected") {
+        log.warn(
+          { err: latest.reason },
+          "failed to read iteration state, falling back to full review",
+        );
         return { lastReviewed: null, current: null };
       }
+      if (marker.status === "rejected") {
+        log.warn(
+          { err: marker.reason },
+          "failed to read the last reviewed iteration, falling back to a full review of the latest",
+        );
+      }
+      return {
+        lastReviewed: marker.status === "fulfilled" ? marker.value : null,
+        current: latest.value,
+      };
     },
-    getDiffSince: (lastReviewed) => provider.getDiffSinceIteration(lastReviewed),
+    // the delta stops at the iteration captured with the marker, which must be the captured head;
+    // without one the adapter would pick the latest itself, which nothing would then recheck
+    async getDiffSince(lastReviewed, current, metadata) {
+      if (!current) throw unpinnable();
+      return provider.getDiffSinceIteration(lastReviewed, current, metadata.headSha);
+    },
     marker: (current) => ({ lastReviewedIteration: current }),
     targetMergedSince: (lastReviewed, current) =>
       provider.targetMergedSinceIteration(lastReviewed, current),
+    // without a captured iteration the latest one is pinned first, so it is the one rechecked
+    async getFullDiff(current, metadata) {
+      const revision = current ?? (await provider.getLatestIterationId());
+      if (!revision) throw unpinnable();
+      const patches = await provider.getDiffAtIteration({
+        iterationId: revision,
+        ...(metadata.headSha && { headSha: metadata.headSha }),
+      });
+      return { patches, revision };
+    },
+    isStillCurrent: async (current, signal) =>
+      (await provider.getLatestIterationId(signal)) === current,
+    // the description writer's own read: pinned like getFullDiff, but it leaves inline anchors alone
+    async readWriterBaseline(current, metadata, signal) {
+      const patches = await provider.getDiffAtIteration({
+        iterationId: current,
+        ...(metadata.headSha && { headSha: metadata.headSha }),
+        recordAnchors: false,
+        signal,
+      });
+      return { patches, revision: current };
+    },
   };
 }
 
@@ -114,6 +160,8 @@ export function buildPlatform(parsed: ReturnType<typeof parseConfig>): ReviewPla
     incrementalReview,
     renameTitleToConventional: process.env.RUSTY_RENAME_TITLE_TO_CONVENTIONAL === "true",
     generateDescription: process.env.RUSTY_GENERATE_DESCRIPTION === "true",
+    // the text list until mermaid is checked in an azure devops pull request preview
+    descriptionDiagramFormat: "text",
     maxTokens: MAX_TOKENS,
     // the pipeline's shallow checkout is the merge commit; the PR head is fetched with System.AccessToken
     workspacePath: process.env.BUILD_SOURCESDIRECTORY,

@@ -13,6 +13,7 @@ import {
   encodePriorReviewContext,
   extractPriorReviewContext,
   formatInlineComment,
+  markDiffIncomplete,
   SearchUnavailableError,
 } from "@rusty-bot/core";
 import { structuredPatch } from "diff";
@@ -47,6 +48,56 @@ function buildStandaloneMarker(tag: string): string {
 
 function buildLastIterationMarker(iterationId: string): string {
   return `<!-- rusty-bot:last-iteration:${iterationId} -->`;
+}
+
+/** an iteration whose source commit is not the head the run captured; never a fallback case */
+class IterationHeadMismatchError extends Error {
+  constructor(iterationId: number, sourceCommit: string | undefined, headSha: string) {
+    super(
+      sourceCommit
+        ? `iteration ${iterationId} is at ${sourceCommit} rather than the captured head ${headSha}`
+        : `iteration ${iterationId} has no source commit to match the captured head ${headSha}`,
+    );
+    this.name = "IterationHeadMismatchError";
+  }
+}
+
+function assertIterationAtHead(
+  iteration: { id: number; sourceRefCommit?: { commitId: string } | null },
+  headSha: string | undefined,
+): void {
+  const sourceCommit = iteration.sourceRefCommit?.commitId;
+  if (headSha && sourceCommit !== headSha) {
+    throw new IterationHeadMismatchError(iteration.id, sourceCommit, headSha);
+  }
+}
+
+/** a side the change has but the read did not get, so the patch shows less than changed */
+function contentMissing(
+  isAdd: boolean,
+  newContent: string | null,
+  oldContent: string | null,
+): boolean {
+  return newContent === null || (!isAdd && oldContent === null);
+}
+
+function hasContinuation(changes: { nextSkip?: number; nextTop?: number }): boolean {
+  return (changes.nextSkip ?? 0) > 0 || (changes.nextTop ?? 0) > 0;
+}
+
+// a complete listing of plain additions reads no old side, so it can do without a merge base
+function isAdditionsOnly(changes: z.infer<typeof AdoChangesSchema>): boolean {
+  if (hasContinuation(changes)) return false;
+  return changes.changeEntries.every((entry) => {
+    if (!entry.item?.path || entry.item.gitObjectType === "tree") return true;
+    const type = entry.changeType;
+    return (
+      type.includes("add") &&
+      !type.includes("rename") &&
+      !type.includes("delete") &&
+      !type.includes("sourceRename")
+    );
+  });
 }
 
 export function truncatePRDescription(
@@ -137,6 +188,8 @@ export class AzureDevOpsProvider implements GitProvider {
   // source-branch file contents indexed by path; populated by getDiff and used
   // by postInlineComments to compute exact line-end offsets for suggestion anchors
   private readonly fileLineCache = new Map<string, string[]>();
+  /** generated descriptions are fitted to this before the write; truncation stays as a guard */
+  readonly maxDescriptionLength = ADO_MAX_PR_DESCRIPTION_LENGTH;
 
   constructor(config: AzureDevOpsProviderConfig) {
     this.orgUrl = config.orgUrl.replace(/\/$/, "");
@@ -174,7 +227,11 @@ export class AzureDevOpsProvider implements GitProvider {
     return response;
   }
 
-  private async getFileContentByVersion(path: string, version: string): Promise<string | null> {
+  private async getFileContentByVersion(
+    path: string,
+    version: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     try {
       const url =
         `${this.baseUrl}/items?` +
@@ -187,6 +244,7 @@ export class AzureDevOpsProvider implements GitProvider {
           Authorization: `Bearer ${this.accessToken}`,
           Accept: "application/octet-stream",
         },
+        ...(signal && { signal }),
       });
       if (!response.ok) return null;
       return await response.text();
@@ -195,7 +253,11 @@ export class AzureDevOpsProvider implements GitProvider {
     }
   }
 
-  private async getFileContentByCommit(path: string, commitId: string): Promise<string | null> {
+  private async getFileContentByCommit(
+    path: string,
+    commitId: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
     try {
       const url =
         `${this.baseUrl}/items?` +
@@ -208,6 +270,7 @@ export class AzureDevOpsProvider implements GitProvider {
           Authorization: `Bearer ${this.accessToken}`,
           Accept: "application/octet-stream",
         },
+        ...(signal && { signal }),
       });
       if (!response.ok) return null;
       return await response.text();
@@ -226,10 +289,11 @@ export class AzureDevOpsProvider implements GitProvider {
     return schema.parse(json);
   }
 
-  async getLatestIterationId(): Promise<string | null> {
+  async getLatestIterationId(signal?: AbortSignal): Promise<string | null> {
     const iterations = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}/iterations?${API_VERSION}`,
       AdoIterationsSchema,
+      signal ? { signal } : undefined,
     );
     if (iterations.value.length === 0) return null;
     const last = iterations.value[iterations.value.length - 1];
@@ -292,7 +356,16 @@ export class AzureDevOpsProvider implements GitProvider {
     return before && after ? before !== after : null;
   }
 
-  async getDiffSinceIteration(sinceIterationId: string): Promise<FilePatch[] | null> {
+  /**
+   * the delta up to `currentIterationId` when given (the one captured with the marker), else the
+   * latest. with a captured `headSha` that iteration must be at it: a mismatch throws instead of
+   * returning null, so the caller cannot fall back to reading some other revision
+   */
+  async getDiffSinceIteration(
+    sinceIterationId: string,
+    currentIterationId?: string,
+    headSha?: string,
+  ): Promise<FilePatch[] | null> {
     const sinceId = parseInt(sinceIterationId, 10);
     if (Number.isNaN(sinceId)) return null;
 
@@ -304,9 +377,12 @@ export class AzureDevOpsProvider implements GitProvider {
       if (iterations.value.length === 0) return null;
 
       const sinceIteration = iterations.value.find((it) => it.id === sinceId);
-      const latestIteration = iterations.value[iterations.value.length - 1];
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard against schema changes
+      const latestIteration =
+        currentIterationId === undefined
+          ? iterations.value[iterations.value.length - 1]
+          : iterations.value.find((it) => String(it.id) === currentIterationId);
       if (!sinceIteration || !latestIteration) return null;
+      assertIterationAtHead(latestIteration, headSha);
       if (sinceIteration.id === latestIteration.id) return [];
 
       const sinceCommitId = sinceIteration.sourceRefCommit?.commitId;
@@ -319,6 +395,7 @@ export class AzureDevOpsProvider implements GitProvider {
       );
 
       const patches: FilePatch[] = [];
+      let incomplete = hasContinuation(changes);
 
       for (const entry of changes.changeEntries) {
         if (!entry.item?.path) continue;
@@ -328,6 +405,7 @@ export class AzureDevOpsProvider implements GitProvider {
 
         const isDelete = entry.changeType.includes("delete");
         const isSourceRename = entry.changeType.includes("sourceRename");
+        if (isDelete) incomplete = true;
         if (isDelete || isSourceRename) continue;
 
         const isAdd = entry.changeType.includes("add");
@@ -339,6 +417,7 @@ export class AzureDevOpsProvider implements GitProvider {
           this.getFileContentByCommit(filePath, latestCommitId),
           isAdd ? Promise.resolve(null) : this.getFileContentByCommit(oldPath, sinceCommitId),
         ]);
+        if (contentMissing(isAdd, newContent, oldContent)) incomplete = true;
 
         if (newContent !== null) {
           this.fileLineCache.set(filePath, newContent.split(/\r?\n/));
@@ -358,18 +437,41 @@ export class AzureDevOpsProvider implements GitProvider {
         });
       }
 
-      return patches;
-    } catch {
+      return incomplete ? markDiffIncomplete(patches) : patches;
+    } catch (err) {
+      if (err instanceof IterationHeadMismatchError) throw err;
       return null;
     }
   }
 
   async getDiff(): Promise<FilePatch[]> {
-    this.fileLineCache.clear();
+    return this.getDiffAtIteration({});
+  }
+
+  /**
+   * the whole PR at one iteration (the latest when no id is given), its new side read at that
+   * iteration's source commit rather than the moving branch. when the run captured a head sha
+   * the iteration must carry that commit, or this throws instead of mixing revisions; the
+   * branch read survives only for an iteration without a commit when no sha was ever known.
+   * a captured pin read at a commit also needs the iteration's merge base: the moving target
+   * tip is only the old side of a plain, uncaptured getDiff.
+   */
+  async getDiffAtIteration(pin: {
+    iterationId?: string;
+    headSha?: string;
+    /** false for the description writer's read: inline anchors belong to the review's reads */
+    recordAnchors?: boolean;
+    signal?: AbortSignal;
+  }): Promise<FilePatch[]> {
+    const recordAnchors = pin.recordAnchors !== false;
+    if (recordAnchors) this.fileLineCache.clear();
+    const signal = pin.signal;
+    const init = signal ? { signal } : undefined;
 
     const pr = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}?${API_VERSION}`,
       AdoPullRequestSchema,
+      init,
     );
 
     const sourceRef = pr.sourceRefName.replace("refs/heads/", "");
@@ -378,26 +480,52 @@ export class AzureDevOpsProvider implements GitProvider {
     const iterations = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}/iterations?${API_VERSION}`,
       AdoIterationsSchema,
+      init,
     );
 
-    if (iterations.value.length === 0) return [];
-    const lastIteration = iterations.value[iterations.value.length - 1];
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard against schema changes
-    if (!lastIteration) return [];
+    if (iterations.value.length === 0 && pin.iterationId === undefined) return [];
+    const lastIteration =
+      pin.iterationId === undefined
+        ? iterations.value[iterations.value.length - 1]
+        : iterations.value.find((it) => String(it.id) === pin.iterationId);
+    if (!lastIteration) {
+      if (pin.iterationId === undefined) return [];
+      throw new Error(`iteration ${pin.iterationId} is no longer on the pull request`);
+    }
+    assertIterationAtHead(lastIteration, pin.headSha);
+    const sourceCommit = lastIteration.sourceRefCommit?.commitId;
+    const readNew = (path: string) =>
+      sourceCommit
+        ? this.getFileContentByCommit(path, sourceCommit, signal)
+        : this.getFileContentByVersion(path, sourceRef, signal);
     // the old side is the merge base, not the target tip: once the target moves
     // on, its tip would show the target's newer commits as this PR's deletions
     const mergeBase = lastIteration.commonRefCommit?.commitId;
-    const readOld = (path: string) =>
-      mergeBase
-        ? this.getFileContentByCommit(path, mergeBase)
-        : this.getFileContentByVersion(path, targetRef);
+    const captured = pin.iterationId !== undefined || pin.headSha !== undefined;
+    const lacksMergeBase = captured && sourceCommit !== undefined && !mergeBase;
+    const readOld = (path: string) => {
+      if (mergeBase) return this.getFileContentByCommit(path, mergeBase, signal);
+      // a captured pin never falls back to the moving target tip
+      if (lacksMergeBase) return Promise.resolve(null);
+      return this.getFileContentByVersion(path, targetRef, signal);
+    };
 
     const changes = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}/iterations/${lastIteration.id}/changes?${API_VERSION}`,
       AdoChangesSchema,
+      init,
     );
+    // checked before any file is read, and outside the per-file catch, so it cannot degrade
+    if (lacksMergeBase && !isAdditionsOnly(changes)) {
+      throw new Error(
+        `iteration ${lastIteration.id} has no merge base to diff its source commit against`,
+      );
+    }
 
     const patches: FilePatch[] = [];
+    // deletions are not shown and a continuation means the listing stopped early: the read is
+    // still what the review uses, but the description writer must not treat it as complete
+    let incomplete = hasContinuation(changes);
 
     for (const entry of changes.changeEntries) {
       if (!entry.item?.path) continue;
@@ -407,6 +535,7 @@ export class AzureDevOpsProvider implements GitProvider {
 
       const isDelete = entry.changeType.includes("delete");
       const isSourceRename = entry.changeType.includes("sourceRename");
+      if (isDelete) incomplete = true;
       if (isDelete || isSourceRename) continue;
 
       const isAdd = entry.changeType.includes("add");
@@ -416,14 +545,15 @@ export class AzureDevOpsProvider implements GitProvider {
 
       try {
         const [newContent, oldContent] = await Promise.all([
-          this.getFileContentByVersion(filePath, sourceRef),
+          readNew(filePath),
           isAdd ? Promise.resolve(null) : readOld(oldPath),
         ]);
+        if (contentMissing(isAdd, newContent, oldContent)) incomplete = true;
 
         if (newContent !== null) {
           // split on both lf and crlf so windows line endings don't leak a trailing \r
           // into cached line contents — that would inflate the offset passed to ado
-          this.fileLineCache.set(filePath, newContent.split(/\r?\n/));
+          if (recordAnchors) this.fileLineCache.set(filePath, newContent.split(/\r?\n/));
           const patch = buildPatchFromContent(filePath, oldContent, newContent);
           if (patch.hunks.length > 0) {
             patches.push(patch);
@@ -432,6 +562,7 @@ export class AzureDevOpsProvider implements GitProvider {
         }
       } catch {
         // fall through to empty patch
+        incomplete = true;
       }
 
       patches.push({
@@ -443,14 +574,19 @@ export class AzureDevOpsProvider implements GitProvider {
       });
     }
 
-    return patches;
+    return incomplete ? markDiffIncomplete(patches) : patches;
+  }
+
+  private readPullRequest(signal?: AbortSignal) {
+    return this.request(
+      `${this.baseUrl}/pullRequests/${this.pullRequestId}?${API_VERSION}`,
+      AdoPullRequestSchema,
+      signal ? { signal } : undefined,
+    );
   }
 
   async getPRMetadata(): Promise<PRMetadata> {
-    const data = await this.request(
-      `${this.baseUrl}/pullRequests/${this.pullRequestId}?${API_VERSION}`,
-      AdoPullRequestSchema,
-    );
+    const data = await this.readPullRequest();
 
     return {
       id: String(data.pullRequestId),
@@ -466,7 +602,25 @@ export class AzureDevOpsProvider implements GitProvider {
     };
   }
 
-  async getFileContent(path: string, ref: string): Promise<string | null> {
+  /** the same read and decoding as getPRMetadata; the head is the last merge source commit */
+  async readDescriptionSnapshot(
+    signal?: AbortSignal,
+  ): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.readPullRequest(signal);
+    return {
+      description: data.description ?? "",
+      headSha: data.lastMergeSourceCommit?.commitId ?? null,
+    };
+  }
+
+  async getFileContent(
+    path: string,
+    ref: string,
+    refKind: "branch" | "commit" = "branch",
+  ): Promise<string | null> {
+    if (refKind === "commit") {
+      return this.getFileContentByCommit(path, ref);
+    }
     try {
       const url =
         `${this.baseUrl}/items?path=${encodeURIComponent(path)}` +

@@ -294,22 +294,59 @@ export interface DirectoryEntry {
   type: "file" | "dir";
 }
 
+export type GitRefKind = "branch" | "commit";
+
+/** the revision a run captured from getPRMetadata and the diff it then read */
+export interface CapturedRevision {
+  headSha: string;
+  targetBranch: string;
+}
+
+/** the PR's description and head as they are now, read for a recheck right before a write */
+export interface DescriptionSnapshot {
+  /** the raw body, "" when there is none */
+  description: string;
+  /** null when the platform did not report one */
+  headSha: string | null;
+}
+
 export interface GitProvider {
   getDiff(): Promise<FilePatch[]>;
-  getPRMetadata(): Promise<PRMetadata>;
-  getFileContent(path: string, ref: string): Promise<string | null>;
+  /**
+   * side-effect-free recheck of the captured revision after the diff was read: resolves a
+   * drift reason, or null when unchanged. must not update state later writes rely on, such
+   * as inline-comment anchors. without it the pipeline compares a fresh getPRMetadata.
+   * the signal is passed only by the optional description writer's recheck
+   */
+  checkRevisionUnchanged?(captured: CapturedRevision, signal?: AbortSignal): Promise<string | null>;
+  /** the signal is passed only by the optional description writer's reread */
+  getPRMetadata(signal?: AbortSignal): Promise<PRMetadata>;
+  getFileContent(path: string, ref: string, refKind?: GitRefKind): Promise<string | null>;
   searchCode(query: string): Promise<CodeSearchResult[]>;
   postSummaryComment(markdown: string, options?: PostSummaryCommentOptions): Promise<void>;
   postInlineComments(findings: Finding[]): Promise<void>;
   deleteExistingBotComments(): Promise<void>;
   updatePRDescription(description: string): Promise<void>;
+  /**
+   * side-effect-free reread of the current description and head, compared with what the run
+   * captured right before the description is replaced. must not update state later writes
+   * rely on, such as inline-comment anchors. without it no generated description is written
+   */
+  readDescriptionSnapshot?(signal?: AbortSignal): Promise<DescriptionSnapshot>;
+  /**
+   * the whole PR's diff for the description writer only. must not update state later writes rely
+   * on, such as inline-comment anchors or cached diff refs: those belong to the review's reads
+   */
+  readFullDiff?(signal?: AbortSignal): Promise<FilePatch[]>;
+  /** the platform's limit on a description, in JS string length; unlimited when absent */
+  readonly maxDescriptionLength?: number;
   updatePRTitle(title: string): Promise<void>;
   /** read the sha embedded in a previously-posted summary comment, if any */
   getLastReviewedSha?(): Promise<string | null>;
   /** fetch only the diff between an earlier sha and the current head; null if unreachable */
   getDiffSinceSha?(sinceSha: string, headSha: string): Promise<FilePatch[] | null>;
   /** the merge base of two refs or shas; null when it cannot be resolved */
-  getMergeBase?(ref: string, otherRef: string): Promise<string | null>;
+  getMergeBase?(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null>;
   /** read PR-wide context (summary + findings) embedded in a previously-posted summary comment, if any */
   getPriorReviewContext?(): Promise<PriorReviewContext | null>;
   /** PR labels, for platforms that have them; the risk policy reads the author's level from these */

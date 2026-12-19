@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_FILE_CONTEXT_CHARS } from "../agent/tools.js";
 import { logger } from "../logger.js";
-import { runGit, type GitRunError, type RepoCheckout } from "./checkout.js";
+import { runGit, safeRunFailure, type GitRunError, type RepoCheckout } from "./checkout.js";
 
 const log = logger.child({ module: "codegraph" });
 
@@ -168,7 +168,10 @@ export async function prepareCodeGraph(checkout: RepoCheckout): Promise<CodeGrap
     try {
       return toCodeGraphResult(await runCodeGraph(indexDir, args, QUERY_TIMEOUT_MS));
     } catch (err) {
-      log.warn({ err, args }, "codegraph query failed, returning no result");
+      log.warn(
+        { command: args[0], ...safeRunFailure(err) },
+        "codegraph query failed, returning no result",
+      );
       return null;
     }
   };

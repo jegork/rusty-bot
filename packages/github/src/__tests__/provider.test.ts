@@ -1,8 +1,57 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from "vitest";
 import { GitHubProvider } from "../provider.js";
+import { RustyOctokit } from "../octokit.js";
 import type { Octokit } from "octokit";
-import type { Finding, PriorReviewContext } from "@rusty-bot/core";
-import { encodePriorReviewContext, extractPriorReviewContext } from "@rusty-bot/core";
+import type { Finding, GitProvider, PriorReviewContext } from "@rusty-bot/core";
+import {
+  classifyDescription,
+  encodePriorReviewContext,
+  extractPriorReviewContext,
+  isDiffIncomplete,
+  renderDescription,
+} from "@rusty-bot/core";
+
+/**
+ * the environment for a git fixture, reading nothing from the host: a hook exports GIT_DIR and
+ * GIT_INDEX_FILE, and user or system config, ignores and attributes change what add and diff
+ * see. home and xdg config point inside the fixture's own scratch directory, and the default
+ * ignore and attributes files are turned off explicitly as well
+ */
+function isolatedGitEnv(scratch: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith("GIT_")) env[key] = value;
+  }
+  return {
+    ...env,
+    HOME: join(scratch, "home"),
+    XDG_CONFIG_HOME: join(scratch, "xdg"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "core.excludesFile",
+    GIT_CONFIG_VALUE_0: "/dev/null",
+    GIT_CONFIG_KEY_1: "core.attributesFile",
+    GIT_CONFIG_VALUE_1: "/dev/null",
+    GIT_AUTHOR_NAME: "T",
+    GIT_AUTHOR_EMAIL: "t@example.invalid",
+    GIT_COMMITTER_NAME: "T",
+    GIT_COMMITTER_EMAIL: "t@example.invalid",
+  };
+}
+
+/** a fresh scratch root holding the fixture's repository and nothing else of the host's */
+function scratchRepo(prefix: string): { scratch: string; repo: string; env: NodeJS.ProcessEnv } {
+  const scratch = mkdtempSync(join(tmpdir(), prefix));
+  const repo = join(scratch, "repo");
+  mkdirSync(repo);
+  return { scratch, repo, env: isolatedGitEnv(scratch) };
+}
 
 function createMockOctokit() {
   return {
@@ -39,12 +88,54 @@ describe("GitHubProvider", () => {
 
     it("returns mapped results for a successful search", async () => {
       octokit.request.mockResolvedValueOnce({
-        data: { items: [{ path: "a.ts", text_matches: [{ fragment: "foo()" }] }] },
+        data: {
+          items: [
+            {
+              path: "a.ts",
+              repository: { full_name: `${OWNER}/${REPO}` },
+              text_matches: [{ fragment: "foo()" }],
+            },
+          ],
+        },
       });
 
       expect(await provider.searchCode("foo")).toEqual([
         { file: "a.ts", line: 0, content: "foo()" },
       ]);
+    });
+
+    it("keeps only results from the configured repository, matched case-insensitively", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          items: [
+            { path: "mine.ts", repository: { full_name: "Test-Owner/TEST-repo" } },
+            { path: "fork.ts", repository: { full_name: "someone-else/test-repo" } },
+            { path: "prefix.ts", repository: { full_name: "test-owner/test-repo-extra" } },
+            { path: "orphan.ts" },
+            { path: "nameless.ts", repository: {} },
+          ],
+        },
+      });
+
+      expect((await provider.searchCode("foo")).map((r) => r.file)).toEqual(["mine.ts"]);
+    });
+
+    it("drops qualifiers that would move the search off this repository", async () => {
+      octokit.request.mockResolvedValueOnce({ data: { items: [] } });
+
+      await provider.searchCode("foo repo:evil/x ORG:evil user:me -repo:y is:fork fork:true bar");
+
+      const [, params] = octokit.request.mock.calls[0] as [string, { q: string }];
+      // fork:true only widens the search to this repository's forks of itself; it stays
+      expect(params.q).toBe(`foo fork:true bar repo:${OWNER}/${REPO}`);
+    });
+
+    it("treats a query that was only qualifiers as unavailable, not as no match", async () => {
+      await expect(provider.searchCode("repo:evil/x org:evil")).rejects.toMatchObject({
+        name: "SearchUnavailableError",
+        reason: "failed",
+      });
+      expect(octokit.request).not.toHaveBeenCalled();
     });
 
     it("returns [] when the search ran and matched nothing", async () => {
@@ -1033,6 +1124,70 @@ describe("GitHubProvider", () => {
     });
   });
 
+  describe("readDescriptionSnapshot", () => {
+    it("rereads the body and head with the metadata request, without other state", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          number: 42,
+          title: "t",
+          body: "<!-- header -->\r\nBody",
+          user: null,
+          head: { ref: "src", sha: "a".repeat(40) },
+          base: { ref: "main" },
+          html_url: "https://example.com",
+        },
+      });
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "a".repeat(40),
+      });
+      expect(octokit.request).toHaveBeenCalledTimes(1);
+      expect(octokit.request).toHaveBeenCalledWith(
+        "GET /repos/{owner}/{repo}/pulls/{pull_number}",
+        { owner: OWNER, repo: REPO, pull_number: PULL_NUMBER },
+      );
+    });
+
+    it("reads a missing body as empty", async () => {
+      octokit.request.mockResolvedValueOnce({
+        data: {
+          number: 1,
+          body: null,
+          head: { ref: "s", sha: "0".repeat(40) },
+          base: { ref: "m" },
+        },
+      });
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toMatchObject({ description: "" });
+    });
+  });
+
+  describe("updatePRDescription", () => {
+    it("PATCHes the body exactly as given, once, with no version check", async () => {
+      octokit.request.mockResolvedValueOnce({ data: {} });
+      const description = "<!-- rusty-bot-description:v2 -->\nBody 😀";
+
+      await provider.updatePRDescription(description);
+
+      expect(octokit.request).toHaveBeenCalledWith(
+        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+        {
+          owner: OWNER,
+          repo: REPO,
+          pull_number: PULL_NUMBER,
+          body: description,
+          request: { retries: 0, singleAttempt: true },
+        },
+      );
+    });
+
+    it("leaves the length to the caller: no limit is declared", () => {
+      const asProvider: GitProvider = provider;
+      expect(asProvider.maxDescriptionLength).toBeUndefined();
+    });
+  });
+
   describe("updatePRTitle", () => {
     it("PATCHes the pull request with the new title", async () => {
       octokit.request.mockResolvedValueOnce({ data: {} });
@@ -1050,4 +1205,563 @@ describe("GitHubProvider", () => {
       );
     });
   });
+});
+
+describe("GitHubProvider searchCode over HTTP", () => {
+  it("sends the scoped query and filters the fixture response by repository", async () => {
+    const { Octokit } = await import("octokit");
+    const requests: URL[] = [];
+    const fixture = {
+      total_count: 3,
+      incomplete_results: false,
+      items: [
+        {
+          name: "a.ts",
+          path: "src/a.ts",
+          sha: "1",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          repository: { full_name: "Test-Owner/Test-Repo" },
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+        {
+          name: "b.ts",
+          path: "src/b.ts",
+          sha: "2",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          repository: { full_name: "other/test-repo" },
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+        {
+          name: "c.ts",
+          path: "src/c.ts",
+          sha: "3",
+          url: "https://api.github.com/x",
+          git_url: "https://api.github.com/x",
+          html_url: "https://github.com/x",
+          score: 1,
+          text_matches: [{ fragment: "loadConfig()" }],
+        },
+      ],
+    };
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      requests.push(
+        new URL(typeof input === "string" ? input : input instanceof URL ? input : input.url),
+      );
+      return new Response(JSON.stringify(fixture), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: "test-owner",
+      repo: "test-repo",
+      pullNumber: 1,
+    });
+
+    const results = await provider.searchCode("loadConfig repo:other/test-repo");
+
+    expect(results).toEqual([{ file: "src/a.ts", line: 0, content: "loadConfig()" }]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].pathname).toBe("/search/code");
+    expect(requests[0].searchParams.get("q")).toBe("loadConfig repo:test-owner/test-repo");
+  });
+
+  it.each([
+    [
+      "a quoted literal that looks like a qualifier",
+      '"repo:evil/x is here" foo',
+      '"repo:evil/x is here" foo',
+    ],
+    [
+      "escaped quotes inside a literal",
+      '"say \\"hi\\" repo:evil/x" org:evil',
+      '"say \\"hi\\" repo:evil/x"',
+    ],
+    ["fork filters", "foo fork:true bar fork:only", "foo fork:true bar fork:only"],
+    ["scope qualifiers with quoted values", 'foo repo:"evil/x y" -org:"evil" bar', "foo bar"],
+    ["a scope qualifier inside parentheses", "(repo:evil/x) foo", "foo"],
+    ["an unclosed quote", '"unclosed repo:evil/x', '"unclosed repo:evil/x"'],
+    ["a trailing escape", "foo\\", "foo"],
+  ])("keeps %s in the request query while scoping it here", async (_case, query, terms) => {
+    const { Octokit } = await import("octokit");
+    const requests: URL[] = [];
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      requests.push(
+        new URL(typeof input === "string" ? input : input instanceof URL ? input : input.url),
+      );
+      return new Response(
+        JSON.stringify({ total_count: 0, incomplete_results: false, items: [] }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    });
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: "test-owner",
+      repo: "test-repo",
+      pullNumber: 1,
+    });
+
+    await provider.searchCode(query);
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].searchParams.get("q")).toBe(`${terms} repo:test-owner/test-repo`);
+  });
+});
+
+describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
+  async function realBinaryDiff(): Promise<string> {
+    const { dirname } = await import("node:path");
+    const { scratch, repo: dir, env } = scratchRepo("rusty-gh-diff-");
+    try {
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: dir, env, encoding: "utf8", maxBuffer: 1 << 24 });
+      const write = (name: string, body: string | Buffer) => {
+        mkdirSync(join(dir, dirname(name)), { recursive: true });
+        writeFileSync(join(dir, name), body);
+      };
+      const binary = (tag: string) => Buffer.from([0, 1, 2, 0, ...Buffer.from(tag), 0, 255]);
+      git(["init", "--initial-branch=main", "--quiet"]);
+      git(["config", "commit.gpgsign", "false"]);
+      write("src/a.ts", "export const a = 1;\n");
+      write("old/ünï.bin", binary("old"));
+      git(["add", "."]);
+      git(["commit", "-m", "base", "--quiet"]);
+      write("src/a.ts", "export const a = 2;\n");
+      write("assets/café.png", binary("cafe"));
+      write("images/café.png", binary("allowed"));
+      write("assets/logo.png", binary("logo"));
+      write("assets/a b/c d.png", binary("spaced"));
+      write("assets/a\nb.png", binary("newline"));
+      git(["rm", "--quiet", "--", "old/ünï.bin"]);
+      git(["add", "."]);
+      git(["commit", "-m", "head", "--quiet"]);
+      // quoted names, as on the platform that renders the diff, whatever the local config says
+      return git(["-c", "core.quotePath=true", "diff", "HEAD~1", "HEAD"]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  it("decodes quoted binary paths and never lists a name it could not read", async () => {
+    const raw = await realBinaryDiff();
+    expect(raw).toContain('"b/assets/caf\\303\\251.png"');
+    expect(raw).toContain('"b/assets/a\\nb.png"');
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(
+      async () => new Response(raw, { status: 200, headers: { "content-type": "text/plain" } }),
+    );
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    const patches = await provider.getDiff();
+
+    expect(patches.map((p) => [p.path, p.isBinary]).sort()).toEqual(
+      [
+        ["assets/a b/c d.png", true],
+        ["assets/a\nb.png", true],
+        ["assets/café.png", true],
+        ["assets/logo.png", true],
+        ["images/café.png", true],
+        ["old/ünï.bin", true],
+        ["src/a.ts", false],
+      ].sort(),
+    );
+    for (const p of patches.filter((x) => x.isBinary)) expect(p.hunks).toEqual([]);
+  });
+
+  // a real `git diff` that adds one binary per name; each gets its own bytes
+  async function byteNamesDiff(names: Buffer[]): Promise<string> {
+    const { scratch, repo: dir, env } = scratchRepo("rusty-gh-bytes-");
+    try {
+      const run = (args: string[], input?: Buffer | string) =>
+        execFileSync("git", args, { cwd: dir, env, input }).toString();
+      run(["init", "--initial-branch=main", "--quiet"]);
+      const entry = (name: Buffer, i: number) => {
+        const blob = run(["hash-object", "-w", "--stdin"], Buffer.from([0, 1, 0, 255, i])).trim();
+        return Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from([0])]);
+      };
+      const base = run(["mktree", "-z"], Buffer.alloc(0)).trim();
+      const head = run(["mktree", "-z"], Buffer.concat(names.map(entry))).trim();
+      return run(["-c", "core.quotePath=true", "diff", base, head]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  async function diffThroughAdapter(raw: string) {
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+    return provider.getDiff();
+  }
+
+  // the same name around one invalid byte, and around a real U+FFFD
+  const INVALID_PNG = Buffer.concat([Buffer.from("x"), Buffer.from([0xff]), Buffer.from(".png")]);
+  const REAL_FFFD_PNG = Buffer.from("x\uFFFD.png");
+
+  it("drops a binary whose quoted name is not valid UTF-8, keeping a real U+FFFD name", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG, REAL_FFFD_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+    expect(raw).toContain('"b/x\\357\\277\\275.png"');
+    expect(new Set(raw.match(/index 0+\.\.[0-9a-f]+/g)).size).toBe(2);
+
+    expect(await diffThroughAdapter(raw)).toEqual([
+      { path: "x\uFFFD.png", hunks: [], additions: 0, deletions: 0, isBinary: true },
+    ]);
+  });
+
+  it("lists no patch at all for a binary whose only name is not valid UTF-8", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+
+    expect(await diffThroughAdapter(raw)).toEqual([]);
+  });
+
+  it("drops a binary section whose path cannot be read rather than inventing one", async () => {
+    const { Octokit } = await import("octokit");
+    const raw = ['diff --git "a/broken', "Binary files differ", ""].join("\n");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect(await provider.getDiff()).toEqual([]);
+  });
+
+  it("keeps a leading byte order mark as part of a quoted binary name", async () => {
+    const raw = [
+      'diff --git "a/\\357\\273\\277x.png" "b/\\357\\273\\277x.png"',
+      'Binary files /dev/null and "b/\\357\\273\\277x.png" differ',
+      "",
+    ].join("\n");
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect((await provider.getDiff()).map((p) => p.path)).toEqual(["\uFEFFx.png"]);
+  });
+
+  it("takes a renamed binary's new path", async () => {
+    const raw = [
+      'diff --git "a/assets/\\303\\244.png" "b/assets/\\303\\266 new.png"',
+      "similarity index 90%",
+      'rename from "assets/\\303\\244.png"',
+      'rename to "assets/\\303\\266 new.png"',
+      'Binary files "a/assets/\\303\\244.png" and "b/assets/\\303\\266 new.png" differ',
+      "",
+    ].join("\n");
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect((await provider.getDiff()).map((p) => p.path)).toEqual(["assets/ö new.png"]);
+  });
+});
+
+describe("GitHubProvider diff completeness on real git diffs", () => {
+  let scratch: string;
+  let env: NodeJS.ProcessEnv;
+  let repo: string;
+  let base: string;
+  const commits: Record<string, string> = {};
+
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, env, encoding: "utf8" }).trim();
+  // what github serves for a pull request or a compare in the diff media type
+  const diff = (from: string, to: string) =>
+    execFileSync(
+      "git",
+      ["-c", "core.quotePath=true", "diff", "--no-color", "--find-renames", from, to],
+      { cwd: repo, env, encoding: "utf8" },
+    );
+
+  function scenario(name: string, change: () => void, afterStaging?: () => void) {
+    git("checkout", "-q", "-B", name, base);
+    writeFileSync(join(repo, "visible.ts"), "export const v = 2;\n");
+    change();
+    git("add", "-A");
+    afterStaging?.();
+    git("commit", "-q", "-m", name);
+    commits[name] = git("rev-parse", "HEAD");
+  }
+
+  beforeAll(() => {
+    ({ scratch, repo, env } = scratchRepo("rusty-gh-diff-"));
+    git("init", "-q");
+    // the executable bit is set in the index below, so a host that ignores modes changes nothing
+    git("config", "core.fileMode", "false");
+    writeFileSync(join(repo, "visible.ts"), "export const v = 1;\n");
+    writeFileSync(join(repo, "old.ts"), "export const old = 1;\n");
+    writeFileSync(join(repo, "moved.ts"), "export const moved = 1;\n");
+    writeFileSync(join(repo, "script.sh"), "echo hi\n");
+    writeFileSync(join(repo, "café.txt"), "one\n");
+    writeFileSync(join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]));
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    base = git("rev-parse", "HEAD");
+    scenario("edit-only", () => {
+      writeFileSync(join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 9, 9]));
+    });
+    scenario("add", () => writeFileSync(join(repo, "ownership.ts"), "export const o = 1;\n"));
+    scenario("delete", () => rmSync(join(repo, "old.ts")));
+    scenario("bare-rename", () => git("mv", "moved.ts", "renamed.ts"));
+    scenario(
+      "mode",
+      () => undefined,
+      () => git("update-index", "--chmod=+x", "script.sh"),
+    );
+    scenario("quoted-name", () => writeFileSync(join(repo, "café.txt"), "two\n"));
+  });
+
+  afterAll(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  // the real client, with github's transport replaced by the diff the scenario produced
+  function providerServing(raw: string) {
+    const fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(raw, {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+      ),
+    );
+    const octokit = new RustyOctokit({ auth: "token", request: { fetch } });
+    return new GitHubProvider({ octokit, owner: "o", repo: "r", pullNumber: 1 });
+  }
+
+  async function reads(raw: string) {
+    return {
+      getDiff: await providerServing(raw).getDiff(),
+      readFullDiff: await providerServing(raw).readFullDiff(),
+      delta: (await providerServing(raw).getDiffSinceSha("a".repeat(40), "b".repeat(40))) ?? [],
+    };
+  }
+
+  it("leaves a diff whose every section was parsed unmarked", async () => {
+    for (const patches of Object.values(await reads(diff(base, commits["edit-only"])))) {
+      expect(patches.map((p) => p.path)).toEqual(["logo.png", "visible.ts"]);
+      expect(isDiffIncomplete(patches)).toBe(false);
+    }
+  });
+
+  it.each(["add", "delete", "bare-rename", "mode", "quoted-name"])(
+    "marks every read incomplete when a %s section is dropped, keeping the review's patches",
+    async (name) => {
+      const raw = diff(base, commits[name]);
+      for (const [read, patches] of Object.entries(await reads(raw))) {
+        expect(
+          patches.map((p) => p.path),
+          read,
+        ).toEqual(["visible.ts"]);
+        expect(isDiffIncomplete(patches), read).toBe(true);
+      }
+    },
+  );
+
+  it("marks the reverse of an added file, a deletion, too", async () => {
+    for (const [read, patches] of Object.entries(await reads(diff(commits.add, base)))) {
+      expect(
+        patches.map((p) => p.path),
+        read,
+      ).toEqual(["visible.ts"]);
+      expect(isDiffIncomplete(patches), read).toBe(true);
+    }
+  });
+
+  it("marks a read that drops a binary whose name is not valid utf-8", async () => {
+    const raw =
+      diff(base, commits["edit-only"]) +
+      'diff --git "a/\\377.png" "b/\\377.png"\nindex 1..2 100644\nBinary files "a/\\377.png" and "b/\\377.png" differ\n';
+    for (const [read, patches] of Object.entries(await reads(raw))) {
+      expect(
+        patches.map((p) => p.path),
+        read,
+      ).toEqual(["logo.png", "visible.ts"]);
+      expect(isDiffIncomplete(patches), read).toBe(true);
+    }
+  });
+});
+
+describe("GitHubProvider optional rechecks carry the caller's signal", () => {
+  function providerRecording() {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = vi.fn((_url: string, init: RequestInit) => {
+      signals.push(init.signal);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            merge_base_commit: { sha: "m" },
+            number: 1,
+            title: "t",
+            body: "",
+            user: { login: "u" },
+            head: { ref: "f", sha: "h" },
+            base: { ref: "main" },
+            html_url: "https://example.invalid/pr/1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+    const octokit = new RustyOctokit({ auth: "token", request: { fetch } });
+    return {
+      provider: new GitHubProvider({ octokit, owner: "o", repo: "r", pullNumber: 1 }),
+      signals,
+    };
+  }
+
+  it("hands the signal to the merge-base and metadata requests", async () => {
+    const { provider, signals } = providerRecording();
+    const signal = new AbortController().signal;
+
+    await expect(provider.getMergeBase("a", "b", signal)).resolves.toBe("m");
+    await expect(provider.getPRMetadata(signal)).resolves.toMatchObject({ headSha: "h" });
+
+    expect(signals).toEqual([signal, signal]);
+  });
+
+  it("keeps the required metadata read without a signal", async () => {
+    const { provider, signals } = providerRecording();
+
+    await provider.getPRMetadata();
+
+    expect(signals).toEqual([undefined]);
+  });
+});
+
+describe("GitHubProvider across a failed description write", () => {
+  const A = "a1".repeat(20);
+  const B = "b2".repeat(20);
+  const C = "c3".repeat(20);
+  // a body as the bot renders it for one revision
+  const generated = (sha: string, summary: string) =>
+    renderDescription(
+      {
+        summary,
+        beforeAfter: null,
+        impacts: [],
+        safety: null,
+        risks: [],
+        cleared: [],
+        verification: [],
+        diagram: null,
+        breakingChanges: [],
+        migrationNotes: null,
+      },
+      { stamp: { revision: sha, headSha: sha } },
+    ).markdown;
+
+  // one pull request whose state outlives each run's client: the body, the head and its comments
+  function statefulPullRequest(body: string) {
+    const state = { body, head: B, comments: [] as { id: number; body: string }[], failPatches: 1 };
+    const sent: string[] = [];
+    const json = (data: unknown, status = 200) =>
+      Promise.resolve(
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    const fetch = vi.fn((url: string, init: RequestInit) => {
+      const method = init.method ?? "GET";
+      const path = new URL(url).pathname;
+      sent.push(`${method} ${path}`);
+      if (path === "/repos/o/r/pulls/1" && method === "PATCH") {
+        if (state.failPatches-- > 0) return json({ message: "bad gateway" }, 502);
+        state.body = (JSON.parse(init.body as string) as { body: string }).body;
+        return json({});
+      }
+      if (path === "/repos/o/r/pulls/1") {
+        return json({
+          number: 1,
+          title: "feat: x",
+          body: state.body,
+          user: { login: "dev" },
+          head: { ref: "feature", sha: state.head },
+          base: { ref: "main" },
+          html_url: "https://example.invalid/pr/1",
+        });
+      }
+      if (path === "/repos/o/r/issues/1/comments" && method === "POST") {
+        const comment = {
+          id: state.comments.length + 1,
+          body: (JSON.parse(init.body as string) as { body: string }).body,
+        };
+        state.comments.push(comment);
+        return json(comment, 201);
+      }
+      if (path === "/repos/o/r/issues/1/comments") return json(state.comments);
+      return json({ message: "Not Found" }, 404);
+    });
+    // each run builds its own client, as each CI job does
+    const run = () =>
+      new GitHubProvider({
+        octokit: new RustyOctokit({ auth: "token", request: { fetch } }),
+        owner: "o",
+        repo: "r",
+        pullNumber: 1,
+      });
+    return { state, sent, run };
+  }
+
+  it(
+    "keeps body A when B's write fails while the summary records B, so C reads B and A",
+    { timeout: 15_000 },
+    async () => {
+      const atA = generated(A, "Written at A.");
+      const { state, sent, run } = statefulPullRequest(atA);
+
+      const atB = run();
+      const drafted = generated(B, "Written at B.");
+      await expect(atB.updatePRDescription(drafted)).rejects.toMatchObject({ status: 502 });
+      await atB.postSummaryComment("review", { lastReviewedSha: B });
+
+      expect(sent.filter((s) => s.startsWith("PATCH"))).toHaveLength(1);
+      expect(state.body).toBe(atA);
+
+      state.head = C;
+      const atC = run();
+      await expect(atC.getLastReviewedSha()).resolves.toBe(B);
+      const metadata = await atC.getPRMetadata();
+      expect(metadata.headSha).toBe(C);
+      expect(classifyDescription(metadata.description)).toMatchObject({
+        kind: "unchanged-generated",
+        stamp: { revision: A, headSha: A },
+      });
+    },
+  );
 });

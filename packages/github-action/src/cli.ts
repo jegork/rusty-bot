@@ -186,6 +186,7 @@ export function buildPlatform(config: ActionConfig): ReviewPlatform {
     incrementalReview: config.incrementalReview,
     renameTitleToConventional: config.renameTitleToConventional,
     generateDescription: config.generateDescription,
+    descriptionDiagramFormat: "mermaid",
     maxTokens: MAX_TOKENS,
     // actions/checkout leaves the merge commit on disk; the PR head is fetched with the job token
     workspacePath: process.env.GITHUB_WORKSPACE,

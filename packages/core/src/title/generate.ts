@@ -20,9 +20,14 @@ export interface GenerateTitleResult {
   tokenCount: number;
 }
 
+export interface GenerateTitleOptions {
+  abortSignal?: AbortSignal;
+}
+
 export async function generateConventionalTitle(
   patches: FilePatch[],
   prMetadata: PRMetadata,
+  options?: GenerateTitleOptions,
 ): Promise<GenerateTitleResult> {
   const { compressed } = compressDiff(patches, MAX_TITLE_TOKENS);
 
@@ -38,6 +43,8 @@ export async function generateConventionalTitle(
     prompt: userMessage,
     schema: ConventionalTitleOutputSchema,
     settings: modelSettings,
+    priority: "optional",
+    ...(options?.abortSignal && { abortSignal: options.abortSignal }),
   });
 
   const parsed = response.object;

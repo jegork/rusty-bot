@@ -3,9 +3,21 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createIgnoreMatcher } from "../diff/filter.js";
 import { gitEnv } from "../repo/git-env.js";
 import { GitHistory, HISTORY_COMMIT_LIMIT, HISTORY_FILES_PER_COMMIT } from "../repo/history.js";
+
+// real child_process, only wrapped so git runs can be counted
+vi.mock("node:child_process", { spy: true });
+
+const logMock = vi.hoisted(() => {
+  const m: Record<string, unknown> = {};
+  for (const level of ["trace", "debug", "info", "warn", "error", "fatal"]) m[level] = vi.fn();
+  m.child = () => m;
+  return m as Record<"info" | "warn", ReturnType<typeof vi.fn>> & { child: () => unknown };
+});
+vi.mock("../logger.js", () => ({ logger: logMock, flushLogger: vi.fn() }));
 
 const execFileAsync = promisify(execFile);
 
@@ -187,6 +199,181 @@ describe("GitHistory.log caps", () => {
   }, 30_000);
 });
 
+describe("GitHistory paths", () => {
+  const TAB_NAME = "docs/t\tab.md";
+  let history: GitHistory;
+  beforeAll(async () => {
+    const repo = await tempDir();
+    await git(repo, ["init", "--initial-branch=main", "--quiet"]);
+    await git(repo, ["config", "commit.gpgsign", "false"]);
+    await mkdir(join(repo, "docs"), { recursive: true });
+    for (const name of ["private name.txt", "docs/a:b.md", TAB_NAME, "docs/go.sum notes.md"]) {
+      await writeFile(join(repo, name), `${name}\n`);
+    }
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "add"]);
+    await git(repo, ["mv", "--", "private name.txt", "public.txt"]);
+    await git(repo, ["commit", "--quiet", "-m", "rename out"]);
+    await mkdir(join(repo, "vendor"), { recursive: true });
+    for (let i = 0; i < 11; i++) await writeFile(join(repo, `vendor/v${i}.txt`), "v\n");
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "vendor only"]);
+    await mkdir(join(repo, "src"), { recursive: true });
+    for (let i = 0; i < 11; i++) await writeFile(join(repo, `vendor/v${i}.txt`), "w\n");
+    await writeFile(join(repo, "src/kept.ts"), "k\n");
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "mixed"]);
+    history = (await GitHistory.resolve(repo, "main"))!;
+  });
+
+  it("lists every name exactly as committed, renames with both endpoints", async () => {
+    const { commits } = await history.log({ path: "." });
+    const bySubject = Object.fromEntries(commits.map((c) => [c.subject, c]));
+
+    expect(bySubject.add.files).toEqual(
+      expect.arrayContaining([
+        "A docs/a:b.md",
+        `A ${TAB_NAME}`,
+        "A docs/go.sum notes.md",
+        "A private name.txt",
+      ]),
+    );
+    expect(bySubject["rename out"].files).toEqual(["R100 private name.txt public.txt"]);
+  });
+
+  it("filters both ends of a rename, before files are counted, and drops ignored-only commits", async () => {
+    const isHidden = (p: string) => p === "private name.txt" || p.startsWith("vendor/");
+
+    const { commits } = await history.log({ path: "." }, isHidden);
+
+    expect(commits.map((c) => c.subject)).toEqual(["mixed", "add"]);
+    expect(commits[0]).toMatchObject({ files: ["A src/kept.ts"], moreFiles: 0 });
+    expect(JSON.stringify(commits)).not.toMatch(/private name|vendor/);
+  });
+
+  it("does not read a space in a name as a second path", async () => {
+    const { commits } = await history.log({ path: "docs" }, createIgnoreMatcher([]));
+
+    expect(commits[0].files).toContain("A docs/go.sum notes.md");
+  });
+
+  it("answers filtered and unfiltered lookups from one git run", async () => {
+    const first = history.log({ query: "nothing-matches-this" });
+    expect(history.log({ query: "nothing-matches-this" })).toBe(first);
+    await expect(history.log({ query: "nothing-matches-this" }, () => true)).resolves.toEqual(
+      await first,
+    );
+  });
+});
+
+describe("GitHistory parse retention", () => {
+  const logRuns = () =>
+    vi
+      .mocked(execFile)
+      .mock.calls.filter(([file, args]) => file === "git" && (args as string[])[0] === "log")
+      .length;
+
+  async function wideRepo(files: number): Promise<string> {
+    const repo = await tempDir();
+    await git(repo, ["init", "--initial-branch=main", "--quiet"]);
+    await git(repo, ["config", "commit.gpgsign", "false"]);
+    await mkdir(join(repo, "d"), { recursive: true });
+    for (let i = 0; i < files; i++) {
+      await writeFile(join(repo, `d/a-fairly-long-file-name-number-${i}.txt`), "wide-token\n");
+    }
+    await git(repo, ["add", "."]);
+    await git(repo, ["commit", "--quiet", "-m", "wide"]);
+    return repo;
+  }
+
+  it("keeps a completed parse that fits, so filtered lookups share one git run", async () => {
+    const repo = await wideRepo(5);
+    const history = (await GitHistory.resolve(repo, "main"))!;
+    vi.mocked(execFile).mockClear();
+
+    const [a, b] = await Promise.all([
+      history.log({ query: "wide-token" }, () => false),
+      history.log({ query: "wide-token" }, () => false),
+    ]);
+    await history.log({ query: "wide-token" }, () => false);
+
+    expect(a).toEqual(b);
+    expect(logRuns()).toBe(1);
+  });
+
+  it("answers a repeated unfiltered lookup from its rendered answer without running git again", async () => {
+    const repo = await wideRepo(5);
+    const sharp = (await GitHistory.resolve(repo, "main"))!;
+    const history = new GitHistory(sharp.repoPath, sharp.targetBranch, sharp.ref, {
+      retainedPathChars: 1,
+    });
+    vi.mocked(execFile).mockClear();
+
+    const first = await history.log({ query: "wide-token" });
+    const second = await history.log({ query: "wide-token" });
+
+    expect(second).toBe(first);
+    expect(logRuns()).toBe(1);
+  });
+
+  it("charges a kept parse for git's whole output, not just the names it shows", async () => {
+    const repo = await wideRepo(5);
+    const sharp = (await GitHistory.resolve(repo, "main"))!;
+    // room for the five names and the subject, but not the hashes, dates and statuses around them
+    const names = 5 * "d/a-fairly-long-file-name-number-0.txt".length + "wide".length;
+    const history = new GitHistory(sharp.repoPath, sharp.targetBranch, sharp.ref, {
+      retainedPathChars: names + 10,
+    });
+    vi.mocked(execFile).mockClear();
+
+    await history.log({ query: "wide-token" }, () => false);
+    await history.log({ query: "wide-token" }, () => false);
+
+    expect(logRuns()).toBe(2);
+  });
+
+  it("lets go of a completed parse over the retention budget, still sharing it in flight", async () => {
+    const repo = await wideRepo(200);
+    const sharp = (await GitHistory.resolve(repo, "main"))!;
+    const history = new GitHistory(sharp.repoPath, sharp.targetBranch, sharp.ref, {
+      retainedPathChars: 1_000,
+    });
+    vi.mocked(execFile).mockClear();
+
+    const [a, b] = await Promise.all([
+      history.log({ query: "wide-token" }, () => false),
+      history.log({ query: "wide-token" }, () => false),
+    ]);
+    expect(logRuns()).toBe(1);
+    const again = await history.log({ query: "wide-token" }, () => false);
+
+    expect(logRuns()).toBe(2);
+    expect(a).toEqual(b);
+    expect(again).toEqual(a);
+    expect(a.commits[0]).toMatchObject({ files: expect.any(Array), moreFiles: 190 });
+    expect(a.commits[0].files).toHaveLength(HISTORY_FILES_PER_COMMIT);
+  }, 30_000);
+});
+
 afterAll(async () => {
   await Promise.all(tempDirs.map((d) => rm(d, { recursive: true, force: true })));
+});
+
+describe("GitHistory failure logging", () => {
+  it("logs no message, stderr, path, query or argv when a lookup fails", async () => {
+    logMock.warn.mockClear();
+    const history = new GitHistory(
+      join(tmpdir(), "rusty-missing-SENTINEL_REPO_DIR"),
+      "main",
+      "a".repeat(40),
+    );
+
+    await expect(history.log({ path: "SENTINEL_PATH", query: "SENTINEL_QUERY" })).rejects.toThrow(
+      "git history lookup failed",
+    );
+
+    const logged = JSON.stringify(logMock.warn.mock.calls);
+    expect(logged).not.toMatch(/SENTINEL|stderr|--max-count/);
+    expect(logMock.warn.mock.calls[0][0]).toEqual({ errorCode: "ENOENT" });
+  });
 });

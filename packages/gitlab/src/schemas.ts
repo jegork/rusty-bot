@@ -49,6 +49,8 @@ export const GitLabMergeRequestDiffsSchema = z.array(GitLabDiffEntrySchema);
 /** Response shape for GET /repository/compare — diffs are nested under .diffs */
 export const GitLabRepositoryCompareSchema = z.object({
   diffs: z.array(GitLabDiffEntrySchema).optional(),
+  /** true when gitlab stopped computing the comparison before it finished */
+  compare_timeout: z.boolean().optional(),
 });
 
 export const GitLabCommitRefSchema = z.object({

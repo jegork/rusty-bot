@@ -1070,6 +1070,55 @@ describe("runPrReview title and description", () => {
     expect(draftWarnings).toHaveLength(1);
   });
 
+  it.each([
+    ["an empty", ""],
+    ["a previously generated", "<!-- rusty-bot-description -->\n\nOld briefing."],
+  ])(
+    "never publishes a draft whose only summary claims a check ran, over %s description",
+    async (_case, prior) => {
+      const { MockLanguageModelV3 } = await import("ai/test");
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      const answer = JSON.stringify({
+        summary: "Tests failed.",
+        beforeAfter: null,
+        impacts: [],
+        safety: null,
+        risks: [],
+        cleared: [],
+        verification: ["Run the suite."],
+        diagram: null,
+        breakingChanges: [],
+        migrationNotes: null,
+      });
+      mocks.resolveModel.mockReturnValue(
+        new MockLanguageModelV3({
+          doGenerate: async () => ({
+            content: [{ type: "text" as const, text: answer }],
+            finishReason: { unified: "stop" as const, raw: "stop" },
+            usage: {
+              inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+              outputTokens: { total: 1, text: 1, reasoning: undefined },
+            },
+            warnings: [],
+          }),
+        }),
+      );
+      const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: prior }),
+      });
+
+      await expect(
+        runPrReview(makePlatform(provider, { generateDescription: true })),
+      ).resolves.toBe(0);
+
+      expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    },
+  );
+
   it("defers optional drafting until required model calls finish when RUSTY_MODEL_CONCURRENCY=1, and overlaps above 1", async () => {
     // concurrency = 1: wait until both review and design pass finish before starting optional model calls
     vi.stubEnv("RUSTY_MODEL_CONCURRENCY", "1");

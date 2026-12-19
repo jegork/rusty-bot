@@ -301,10 +301,48 @@ describe("How it works in the briefing", () => {
 
   it("renders mermaid where the platform asks for it and text by default", () => {
     const mermaid = formatDescription(output, undefined, { evidence, diagramFormat: "mermaid" });
-    expect(mermaid).toContain("## How it works\n\n```mermaid\n" + GOLDEN.sequence + "\n```");
+    expect(mermaid).toContain(
+      "## How it works\n\n```mermaid\n" + GOLDEN.sequence + "\n```\n\nSources: `a.ts:1`",
+    );
     const text = formatDescription(output, undefined, { evidence });
-    expect(text).toContain("## How it works\n\n1. Webhook: starts a run → Review pipeline");
+    expect(text).toContain(
+      "## How it works\n\n1. Webhook: starts a run → Review pipeline\n" +
+        "2. Review pipeline: asks for tickets → Ticket resolver\n" +
+        "3. Ticket resolver: returns author tickets → Review pipeline\n\nSources: `a.ts:1`",
+    );
     expect(text).not.toContain("```");
+  });
+
+  it("lists each validated source once, outside the fence, code before anything else", () => {
+    const sources: Record<string, { kind: "hunk" | "lookup" | "ticket"; pointer: string }> = {
+      H1: { kind: "hunk", pointer: "a.ts:1" },
+      H2: { kind: "hunk", pointer: "b.ts:2" },
+      R1: { kind: "lookup", pointer: "c.ts:3" },
+      T1: { kind: "ticket", pointer: "PROJ-1" },
+    };
+    const lookup = { get: (id: string) => sources[id] };
+    const diagram = {
+      ...FIXTURES.sequence,
+      edges: [
+        { ...FIXTURES.sequence.edges[0], evidence: ["R1", "H1"] },
+        { ...FIXTURES.sequence.edges[1], evidence: ["H2", "H1", "H9"] },
+        { ...FIXTURES.sequence.edges[2], evidence: ["T1", "H2"] },
+      ],
+    };
+    const body = renderDiagram(diagram, "mermaid", lookup);
+    expect(body).toBe(
+      "```mermaid\n" + GOLDEN.sequence + "\n```\n\nSources: `a.ts:1`, `b.ts:2`, lookup `c.ts:3`",
+    );
+  });
+
+  it("rejects a diagram whose labels claim a check ran", () => {
+    expect(checkDiagram({ ...FIXTURES.flow, nodes: ["Tests passed", "B", "C", "D"] })).toEqual({
+      ok: false,
+      reason: "run claim",
+    });
+    const edge = structuredClone(FIXTURES.flow);
+    edge.edges[0].label = "build failed";
+    expect(checkDiagram(edge)).toEqual({ ok: false, reason: "run claim" });
   });
 
   it("keeps the summary when the diagram is rejected", () => {

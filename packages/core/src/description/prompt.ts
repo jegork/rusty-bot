@@ -101,30 +101,40 @@ export function formatPathInventory(
     : { text: "", listed: 0, omitted: total };
 }
 
-/** ticket titles and acceptance criteria, whole tickets only, until the limit */
+/**
+ * ticket titles and acceptance criteria until the limit. a ticket that does not fit whole is cut
+ * short only when its full label and identifier and some of its own text still fit; otherwise it is
+ * left out and counted as omitted
+ */
 export function formatTickets(
   tickets: TicketInfo[],
   limit = MAX_TICKET_CHARS,
-): { text: string; included: number; omitted: number } {
+): { text: string; included: number; omitted: number; clipped: number } {
   const blocks: string[] = [];
   let used = 0;
+  let clipped = 0;
   for (const t of tickets) {
     const criteria = t.acceptanceCriteria?.trim();
     // the label matches the evidence id the writer cites, assigned in the same order
-    const block =
-      `[T${blocks.length + 1}] ${t.id}: ${t.title}` +
-      (criteria ? `\nAcceptance criteria:\n${criteria}` : "");
+    const prefix = `[T${blocks.length + 1}] ${t.id}: `;
+    const block = prefix + t.title + (criteria ? `\nAcceptance criteria:\n${criteria}` : "");
     const room = limit - used;
-    if (room <= 0) break;
-    const fitted = block.length <= room ? block : block.slice(0, Math.max(0, room - 1)) + "…";
-    if (fitted.length <= 1) break;
-    blocks.push(fitted);
-    used += fitted.length + 2;
+    if (block.length <= room) {
+      blocks.push(block);
+      used += block.length + 2;
+      continue;
+    }
+    const keep = room - 1;
+    if (keep <= prefix.length || block.slice(prefix.length, keep).trim() === "") break;
+    blocks.push(block.slice(0, keep) + "…");
+    clipped++;
+    break;
   }
   return {
     text: blocks.join("\n\n"),
     included: blocks.length,
     omitted: tickets.length - blocks.length,
+    clipped,
   };
 }
 

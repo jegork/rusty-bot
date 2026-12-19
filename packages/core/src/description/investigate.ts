@@ -22,6 +22,7 @@ import { createIgnoreMatcher } from "../diff/filter.js";
 import { runGit } from "../repo/checkout.js";
 import type { RepoCheckout } from "../repo/checkout.js";
 import type { GitHistory } from "../repo/history.js";
+import type { EmittedHunk } from "../diff/compress.js";
 import type { FilePatch } from "../types.js";
 
 export const MAX_DESCRIPTION_TOOL_CALLS = 12;
@@ -312,9 +313,9 @@ export function limitDescriptionTools(
     return text;
   };
   // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
-  // a result that reaches the model is labelled with the evidence id it can cite
-  const emitWrapped = (name: string, input: unknown, body: string): string => {
-    const label = evidence ? `[${evidence.nextLookupId()}]\n` : "";
+  // a result that found something is labelled with the evidence id it can cite
+  const emitWrapped = (pointer: string | null, body: string): string => {
+    const label = evidence && pointer ? `[${evidence.nextLookupId()}]\n` : "";
     const whole = label + wrapUntrusted("tool-output", body);
     let text: string;
     if (whole.length <= room()) {
@@ -324,7 +325,7 @@ export function limitDescriptionTools(
       if (keep <= 0) return "";
       text = emit(label + wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
     }
-    if (text !== "") evidence?.addLookup(name, input);
+    if (text !== "" && label !== "" && pointer) evidence?.addLookup(pointer);
     return text;
   };
 
@@ -403,7 +404,10 @@ export function limitDescriptionTools(
             stats.failed++;
             return emit(LOOKUP_FAILED);
           }
-          return emitWrapped(name, input, JSON.stringify(output ?? null));
+          return emitWrapped(
+            evidence ? lookupPointer(name, input, output) : null,
+            JSON.stringify(output ?? null),
+          );
         } finally {
           release();
         }
@@ -454,17 +458,9 @@ export interface EvidenceSource {
   pointer: string;
 }
 
-const HUNK_MARKER = /^__(?:new|old) hunk__$/;
-const SAFE_LOOKUP_TARGET = /^[\w./-]{1,120}$/;
-
-// mirrors the diff compressor: a hunk prints a new-side block unless every line is a removal or
-// no-newline note, and an old-side block when it removes anything
-function hunkMarkerCount(content: string): number {
-  const lines = content.split("\n");
-  const hasNew = lines.some((l) => !l.startsWith("-") && !l.startsWith("\\"));
-  const hasOld = lines.some((l) => l.startsWith("-"));
-  return (hasNew ? 1 : 0) + (hasOld ? 1 : 0);
-}
+// a pointer is shown to reviewers, so only plain repository paths make it through
+const SAFE_PATH = /^[\w@+-][\w./@+-]{0,159}$/;
+const FULL_OR_SHORT_SHA = /^[0-9a-f]{7,64}$/;
 
 function hunkPointer(path: string, hunk: FilePatch["hunks"][number]): string {
   if (hunk.newLines > 0) {
@@ -474,11 +470,55 @@ function hunkPointer(path: string, hunk: FilePatch["hunks"][number]): string {
   return `${path}:${hunk.oldStart} (removed)`;
 }
 
-function lookupTarget(input: unknown): string | undefined {
-  if (typeof input !== "object" || input === null) return undefined;
-  const { path, name } = input as { path?: unknown; name?: unknown };
-  const target = typeof path === "string" ? path : typeof name === "string" ? name : undefined;
-  return target !== undefined && SAFE_LOOKUP_TARGET.test(target) ? target : undefined;
+function safePath(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_PATH.test(value) && normalizeLookupPath(value) === value
+    ? value
+    : undefined;
+}
+
+function nonEmpty(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * where a lookup's answer came from, or null when it found nothing a claim could rest on: an
+ * error, an unavailable or empty search, a missing file or an empty history. the pointer is taken
+ * from the answer itself; free-text queries the model wrote are never shown
+ */
+export function lookupPointer(tool: string, input: unknown, output: unknown): string | null {
+  if (typeof output !== "object" || output === null) return null;
+  const o = output as Record<string, unknown>;
+  if (o.error !== undefined || o.unavailable === true) return null;
+  switch (tool) {
+    case "searchCode": {
+      const results = Array.isArray(o.results) ? (o.results as Record<string, unknown>[]) : [];
+      if (results.length === 0) return null;
+      for (const r of results) {
+        const file = safePath(r.file);
+        if (file && typeof r.line === "number" && Number.isInteger(r.line) && r.line > 0) {
+          return `${file}:${r.line}`;
+        }
+      }
+      return "code search result";
+    }
+    case "getFileContext":
+      if (!nonEmpty(o.content)) return null;
+      // a read returns the exact path asked for or nothing, so a hit names a real file
+      return safePath((input as { path?: unknown } | null)?.path) ?? "file read";
+    case "gitHistory": {
+      const commits = Array.isArray(o.commits) ? (o.commits as Record<string, unknown>[]) : [];
+      if (commits.length === 0) return null;
+      const sha = commits[0].sha;
+      return typeof sha === "string" && FULL_OR_SHORT_SHA.test(sha)
+        ? `commit ${sha.slice(0, 12)}`
+        : "history result";
+    }
+    case "exploreCode":
+    case "findSymbol":
+      return nonEmpty(o.content) ? "CodeGraph result" : null;
+    default:
+      return null;
+  }
 }
 
 /**
@@ -501,40 +541,33 @@ export class DescriptionEvidenceMap {
     return this.sources.size;
   }
 
+  private readonly hunkIds = new WeakMap<FilePatch, Map<number, string>>();
+
   /**
-   * tags the first marker of every hunk the compressed diff still shows with a new id; a file cut
-   * short keeps ids only for the hunks that begin before the cut
+   * the compressor's label for a hunk: one id per hunk however often it is compressed. an id
+   * means nothing until addEmittedHunks confirms the hunk was actually shown
    */
-  labelHunks(compressed: string, patches: FilePatch[], kind: "hunk" | "test-hunk"): string {
-    if (compressed === "") return compressed;
-    const byPath = new Map(patches.map((p) => [p.path, p]));
-    let patch: FilePatch | undefined;
-    let next = 0;
-    let left = 0;
-    return compressed
-      .split("\n")
-      .map((line) => {
-        if (line.startsWith("## ")) {
-          patch = byPath.get(line.slice(3));
-          next = 0;
-          left = 0;
-          return line;
-        }
-        if (!patch || !HUNK_MARKER.test(line)) return line;
-        if (left > 0) {
-          left--;
-          return line;
-        }
-        while (next < patch.hunks.length && hunkMarkerCount(patch.hunks[next].content) === 0)
-          next++;
-        if (next >= patch.hunks.length) return line;
-        const hunk = patch.hunks[next++];
-        left = hunkMarkerCount(hunk.content) - 1;
-        const id = `H${++this.hunks}`;
-        this.sources.set(id, { kind, pointer: hunkPointer(patch.path, hunk) });
-        return `${line} [${id}]`;
-      })
-      .join("\n");
+  readonly hunkLabel = (patch: FilePatch, hunkIndex: number): string => {
+    let ids = this.hunkIds.get(patch);
+    if (!ids) {
+      ids = new Map();
+      this.hunkIds.set(patch, ids);
+    }
+    let id = ids.get(hunkIndex);
+    if (!id) {
+      id = `H${++this.hunks}`;
+      ids.set(hunkIndex, id);
+    }
+    return id;
+  };
+
+  addEmittedHunks(emitted: EmittedHunk[], kind: "hunk" | "test-hunk"): void {
+    for (const { patch, hunkIndex } of emitted) {
+      this.sources.set(this.hunkLabel(patch, hunkIndex), {
+        kind,
+        pointer: hunkPointer(patch.path, patch.hunks[hunkIndex]),
+      });
+    }
   }
 
   addTicket(ticketId: string): string {
@@ -548,10 +581,16 @@ export class DescriptionEvidenceMap {
     return `R${this.lookups + 1}`;
   }
 
-  addLookup(tool: string, input: unknown): string {
+  addLookup(pointer: string): string {
     const id = `R${++this.lookups}`;
-    const target = lookupTarget(input);
-    this.sources.set(id, { kind: "lookup", pointer: target ? `${tool} ${target}` : tool });
+    this.sources.set(id, { kind: "lookup", pointer });
     return id;
+  }
+
+  /** forgets every lookup: an answer from a request that never saw them cannot cite them */
+  dropLookups(): void {
+    for (const id of [...this.sources.keys()]) {
+      if (id.startsWith("R")) this.sources.delete(id);
+    }
   }
 }

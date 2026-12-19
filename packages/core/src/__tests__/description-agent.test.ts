@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APICallError, RetryError, UnsupportedFunctionalityError, type Tool } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { OllamaError } from "ai-sdk-ollama";
-import { compressDiffDetailed } from "../diff/compress.js";
+import { compressDiffLabelled } from "../diff/compress.js";
 import type * as ModelModule from "../agent/model.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 import { gitEnv } from "../repo/git-env.js";
@@ -43,6 +43,7 @@ const {
 } = await import("../description/investigate.js");
 const { ToolCache, checkoutCodeSource, providerCodeSource } =
   await import("../agent/tool-cache.js");
+const { SearchUnavailableError } = await import("../agent/search-errors.js");
 const { RepoCheckout } = await import("../repo/checkout.js");
 const {
   createExploreCodeTool,
@@ -209,7 +210,7 @@ beforeEach(() => {
   resolveModelMock.mockReset();
   logMock.info.mockClear();
   logMock.warn.mockClear();
-  vi.mocked(compressDiffDetailed).mockClear();
+  vi.mocked(compressDiffLabelled).mockClear();
   vi.unstubAllEnvs();
   vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
 });
@@ -852,7 +853,7 @@ describe("description evidence", () => {
 
   it("compresses changed tests once when they fit the reserve", async () => {
     await capturePrompt([patch("src/a.ts", 2), patch("src/a.test.ts", 2)]);
-    expect(vi.mocked(compressDiffDetailed)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(compressDiffLabelled)).toHaveBeenCalledTimes(2);
   });
 
   it("states the prior-body mode", async () => {
@@ -1822,9 +1823,8 @@ describe("description evidence ids", () => {
     expect(first).toContain("[T1] PROJ-7: Load lazily");
     expect(promptText(calls[1])).toContain("[R1]\\n<untrusted-tool-output>");
 
-    expect(result.markdown).toContain(
-      "- **Caller:** loads lazily (lookup `getFileContext src/caller.ts`)",
-    );
+    // the pointer comes from what the lookup returned, never from the model's arguments
+    expect(result.markdown).toContain("- **Caller:** loads lazily (lookup `src/caller.ts`)");
     expect(result.markdown).not.toContain("Invented");
     expect(result.markdown).not.toContain("Ticketed");
     expect(result.markdown).toContain("Callers await load. _Unproven");
@@ -1865,6 +1865,141 @@ describe("description evidence ids", () => {
     });
     expect(dropped.markdown).not.toContain("How it works");
     expect(dropped.markdown).toContain("Reworks the loader.");
+  });
+
+  function cacheWith(
+    searchCode: () => Promise<{ file: string; line: number; content: string }[]>,
+    files: Record<string, string> = {},
+  ) {
+    return new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode,
+      getFileContent: async (p: string) => files[p] ?? null,
+    });
+  }
+
+  const claims = (ids: string[]) =>
+    answer({
+      safety: { condition: "Callers await load.", evidence: ids, confidence: "observed" },
+      cleared: [{ concern: "Unused export", reason: "a caller uses it", evidence: ids }],
+    });
+
+  function toolText(calls: CallOptions[]): string {
+    return JSON.stringify(calls.flatMap((c) => c.prompt.filter((m) => m.role === "tool")));
+  }
+
+  it.each([
+    ["an empty search", async () => [], { name: "searchCode", input: { query: "QUERY_TEXT" } }],
+    [
+      "an unavailable search",
+      async () => {
+        throw new SearchUnavailableError("unavailable");
+      },
+      { name: "searchCode", input: { query: "QUERY_TEXT" } },
+    ],
+    ["a missing file", async () => [], { name: "getFileContext", input: { path: "src/none.ts" } }],
+  ] as const)("gives %s no id and lets it back no claim", async (_name, search, call) => {
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0 ? toolCallsResult([call]) : textResult(claims(["R1"])),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      investigation: viewOver(factoriesOver(cacheWith(search))),
+    });
+    expect(toolText(calls)).not.toContain("[R1]");
+    expect(result.markdown).toContain("Callers await load. _Unproven");
+    expect(result.markdown).not.toContain("Cleared concerns");
+    expect(result.markdown).not.toContain("QUERY_TEXT");
+  });
+
+  it("lets a lookup that found something back observed and cleared claims, pointing at the hit", async () => {
+    const search = async () => [{ file: "src/caller.ts", line: 3, content: "await load()" }];
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([{ name: "searchCode", input: { query: "QUERY_TEXT" } }])
+        : textResult(claims(["R1"])),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      investigation: viewOver(factoriesOver(cacheWith(search))),
+    });
+    expect(toolText(calls)).toContain("[R1]");
+    expect(result.markdown).toContain("Callers await load. Observed in lookup `src/caller.ts:3`.");
+    expect(result.markdown).toContain(
+      "- **Unused export:** a caller uses it (lookup `src/caller.ts:3`)",
+    );
+    expect(result.markdown).not.toContain("QUERY_TEXT");
+  });
+
+  it("drops lookups from an abandoned tool attempt but keeps hunk and ticket ids", async () => {
+    const files = { "src/caller.ts": "CALLER_BODY" };
+    const { calls } = scriptedModel(async (options, index) => {
+      if (index === 0) {
+        return toolCallsResult([{ name: "getFileContext", input: { path: "src/caller.ts" } }]);
+      }
+      if (options.tools?.length)
+        throw new UnsupportedFunctionalityError({ functionality: "tools" });
+      return textResult(
+        answer({
+          impacts: [
+            { area: "From lookup", effect: "e", evidence: ["R1"] },
+            { area: "From hunk", effect: "e", evidence: ["H1"] },
+          ],
+          risks: [{ scenario: "From ticket", consequence: "c", check: "k", evidence: ["T1"] }],
+        }),
+      );
+    });
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      tickets: [ticket],
+      investigation: viewOver(factoriesOver(cacheWith(async () => [], files))),
+    });
+    expect(calls).toHaveLength(3);
+    expect(result.markdown).not.toContain("From lookup");
+    expect(result.markdown).toContain("From hunk");
+    expect(result.markdown).toContain("From ticket");
+  });
+
+  it.each([false, true])(
+    "fails the draft when no usable summary remains (incremental: %s)",
+    async (incremental) => {
+      scriptedModel(async () =>
+        textResult(answer({ summary: "Tests failed.", verification: ["Run the suite."] })),
+      );
+      await expect(
+        generatePRDescription(
+          standard,
+          META,
+          incremental ? "<!-- rusty-bot-description -->\n\nOld." : "",
+          {
+            incremental,
+          },
+        ),
+      ).rejects.toThrow(/no usable summary/);
+      expect(logMock.info).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: "failed" }),
+        "description draft failed",
+      );
+    },
+  );
+
+  it("counts tickets whose criteria were cut short", async () => {
+    const long: TicketInfo = { ...ticket, acceptanceCriteria: "criterion ".repeat(1_000) };
+    const { result } = await (async () => {
+      scriptedModel(async () => textResult(answer({})));
+      return {
+        result: await generatePRDescription(standard, META, "", { tickets: [long, ticket] }),
+      };
+    })();
+    expect(result.coverage).toMatchObject({
+      ticketsIncluded: 1,
+      ticketsClipped: 1,
+      ticketsOmitted: 1,
+    });
+    expect(result.markdown).toContain(
+      "1 linked ticket was not shown and 1 linked ticket was cut short",
+    );
   });
 
   it("gives a failed lookup no id", async () => {

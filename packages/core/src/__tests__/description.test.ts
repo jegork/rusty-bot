@@ -2,12 +2,13 @@ import { describe, it, expect } from "vitest";
 import { z } from "zod";
 import { PRDescriptionOutputSchema, type PRDescriptionOutput } from "../description/schema.js";
 import {
+  claimsCheckOutcome,
   renderBriefingBlocks,
   validateBriefing,
   type EvidenceLookup,
 } from "../description/briefing.js";
 import { DescriptionEvidenceMap, type EvidenceSource } from "../description/investigate.js";
-import { compressDiffDetailed } from "../diff/compress.js";
+import { compressDiffLabelled } from "../diff/compress.js";
 import {
   shouldGenerateDescription,
   isBotGeneratedDescription,
@@ -360,6 +361,15 @@ describe("formatDescription", () => {
     expect(result).not.toMatch(/## Summary|## Changes|\| File \|/);
   });
 
+  it("refuses to render a briefing with no usable opening summary", () => {
+    expect(() =>
+      formatDescription(briefing({ summary: "  ", verification: ["Run the tests."] })),
+    ).toThrow(/no usable summary/);
+    expect(() =>
+      formatDescription(briefing({ summary: "\u200b" }), "old", { incremental: true }),
+    ).toThrow(/no usable summary/);
+  });
+
   it("never renders an empty heading", () => {
     const result = formatDescription(
       briefing({
@@ -405,10 +415,16 @@ describe("formatDescription", () => {
 
   it("adds a short coverage caveat when inputs were clipped, left out or not shown", () => {
     const result = formatDescription(briefing({ summary: "S." }), undefined, {
-      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1 } as any,
+      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1, ticketsClipped: 0 } as any,
     });
     expect(result).toContain(
       "_Written from a partial view: 2 of 5 changed files were cut short or left out and 1 linked ticket was not shown, so claims about them are unchecked._",
+    );
+    const tickets = formatDescription(briefing({ summary: "S." }), undefined, {
+      coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 2, ticketsClipped: 1 } as any,
+    });
+    expect(tickets).toContain(
+      "_Written from a partial view: 2 linked tickets were not shown and 1 linked ticket was cut short, so claims about them are unchecked._",
     );
   });
 
@@ -513,11 +529,8 @@ describe("formatDescription", () => {
 describe("validateBriefing", () => {
   function evidenceMap() {
     const map = new DescriptionEvidenceMap();
-    map.labelHunks(
-      "## src/a.ts\n__new hunk__\n1 +x",
-      [hunkPatch("src/a.ts", [[1, 0, 1, 1, "+x"]])],
-      "hunk",
-    );
+    const patch = hunkPatch("src/a.ts", [[1, 0, 1, 1, "+x"]]);
+    map.addEmittedHunks(compressDiffLabelled([patch], 1_000, map.hunkLabel).emittedHunks, "hunk");
     map.addTicket("PROJ-7");
     return map;
   }
@@ -621,6 +634,58 @@ describe("validateBriefing", () => {
     expect(drops.runClaims).toBe(4);
   });
 
+  it("applies the same policy to diagram nodes and edges, omitting the whole diagram", () => {
+    const base = {
+      kind: "flow" as const,
+      nodes: ["Loader", "Parser", "Cache"],
+      edges: [
+        { from: 0, to: 1, label: "reads", evidence: ["H1"] },
+        { from: 1, to: 2, label: "stores", evidence: ["H1"] },
+      ],
+    };
+    const node = validateBriefing(
+      briefing({ summary: "S.", diagram: { ...base, nodes: ["Loader", "Tests passed", "Cache"] } }),
+      evidenceMap(),
+    );
+    expect(node.briefing.diagram).toBeNull();
+    const edge = validateBriefing(
+      briefing({
+        summary: "S.",
+        diagram: { ...base, edges: [base.edges[0], { ...base.edges[1], label: "build failed" }] },
+      }),
+      evidenceMap(),
+    );
+    expect(edge.briefing.diagram).toBeNull();
+    expect(edge.drops.runClaims).toBe(1);
+  });
+
+  it("keeps ordinary text and punctuation exactly when nothing is removed", () => {
+    const summary =
+      "Handles e.g. empty bodies; keeps (most) text: as-is! The build now passes flags to Vite.";
+    const { briefing: out } = validateBriefing(briefing({ summary }), evidenceMap());
+    expect(out.summary).toBe(summary);
+    const cut = validateBriefing(
+      briefing({ summary: "Fixes v1.2 parsing. Tests failed. Keeps U.S. dates." }),
+      evidenceMap(),
+    );
+    expect(cut.briefing.summary).toBe("Fixes v1.2 parsing. Keeps U.S. dates.");
+  });
+
+  it("shows observed safety with its code, ahead of any tickets", () => {
+    const map = evidenceMap();
+    map.addTicket("PROJ-8");
+    map.addTicket("PROJ-9");
+    const { briefing: out } = validateBriefing(
+      briefing({
+        summary: "S.",
+        safety: { condition: "Holds.", evidence: ["T1", "T2", "T3", "H1"], confidence: "observed" },
+      }),
+      map,
+    );
+    const result = formatDescription(out, undefined, { evidence: map });
+    expect(result).toContain("Holds. Observed in `src/a.ts:1`.");
+  });
+
   it("drops diagram edges no code backs", () => {
     const { briefing: out, drops } = validateBriefing(
       briefing({
@@ -668,7 +733,7 @@ function hunkPatch(path: string, hunks: [number, number, number, number, string]
   };
 }
 
-describe("DescriptionEvidenceMap.labelHunks", () => {
+describe("DescriptionEvidenceMap hunk ids", () => {
   const patches = [
     hunkPatch("src/a.ts", [
       [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
@@ -678,13 +743,11 @@ describe("DescriptionEvidenceMap.labelHunks", () => {
     hunkPatch("src/b.ts", [[5, 0, 5, 1, "+b"]]),
   ];
 
-  it("tags the first marker of each shown hunk and records where it is", () => {
-    const { compressed } = compressDiffDetailed(patches, 10_000);
+  it("records only the hunks the compressor emitted, with where they are", () => {
     const map = new DescriptionEvidenceMap();
-    const labelled = map.labelHunks(compressed, patches, "hunk");
-    expect(labelled.match(/\[H\d+\]/g)).toEqual(["[H1]", "[H2]", "[H3]", "[H4]"]);
-    expect(labelled).toContain("__new hunk__ [H1]");
-    expect(labelled).toMatch(/__old hunk__\n2 -old/);
+    const result = compressDiffLabelled(patches, 10_000, map.hunkLabel);
+    map.addEmittedHunks(result.emittedHunks, "hunk");
+    expect(result.compressed.match(/\[H\d+\]/g)).toEqual(["[H1]", "[H2]", "[H3]", "[H4]"]);
     expect([1, 2, 3, 4].map((i) => map.get(`H${i}`)?.pointer)).toEqual([
       "src/a.ts:1-2",
       "src/a.ts:20 (removed)",
@@ -693,17 +756,49 @@ describe("DescriptionEvidenceMap.labelHunks", () => {
     ]);
   });
 
-  it("gives no id to hunks a clipped file never shows", () => {
+  it("keeps one id per hunk across repeated compression and none for a hunk never shown", () => {
     const big = hunkPatch("src/big.ts", [
       [1, 0, 1, 40, Array.from({ length: 40 }, (_, i) => `+line ${i}`).join("\n")],
       [100, 0, 100, 1, "+late"],
     ]);
-    const { compressed, clippedPaths } = compressDiffDetailed([big], 60);
-    expect(clippedPaths).toEqual(["src/big.ts"]);
     const map = new DescriptionEvidenceMap();
-    map.labelHunks(compressed, [big], "test-hunk");
+    compressDiffLabelled([big], 10_000, map.hunkLabel);
+    const clipped = compressDiffLabelled([big], 60, map.hunkLabel);
+    expect(clipped.clippedPaths).toEqual(["src/big.ts"]);
+    map.addEmittedHunks(clipped.emittedHunks, "test-hunk");
     expect(map.get("H1")).toEqual({ kind: "test-hunk", pointer: "src/big.ts:1-40" });
     expect(map.get("H2")).toBeUndefined();
+    expect(map.size).toBe(1);
+  });
+});
+
+describe("claimsCheckOutcome", () => {
+  it.each([
+    "Tests failed.",
+    "Tests passed",
+    "Tests passed locally.",
+    "All tests pass.",
+    "The suite was run in CI.",
+    "CI is green now.",
+    "The new test passes.",
+    "The build fails on Windows.",
+    "Lint succeeded",
+    "Passing tests confirm the fix.",
+  ])("treats %j as a claim that a check ran", (text) => {
+    expect(claimsCheckOutcome(text)).toBe(true);
+  });
+
+  it.each([
+    "Verify that the build passes",
+    "Confirm the loader tests pass.",
+    "Run pnpm test for the loader.",
+    "The build now passes flags to Vite",
+    "The loader passes options to the parser.",
+    "If tests fail, the job retries.",
+    "Adds a test for the empty body case.",
+    "Whitespace-only PR bodies now qualify for generation.",
+  ])("does not treat %j as a claim", (text) => {
+    expect(claimsCheckOutcome(text)).toBe(false);
   });
 });
 
@@ -928,9 +1023,29 @@ describe("formatTickets", () => {
   });
 
   it("includes titles and acceptance criteria only", () => {
-    const { text, included } = formatTickets([ticket(1, "must work"), ticket(2)]);
+    const { text, included, clipped } = formatTickets([ticket(1, "must work"), ticket(2)]);
+    expect(clipped).toBe(0);
     expect(text).toBe("[T1] T-1: title 1\nAcceptance criteria:\nmust work\n\n[T2] T-2: title 2");
     expect(included).toBe(2);
+  });
+
+  it("never counts a ticket cut before its identifier and some of its text", () => {
+    const two = [
+      { id: "A", source: "jira" as const, title: "B", description: "", labels: [] },
+      { id: "C", source: "jira" as const, title: "D", description: "", labels: [] },
+    ];
+    expect(formatTickets(two, 17)).toEqual({
+      text: "[T1] A: B",
+      included: 1,
+      omitted: 1,
+      clipped: 0,
+    });
+    // room for the label, the id and one character of title
+    const fits = formatTickets(
+      [two[0], { ...two[1], title: "Dragons everywhere" }],
+      "[T1] A: B".length + 2 + "[T2] C: D…".length,
+    );
+    expect(fits).toEqual({ text: "[T1] A: B\n\n[T2] C: D…", included: 2, omitted: 0, clipped: 1 });
   });
 
   it("stays within the character limit", () => {

@@ -1,3 +1,4 @@
+import { claimsCheckOutcome, sourcePointers, type EvidenceLookup } from "./briefing.js";
 import type { DescriptionDiagram } from "./schema.js";
 
 /** how a platform shows the How it works graph: mermaid where it renders, readable text elsewhere */
@@ -67,7 +68,7 @@ const CONTROL_WORDS = new Set(
 export interface CheckedDiagram {
   kind: DescriptionDiagram["kind"];
   nodes: string[];
-  edges: { from: number; to: number; label: string }[];
+  edges: { from: number; to: number; label: string; evidence: string[] }[];
 }
 
 export type DiagramCheck = { ok: true; diagram: CheckedDiagram } | { ok: false; reason: string };
@@ -127,6 +128,7 @@ export function checkDiagram(
   for (const raw of diagram.nodes) {
     const label = cleanLabel(raw);
     if (label === null) return { ok: false, reason: "invalid node label" };
+    if (claimsCheckOutcome(label)) return { ok: false, reason: "run claim" };
     nodes.push(label);
   }
   if (new Set(nodes.map((n) => n.toLowerCase())).size !== nodes.length) {
@@ -144,12 +146,13 @@ export function checkDiagram(
     if (e.from === e.to && diagram.kind !== "state") return { ok: false, reason: "self loop" };
     const label = cleanLabel(e.label);
     if (label === null) return { ok: false, reason: "invalid edge label" };
+    if (claimsCheckOutcome(label)) return { ok: false, reason: "run claim" };
     if (!supported(e.evidence)) continue;
     // a repeated connection says nothing new, except in a sequence where order is the content
     const key = `${e.from}>${e.to}>${label.toLowerCase()}`;
     if (diagram.kind !== "sequence" && seen.has(key)) continue;
     seen.add(key);
-    edges.push({ from: e.from, to: e.to, label });
+    edges.push({ from: e.from, to: e.to, label, evidence: e.evidence });
   }
   if (edges.length < MIN_DIAGRAM_EDGES || edges.length > MAX_DIAGRAM_EDGES) {
     return { ok: false, reason: "edge count" };
@@ -194,16 +197,33 @@ export function diagramText(d: CheckedDiagram): string {
     .join("\n");
 }
 
-/** the How it works body, or null when the graph is missing or not worth showing */
+const MAX_DIAGRAM_SOURCES = 5;
+
+/**
+ * the How it works body, or null when the graph is missing or not worth showing. with this run's
+ * evidence an edge needs code behind it, and the code it cites is listed once after the graph
+ */
 export function renderDiagram(
   diagram: DescriptionDiagram | null,
   format: DiagramFormat,
-  supported?: (ids: string[]) => boolean,
+  evidence?: EvidenceLookup,
 ): string | null {
   if (!diagram) return null;
+  const supported = evidence
+    ? (ids: string[]) => sourcePointers(evidence, ids, { withTickets: false }).length > 0
+    : undefined;
   const checked = checkDiagram(diagram, supported);
   if (!checked.ok) return null;
-  return format === "mermaid"
-    ? "```mermaid\n" + compileMermaid(checked.diagram) + "\n```"
-    : diagramText(checked.diagram);
+  const body =
+    format === "mermaid"
+      ? "```mermaid\n" + compileMermaid(checked.diagram) + "\n```"
+      : diagramText(checked.diagram);
+  const sources = evidence
+    ? sourcePointers(
+        evidence,
+        checked.diagram.edges.flatMap((e) => e.evidence),
+        { max: MAX_DIAGRAM_SOURCES, withTickets: false },
+      )
+    : [];
+  return sources.length > 0 ? `${body}\n\nSources: ${sources.join(", ")}` : body;
 }

@@ -1,4 +1,4 @@
-import { compressDiffDetailed } from "../diff/compress.js";
+import { compressDiffLabelled } from "../diff/compress.js";
 import {
   resolveModelConfig,
   getModelDisplayName,
@@ -28,7 +28,12 @@ import {
   type DescriptionToolStats,
 } from "./investigate.js";
 import { MAX_DESCRIPTION_STEPS } from "./budget.js";
-import { renderBriefingBlocks, validateBriefing, type EvidenceLookup } from "./briefing.js";
+import {
+  renderBriefingBlocks,
+  validateBriefing,
+  type BriefingDrops,
+  type EvidenceLookup,
+} from "./briefing.js";
 import { renderDiagram, type DiagramFormat } from "./diagram.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 import type { CodeGraphIndex } from "../repo/codegraph.js";
@@ -55,6 +60,8 @@ export interface DescriptionCoverage {
   inventoryOmitted: number;
   ticketsIncluded: number;
   ticketsOmitted: number;
+  /** tickets shown only in part */
+  ticketsClipped: number;
   /** null when the PR's own commits could not be read */
   commitSubjects: number | null;
   priorBody: "none" | "replace" | "augment";
@@ -113,15 +120,13 @@ export function formatDescription(
   options?: FormatDescriptionOptions,
 ): string {
   const evidence = options?.evidence;
-  // with this run's evidence an edge needs code behind it; without it, any cited id
-  const supported = evidence
-    ? (ids: string[]) => ids.some((i) => (evidence.get(i)?.kind ?? "ticket") !== "ticket")
-    : undefined;
   const blocks = renderBriefingBlocks(output, {
     ...(evidence && { evidence }),
     ...(options?.coverage && { coverage: options.coverage }),
-    howItWorks: renderDiagram(output.diagram, options?.diagramFormat ?? "text", supported),
+    howItWorks: renderDiagram(output.diagram, options?.diagramFormat ?? "text", evidence),
   });
+  // a marker with nothing to open on would replace a description with an empty one
+  if (blocks[0]?.section !== "summary") throw new Error("description has no usable summary");
   const parts: string[] = [DESCRIPTION_MARKER, ...blocks.map((b) => b.markdown)];
 
   // augment mode skips the wrap entirely: the model's output already merged the
@@ -195,12 +200,20 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
   const withDiff = patches.filter(hasTextualDiff);
   const tests = withDiff.filter((p) => isTestPath(p.path));
   const others = withDiff.filter((p) => !isTestPath(p.path));
-  const testFirst = compressDiffDetailed(tests, TEST_DIFF_RESERVE_TOKENS);
-  const main = compressDiffDetailed(others, MAX_DESCRIPTION_TOKENS - testFirst.usedTokens);
+  // hunk ids are printed and budgeted by the compressor and recorded only for hunks it showed
+  const map = new DescriptionEvidenceMap();
+  const testFirst = compressDiffLabelled(tests, TEST_DIFF_RESERVE_TOKENS, map.hunkLabel);
+  const main = compressDiffLabelled(
+    others,
+    MAX_DESCRIPTION_TOKENS - testFirst.usedTokens,
+    map.hunkLabel,
+  );
   const testComplete = testFirst.clippedPaths.length === 0 && testFirst.skippedFiles.length === 0;
   const testSection = testComplete
     ? testFirst
-    : compressDiffDetailed(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens);
+    : compressDiffLabelled(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens, map.hunkLabel);
+  map.addEmittedHunks(main.emittedHunks, "hunk");
+  map.addEmittedHunks(testSection.emittedHunks, "test-hunk");
 
   const clipped = new Set([...main.clippedPaths, ...testSection.clippedPaths]);
   // a heading alone says nothing about the change, so it never counts as shown
@@ -221,11 +234,10 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
           ? "test"
           : "full",
   }));
-  const map = new DescriptionEvidenceMap();
   return {
     map,
-    diff: map.labelHunks(main.compressed, others, "hunk"),
-    testDiff: map.labelHunks(testSection.compressed, tests, "test-hunk"),
+    diff: main.compressed,
+    testDiff: testSection.compressed,
     inventory,
     fullyShown: inventory.filter((e) => e.shown === "full" || e.shown === "test").length,
     clipped: clipped.size,
@@ -322,6 +334,8 @@ export async function generatePRDescription(
 
   let parsed: PRDescriptionOutput;
   let finalCoverage: DescriptionCoverage;
+  let markdown: string;
+  let drops: BriefingDrops;
   try {
     const commits = range ? await untilAborted(readPrCommitSubjects(range), abortSignal) : null;
     const inventory = formatPathInventory(evidence.inventory);
@@ -336,6 +350,7 @@ export async function generatePRDescription(
       inventoryOmitted: inventory.omitted,
       ticketsIncluded: tickets.included,
       ticketsOmitted: tickets.omitted,
+      ticketsClipped: tickets.clipped,
       commitSubjects: commits ? commits.length : null,
       priorBody: hasPrior ? (incremental ? "augment" : "replace") : "none",
     };
@@ -407,6 +422,8 @@ export async function generatePRDescription(
           { model: modelName },
           "model rejected tools; writing the description without them",
         );
+        // the answer comes from a request that never saw the lookups, so they back nothing
+        evidence.map.dropLookups();
         response = await generateStructured(single);
         stopReason = "tools-unsupported";
       }
@@ -422,6 +439,14 @@ export async function generatePRDescription(
       throw new Error("description generation returned no completed answer");
     }
     parsed = response.object;
+    const validated = validateBriefing(parsed, evidence.map);
+    drops = validated.drops;
+    markdown = formatDescription(validated.briefing, existingDescription, {
+      incremental,
+      evidence: evidence.map,
+      coverage: finalCoverage,
+      diagramFormat: options?.diagramFormat ?? "text",
+    });
   } catch (err) {
     stopReason = abortSignal?.aborted ? "aborted" : "failed";
     // the caller owns the warning; this is the run's one bounded summary
@@ -429,15 +454,9 @@ export async function generatePRDescription(
     throw err;
   }
 
-  const { briefing, drops } = validateBriefing(parsed, evidence.map);
   log.info({ ...summary(), evidenceIds: evidence.map.size, dropped: drops }, "drafted description");
   return {
-    markdown: formatDescription(briefing, existingDescription, {
-      incremental,
-      evidence: evidence.map,
-      coverage: finalCoverage,
-      diagramFormat: options?.diagramFormat ?? "text",
-    }),
+    markdown,
     modelUsed: modelName,
     tokenCount,
     coverage: finalCoverage,

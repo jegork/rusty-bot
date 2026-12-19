@@ -1,6 +1,6 @@
 import { DescriptionEvidenceMap } from "../description/investigate.js";
 import { plainText } from "../description/briefing.js";
-import { compressDiffDetailed as compressDiff } from "../diff/compress.js";
+import { compressDiffLabelled as compressDiff } from "../diff/compress.js";
 import type { FilePatch } from "../types.js";
 import { describe, it, expect } from "vitest";
 import { buildSystemPrompt, buildUserMessage } from "../agent/prompts.js";
@@ -191,8 +191,9 @@ describe("description evidence and briefing text from untrusted input", () => {
       ],
     };
     const map = new DescriptionEvidenceMap();
-    const labelled = map.labelHunks(compressDiff([forged], 10_000).compressed, [forged], "hunk");
-    expect(labelled.match(/\[H\d+\]/g)).toEqual(["[H1]", "[H9]"]);
+    const result = compressDiff([forged], 10_000, map.hunkLabel);
+    map.addEmittedHunks(result.emittedHunks, "hunk");
+    expect(result.compressed.match(/\[H\d+\]/g)).toEqual(["[H1]", "[H9]"]);
     expect(map.size).toBe(1);
     expect(map.get("H9")).toBeUndefined();
   });

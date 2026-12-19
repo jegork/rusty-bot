@@ -19,6 +19,8 @@ export interface BriefingCoverage {
   clipped: number;
   omitted: number;
   ticketsOmitted: number;
+  /** tickets shown only in part, their criteria cut short */
+  ticketsClipped: number;
 }
 
 export type BriefingSection =
@@ -50,25 +52,55 @@ export interface BriefingDrops {
   runClaims: number;
 }
 
-const RESULT_WORD =
-  /\b(?:passed|passes|passing|succeeded|succeeds|is green|are green|went green|were run|was run|ran)\b/i;
-const CHECK_WORD = /\b(?:tests?|specs?|suites?|ci|checks?|builds?|pipelines?|lint)\b/i;
-const BARE_PASS = /\btests?\s+(?:now\s+|all\s+)?pass\b/i;
-const SUGGESTION = /\b(?:confirm|check|ensure|verify|make sure|see whether|see if)\b/i;
+const CHECK_NOUN =
+  "(?:(?:unit|integration|e2e|end-to-end)\\s+)?(?:tests?|specs?|suites?|ci|builds?|checks?|lint(?:ing|er)?|pipelines?|typechecks?|test\\s+runs?)";
+const OUTCOME =
+  "(?:pass(?:es|ed)?|fail(?:s|ed)?|succeed(?:s|ed)?|ran|broke|breaks?|(?:is|are|was|were|been|be|went|turned|stays?|remains?)\\s+(?:run|green|red|broken|passing|failing|successful|clean))";
+// a verb followed by an object ("passes flags to vite") describes behavior, not a result
+const AFTER_OUTCOME =
+  "(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|when|against|and|but|so|as|here|there|today|too|also|anymore|yet)\\b)";
+// up to four words between subject and verb, none of them a modal that makes it hypothetical
+const GAP = "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to)\\b)[\\w'-]+){0,4}?";
+const OUTCOME_CLAIM = new RegExp(`\\b${CHECK_NOUN}\\b${GAP}\\s+${OUTCOME}${AFTER_OUTCOME}`, "i");
+const RESULT_ADJECTIVE = new RegExp(
+  `\\b(?:passing|failing|green|successful|broken)\\s+${CHECK_NOUN}\\b`,
+  "i",
+);
+const INSTRUCTION =
+  /^\s*(?:please\s+)?(?:verify|confirm|check|ensure|make sure|run|rerun|re-run|see|try|watch|look|test|wait)\b/i;
+const HYPOTHETICAL =
+  /\b(?:if|when|whenever|unless|until|once|whether|before)\s+(?:[\w'-]+\s+){0,3}$/i;
+
+// a new sentence starts after end punctuation and whitespace, before a capital, digit or quote;
+// "e.g. tests" or "U.S. dates" stay one sentence
+function splitSentences(text: string): string[] {
+  return text.split(/(?<=[.!?])\s+(?=[A-Z0-9"'(`[])/);
+}
+
+function sentenceClaims(sentence: string): boolean {
+  if (INSTRUCTION.test(sentence)) return false;
+  if (RESULT_ADJECTIVE.test(sentence)) return true;
+  const match = OUTCOME_CLAIM.exec(sentence);
+  return match !== null && !HYPOTHETICAL.test(sentence.slice(0, match.index));
+}
 
 /**
- * nothing is executed while writing, so any sentence saying a test, build or check ran or passed
- * is unsupported by construction; a suggestion to confirm that something passes is not a claim
+ * true when the text states how a test, build or check came out. nothing is executed while
+ * writing, so such a statement is unsupported by construction. instructions ("verify that the
+ * build passes"), conditions ("if tests fail") and behavior ("the build now passes flags to vite")
+ * are not claims. this is a word-pattern heuristic, not proof: it can miss unusual phrasing and
+ * may drop a sentence that only reads like a result
  */
-export function claimsCheckRan(text: string): boolean {
-  if (RESULT_WORD.test(text) && CHECK_WORD.test(text)) return true;
-  return BARE_PASS.test(text) && !SUGGESTION.test(text);
+export function claimsCheckOutcome(text: string): boolean {
+  return splitSentences(text).some(sentenceClaims);
 }
 
 function withoutRunClaims(text: string): { text: string; removed: number } {
-  const sentences = text.match(/[^.!?]+[.!?]*\s*/g) ?? [];
-  const kept = sentences.filter((s) => !claimsCheckRan(s));
-  return { text: kept.join("").trim(), removed: sentences.length - kept.length };
+  const sentences = splitSentences(text);
+  const kept = sentences.filter((s) => !sentenceClaims(s));
+  // untouched text keeps its exact spacing and punctuation
+  if (kept.length === sentences.length) return { text, removed: 0 };
+  return { text: kept.join(" ").trim(), removed: sentences.length - kept.length };
 }
 
 function supports(evidence: EvidenceLookup, ids: string[], allowTickets: boolean): string[] {
@@ -94,7 +126,7 @@ export function validateBriefing(
 ): { briefing: PRDescriptionOutput; drops: BriefingDrops } {
   let runClaims = 0;
   const noRunClaim = (...texts: string[]) => {
-    const ok = !texts.some(claimsCheckRan);
+    const ok = !texts.some(claimsCheckOutcome);
     if (!ok) runClaims++;
     return ok;
   };
@@ -143,6 +175,10 @@ export function validateBriefing(
 
   let diagram = output.diagram;
   let diagramEdges = 0;
+  // one unsafe label makes the whole picture unsafe, so the diagram goes rather than the label
+  if (diagram && !noRunClaim(...diagram.nodes, ...diagram.edges.map((e) => e.label))) {
+    diagram = null;
+  }
   if (diagram) {
     const edges = diagram.edges.filter((e) => isImplementation(evidence, e.evidence));
     diagramEdges = diagram.edges.length - edges.length;
@@ -250,19 +286,39 @@ function pointerText(source: EvidenceSource): string {
   }
 }
 
-function pointers(evidence: EvidenceLookup, ids: string[]): string[] {
+const SOURCE_ORDER: Record<EvidenceSource["kind"], number> = {
+  hunk: 0,
+  "test-hunk": 1,
+  lookup: 2,
+  ticket: 3,
+};
+
+/** at most `max` distinct pointers, code first, so a ticket never hides the code behind a claim */
+export function sourcePointers(
+  evidence: EvidenceLookup,
+  ids: string[],
+  options: { max?: number; withTickets?: boolean } = {},
+): string[] {
+  const max = options.max ?? MAX_POINTERS;
+  const sources = ids
+    .map((id) => evidence.get(id))
+    .filter((s): s is EvidenceSource => s !== undefined)
+    .filter((s) => options.withTickets !== false || s.kind !== "ticket")
+    .sort((a, b) => SOURCE_ORDER[a.kind] - SOURCE_ORDER[b.kind]);
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const id of ids) {
-    const source = evidence.get(id);
-    if (!source) continue;
+  for (const source of sources) {
     const text = pointerText(source);
     if (seen.has(text)) continue;
     seen.add(text);
     out.push(text);
-    if (out.length === MAX_POINTERS) break;
+    if (out.length === max) break;
   }
   return out;
+}
+
+function pointers(evidence: EvidenceLookup, ids: string[]): string[] {
+  return sourcePointers(evidence, ids);
 }
 
 function cite(list: string[]): string {
@@ -285,6 +341,11 @@ function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
   if (coverage.ticketsOmitted > 0) {
     parts.push(
       `${coverage.ticketsOmitted} linked ${coverage.ticketsOmitted === 1 ? "ticket was" : "tickets were"} not shown`,
+    );
+  }
+  if (coverage.ticketsClipped > 0) {
+    parts.push(
+      `${coverage.ticketsClipped} linked ${coverage.ticketsClipped === 1 ? "ticket was" : "tickets were"} cut short`,
     );
   }
   return parts.length > 0
@@ -335,7 +396,8 @@ export function renderBriefingBlocks(
   const safety = output.safety;
   const condition = safety ? plainText(safety.condition) : "";
   if (safety && condition) {
-    const sources = pointers(evidence, safety.evidence);
+    // an observed assumption is shown with the code that shows it, never with tickets alone
+    const sources = sourcePointers(evidence, safety.evidence, { withTickets: false });
     const observed = safety.confidence === "observed" && sources.length > 0;
     add(
       "what-must-hold",

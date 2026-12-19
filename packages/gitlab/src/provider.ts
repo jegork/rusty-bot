@@ -14,6 +14,7 @@ import {
   extractPriorReviewContext,
   formatInlineComment,
   logger,
+  markDiffIncomplete,
   SearchUnavailableError,
 } from "@rusty-bot/core";
 import type { z } from "zod";
@@ -28,6 +29,7 @@ import {
   GitLabSearchResultSchema,
   GitLabTreeSchema,
 } from "./schemas.js";
+import type { GitLabDiffEntrySchema } from "./schemas.js";
 
 const BOT_MARKER = "<!-- rusty-bot-review -->";
 const LAST_SHA_MARKER_RE = /<!--\s*rusty-bot:last-sha:([0-9a-f]{7,64})\s*-->/i;
@@ -59,6 +61,23 @@ function snapshotDiffRefs(
     start_sha: refs?.start_sha ?? null,
     head_sha: refs?.head_sha ?? null,
   };
+}
+
+/**
+ * an entry whose change the readers do not show: a deleted file, content gitlab withheld as too
+ * large or collapsed, or an entry with no diff at all, such as a bare rename or mode change
+ */
+function isWithheld(entry: z.infer<typeof GitLabDiffEntrySchema>): boolean {
+  return (
+    entry.deleted_file === true ||
+    entry.too_large === true ||
+    entry.collapsed === true ||
+    entry.diff === ""
+  );
+}
+
+function descriptionOf(data: { description?: string | null }): string {
+  return data.description ?? "";
 }
 
 function sameDiffRefs(a: DiffRefsSnapshot, b: DiffRefsSnapshot): boolean {
@@ -223,7 +242,7 @@ export class GitLabProvider implements GitProvider {
     return {
       id: String(data.iid),
       title: data.title,
-      description: data.description ?? "",
+      description: descriptionOf(data),
       author: data.author?.username ?? data.author?.name ?? "",
       sourceBranch: data.source_branch,
       targetBranch: data.target_branch,
@@ -233,15 +252,34 @@ export class GitLabProvider implements GitProvider {
   }
 
   /**
+   * rereads the MR body and head without touching cachedDiffRefs or metadataDiffRefs, so inline
+   * anchors and the drift check keep what getPRMetadata captured
+   */
+  async readDescriptionSnapshot(
+    signal?: AbortSignal,
+  ): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.request(
+      this.mrBase,
+      GitLabMergeRequestSchema,
+      signal ? { signal } : undefined,
+    );
+    return { description: descriptionOf(data), headSha: data.sha ?? null };
+  }
+
+  /**
    * rereads the MR without touching cachedDiffRefs, so inline anchors stay on the diff this
    * run captured. a moved head, a retarget or base/start/head refs that differ from what
    * getPRMetadata saw (absent or partial ones included) or from the posting anchors are drift.
    */
-  async checkRevisionUnchanged(captured: {
-    headSha: string;
-    targetBranch: string;
-  }): Promise<string | null> {
-    const data = await this.request(this.mrBase, GitLabMergeRequestSchema);
+  async checkRevisionUnchanged(
+    captured: { headSha: string; targetBranch: string },
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const data = await this.request(
+      this.mrBase,
+      GitLabMergeRequestSchema,
+      signal ? { signal } : undefined,
+    );
     if (!data.sha) return `the MR head sha disappeared (expected ${captured.headSha})`;
     if (data.sha !== captured.headSha) {
       return `the MR head moved from ${captured.headSha} to ${data.sha}`;
@@ -257,16 +295,38 @@ export class GitLabProvider implements GitProvider {
   }
 
   async getDiff(): Promise<FilePatch[]> {
+    const patches = await this.readFullDiff();
+
+    // /diffs doesn't include diff_refs — fetch them from the MR endpoint so
+    // postInlineComments has them available for positioned discussions.
+    if (!this.cachedDiffRefs) {
+      await this.ensureDiffRefs();
+    }
+
+    return patches;
+  }
+
+  /**
+   * the whole MR's diff with no side effects: unlike getDiff it never fills the diff refs inline
+   * comments anchor to, so a read for the description writer cannot move the review's anchors
+   */
+  async readFullDiff(signal?: AbortSignal): Promise<FilePatch[]> {
     // /merge_requests/:iid/diffs (paginated, flat array). The deprecated
     // /changes endpoint is removed in API v5 — use this instead. unidiff=true
     // forces the portable unified diff format.
     const PER_PAGE = 50;
     const patches: FilePatch[] = [];
+    let incomplete = false;
     for (let page = 1; ; page++) {
       const url = `${this.mrBase}/diffs?per_page=${PER_PAGE}&page=${page}&unidiff=true`;
-      const entries = await this.request(url, GitLabMergeRequestDiffsSchema);
+      const entries = await this.request(
+        url,
+        GitLabMergeRequestDiffsSchema,
+        signal ? { signal } : undefined,
+      );
       if (entries.length === 0) break;
       for (const entry of entries) {
+        if (isWithheld(entry)) incomplete = true;
         if (entry.deleted_file) continue;
         const path = entry.new_path;
         if (entry.diff.includes("Binary files") && entry.diff.includes("differ")) {
@@ -278,14 +338,7 @@ export class GitLabProvider implements GitProvider {
       }
       if (entries.length < PER_PAGE) break;
     }
-
-    // /diffs doesn't include diff_refs — fetch them from the MR endpoint so
-    // postInlineComments has them available for positioned discussions.
-    if (!this.cachedDiffRefs) {
-      await this.ensureDiffRefs();
-    }
-
-    return patches;
+    return incomplete ? markDiffIncomplete(patches) : patches;
   }
 
   async getDiffSinceSha(sinceSha: string, headSha: string): Promise<FilePatch[] | null> {
@@ -296,7 +349,10 @@ export class GitLabProvider implements GitProvider {
       )}&to=${encodeURIComponent(headSha)}&unidiff=true`;
       const compare = await this.request(url, GitLabRepositoryCompareSchema);
       const patches: FilePatch[] = [];
+      // the review keeps using what came back; only the description writer needs to know it is partial
+      let incomplete = compare.compare_timeout === true;
       for (const d of compare.diffs ?? []) {
+        if (isWithheld(d)) incomplete = true;
         if (d.deleted_file || !d.diff) continue;
         const path = d.new_path;
         if (d.diff.includes("Binary files") && d.diff.includes("differ")) {
@@ -306,7 +362,7 @@ export class GitLabProvider implements GitProvider {
         const { hunks, additions, deletions } = parseGitLabFileDiff(d.diff);
         patches.push({ path, hunks, additions, deletions, isBinary: false });
       }
-      return patches;
+      return incomplete ? markDiffIncomplete(patches) : patches;
     } catch (err) {
       log.warn(
         { err, sinceSha, headSha },
@@ -316,12 +372,12 @@ export class GitLabProvider implements GitProvider {
     }
   }
 
-  async getMergeBase(ref: string, otherRef: string): Promise<string | null> {
+  async getMergeBase(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null> {
     try {
       const url =
         `${this.projectBase}/repository/merge_base?refs[]=${encodeURIComponent(ref)}` +
         `&refs[]=${encodeURIComponent(otherRef)}`;
-      return (await this.request(url, GitLabCommitRefSchema)).id;
+      return (await this.request(url, GitLabCommitRefSchema, signal ? { signal } : undefined)).id;
     } catch (err) {
       log.warn({ err, ref, otherRef }, "could not resolve merge base");
       return null;

@@ -21,6 +21,8 @@ export interface BriefingCoverage {
   ticketsOmitted: number;
   /** tickets shown only in part, their criteria cut short */
   ticketsClipped: number;
+  /** the diff read is known to leave changes out, such as deletions or a cut-off listing */
+  readIncomplete?: boolean;
 }
 
 export type BriefingSection =
@@ -34,7 +36,9 @@ export type BriefingSection =
   | "breaking-changes"
   | "migration-notes"
   | "how-to-verify"
-  | "coverage";
+  | "coverage"
+  /** a note naming the sections left out to fit the platform's length limit */
+  | "omitted";
 
 /** one self-contained piece of markdown; a caller over a platform limit can drop whole blocks */
 export interface BriefingBlock {
@@ -278,13 +282,33 @@ function escapeMarkdown(text: string): string {
 
 function clip(text: string, max: number): string {
   if (text.length <= max) return text;
-  const cut = text.slice(0, max - 1);
+  let cut = text.slice(0, max - 1);
+  // never leave half of a surrogate pair behind
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
   const space = cut.lastIndexOf(" ");
   return (space > max / 2 ? cut.slice(0, space) : cut) + "…";
 }
 
+/**
+ * generated prose in a code span: shown as written, so a run that keeps the prose word for word
+ * renders the same bytes again. only a comment opener, which would read as a second marker in
+ * the stored body, is broken, and its stable stand-in never matches again. the spans plainText
+ * picks out hold no backtick
+ */
+function proseSpan(text: string): string {
+  return "`" + text.replace(/<!--/g, "<\\!--") + "`";
+}
+
+/**
+ * an evidence pointer: a code span keeps its text literal in the stored body, where a backtick would end it and a
+ * comment opener such as the bot's own marker would read as a second marker. markdown has no
+ * escapes inside a code span, so these get a visible one that stays reversible: the backslash
+ * escapes itself, a backtick becomes \' and an opener <\!--, so two different sources never show
+ * the same text
+ */
 function codeSpan(text: string): string {
-  return "`" + text.replace(/`/g, "'") + "`";
+  const escaped = text.replace(/\\/g, "\\\\").replace(/`/g, "\\'").replace(/<!--/g, "<\\!--");
+  return "`" + escaped + "`";
 }
 
 /**
@@ -298,7 +322,7 @@ export function plainText(raw: string, max = MAX_FIELD_CHARS): string {
   for (const match of text.matchAll(INERT_SPANS)) {
     out += escapeMarkdown(text.slice(last, match.index));
     const span = match[0];
-    out += span.startsWith("`") ? codeSpan(span.slice(1, -1)) : codeSpan(span);
+    out += span.startsWith("`") ? proseSpan(span.slice(1, -1)) : proseSpan(span);
     last = match.index + span.length;
   }
   out += escapeMarkdown(text.slice(last));
@@ -383,6 +407,9 @@ function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
     parts.push(
       `${coverage.ticketsClipped} linked ${coverage.ticketsClipped === 1 ? "ticket was" : "tickets were"} cut short`,
     );
+  }
+  if (coverage.readIncomplete === true) {
+    parts.push("the diff available to the writer did not show every change");
   }
   return parts.length > 0
     ? `_Written from a partial view: ${parts.join(" and ")}, so claims about them are unchecked._`
@@ -495,4 +522,65 @@ export function renderBriefingBlocks(
 
   add("coverage", coverageCaveat(options.coverage));
   return blocks;
+}
+
+/** whole blocks a caller over the length limit drops, first to last */
+export const DROP_ORDER: readonly BriefingSection[] = [
+  "how-it-works",
+  "cleared",
+  "how-to-verify",
+  "blast-radius",
+  "before-after",
+  "what-must-hold",
+  "risks",
+];
+
+const SECTION_TITLES: Partial<Record<BriefingSection, string>> = {
+  "how-it-works": "How it works",
+  cleared: "Cleared concerns",
+  "how-to-verify": "How to verify",
+  "blast-radius": "Blast radius",
+  "before-after": "Before and after",
+  "what-must-hold": "What must hold",
+  risks: "Risks",
+};
+
+const BLOCK_SEPARATOR = "\n\n";
+
+function joinedLength(blocks: BriefingBlock[]): number {
+  return blocks.reduce(
+    (n, b, i) => n + b.markdown.length + (i > 0 ? BLOCK_SEPARATOR.length : 0),
+    0,
+  );
+}
+
+function omissionNote(dropped: BriefingSection[]): BriefingBlock {
+  const names = dropped.map((s) => SECTION_TITLES[s] ?? s).join(", ");
+  return {
+    section: "omitted",
+    markdown: `_Left out to fit the platform's length limit: ${names}._`,
+  };
+}
+
+/**
+ * the blocks that fit `room` characters once joined, dropping whole blocks in DROP_ORDER and
+ * naming them in a closing note. nothing is ever cut inside a block, so no fence, table or
+ * surrogate pair is split. null when the summary, breaking changes, migration notes, coverage
+ * caveat and note together still do not fit
+ */
+export function fitBriefingBlocks(
+  blocks: BriefingBlock[],
+  room: number,
+): { blocks: BriefingBlock[]; dropped: BriefingSection[] } | null {
+  if (joinedLength(blocks) <= room) return { blocks, dropped: [] };
+  let kept = blocks;
+  const dropped: BriefingSection[] = [];
+  for (const section of DROP_ORDER) {
+    if (!kept.some((b) => b.section === section)) continue;
+    kept = kept.filter((b) => b.section !== section);
+    dropped.push(section);
+    const withNote = [...kept, omissionNote(dropped)];
+    if (joinedLength(withNote) <= room) return { blocks: withNote, dropped };
+  }
+  return null;
 }

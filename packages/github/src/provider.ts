@@ -1,4 +1,5 @@
 import type { Octokit } from "octokit";
+import { SINGLE_ATTEMPT } from "./octokit.js";
 import type {
   GitProvider,
   FilePatch,
@@ -15,6 +16,7 @@ import {
   extractPriorReviewContext,
   formatInlineComment,
   logger,
+  markDiffIncomplete,
   SearchUnavailableError,
 } from "@rusty-bot/core";
 
@@ -231,6 +233,9 @@ function binaryPatchPath(lines: string[]): string | null {
 function parseDiff(rawDiff: string): FilePatch[] {
   const patches: FilePatch[] = [];
   const fileSections = rawDiff.split(/^diff --git /m).filter(Boolean);
+  // the review reads only the sections below; any other file section (an added or deleted text
+  // file, a bare rename or mode change, a quoted name) is a change the description writer misses
+  let dropped = false;
 
   for (const section of fileSections) {
     const lines = section.split("\n");
@@ -241,7 +246,10 @@ function parseDiff(rawDiff: string): FilePatch[] {
     if (binaryMatch) {
       const path = binaryPatchPath(lines);
       // a name that cannot be read exactly is left out rather than listed under a guess
-      if (path === null) continue;
+      if (path === null) {
+        dropped = true;
+        continue;
+      }
       patches.push({
         path,
         hunks: [],
@@ -252,7 +260,10 @@ function parseDiff(rawDiff: string): FilePatch[] {
       continue;
     }
 
-    if (!pathMatch) continue;
+    if (!pathMatch) {
+      dropped = true;
+      continue;
+    }
 
     const path = pathMatch[2];
     const hunks: Hunk[] = [];
@@ -287,7 +298,7 @@ function parseDiff(rawDiff: string): FilePatch[] {
     patches.push({ path, hunks, additions, deletions, isBinary: false });
   }
 
-  return patches;
+  return dropped ? markDiffIncomplete(patches) : patches;
 }
 
 /** subset of github's IssueComment shape we actually read — we only care about
@@ -367,7 +378,7 @@ export class GitHubProvider implements GitProvider {
     return this.commentsPromise;
   }
 
-  async getRawDiff(): Promise<string> {
+  async getRawDiff(signal?: AbortSignal): Promise<string> {
     const response = await this.octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
@@ -375,6 +386,7 @@ export class GitHubProvider implements GitProvider {
       headers: {
         accept: "application/vnd.github.v3.diff",
       },
+      ...(signal && { request: { signal } }),
     });
 
     return response.data as unknown as string;
@@ -383,6 +395,11 @@ export class GitHubProvider implements GitProvider {
   async getDiff(): Promise<FilePatch[]> {
     const raw = await this.getRawDiff();
     return parseDiff(raw);
+  }
+
+  /** the whole PR's diff; getDiff keeps no state either, so this is the same read with a signal */
+  async readFullDiff(signal?: AbortSignal): Promise<FilePatch[]> {
+    return parseDiff(await this.getRawDiff(signal));
   }
 
   async getDiffSinceSha(sinceSha: string, headSha: string): Promise<FilePatch[] | null> {
@@ -406,7 +423,7 @@ export class GitHubProvider implements GitProvider {
     }
   }
 
-  async getMergeBase(ref: string, otherRef: string): Promise<string | null> {
+  async getMergeBase(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null> {
     try {
       const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
         owner: this.owner,
@@ -414,6 +431,7 @@ export class GitHubProvider implements GitProvider {
         basehead: `${ref}...${otherRef}`,
         // only the merge base is read; keep the commit list out of the payload
         per_page: 1,
+        ...(signal && { request: { signal } }),
       });
       const sha = (data as { merge_base_commit?: { sha?: unknown } }).merge_base_commit?.sha;
       return typeof sha === "string" ? sha : null;
@@ -449,13 +467,18 @@ export class GitHubProvider implements GitProvider {
     return null;
   }
 
-  async getPRMetadata(): Promise<PRMetadata> {
+  private async readPullRequest(signal?: AbortSignal) {
     const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
       pull_number: this.pullNumber,
+      ...(signal && { request: { signal } }),
     });
+    return data;
+  }
 
+  async getPRMetadata(signal?: AbortSignal): Promise<PRMetadata> {
+    const data = await this.readPullRequest(signal);
     return {
       id: String(data.number),
       title: data.title,
@@ -467,6 +490,14 @@ export class GitHubProvider implements GitProvider {
       url: data.html_url,
       headSha: data.head.sha,
     };
+  }
+
+  /** the same read as getPRMetadata, decoded the same way; the pull endpoint has no side effects */
+  async readDescriptionSnapshot(
+    signal?: AbortSignal,
+  ): Promise<{ description: string; headSha: string | null }> {
+    const data = await this.readPullRequest(signal);
+    return { description: data.body ?? "", headSha: data.head.sha };
   }
 
   async getFileContent(path: string, ref: string): Promise<string | null> {
@@ -666,12 +697,14 @@ export class GitHubProvider implements GitProvider {
     );
   }
 
+  // one attempt only: a retried write could land after the recheck window closed, or twice
   async updatePRDescription(description: string): Promise<void> {
     await this.octokit.request("PATCH /repos/{owner}/{repo}/pulls/{pull_number}", {
       owner: this.owner,
       repo: this.repo,
       pull_number: this.pullNumber,
       body: description,
+      request: { ...SINGLE_ATTEMPT },
     });
   }
 

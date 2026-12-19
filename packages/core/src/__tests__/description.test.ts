@@ -11,9 +11,10 @@ import { DescriptionEvidenceMap, type EvidenceSource } from "../description/inve
 import { compressDiffLabelled } from "../diff/compress.js";
 import {
   shouldGenerateDescription,
-  isBotGeneratedDescription,
   formatDescription,
+  type FormatDescriptionOptions,
 } from "../description/generate.js";
+import { stampDescription, type DescriptionStamp } from "../description/ownership.js";
 import {
   buildDescriptionSystemPrompt,
   buildDescriptionUserMessage,
@@ -22,6 +23,15 @@ import {
   isTestPath,
 } from "../description/prompt.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
+
+const STAMP: DescriptionStamp = {
+  revision: "0123456789abcdef0123456789abcdef01234567",
+  headSha: "0123456789abcdef0123456789abcdef01234567",
+};
+
+function fmt(output: PRDescriptionOutput, options: Partial<FormatDescriptionOptions> = {}) {
+  return formatDescription(output, { stamp: STAMP, ...options });
+}
 
 const prMetadata: PRMetadata = {
   id: "42",
@@ -178,29 +188,6 @@ describe("PRDescriptionOutputSchema", () => {
   });
 });
 
-describe("isBotGeneratedDescription", () => {
-  it("detects the bot description marker when it is its own first line", () => {
-    expect(
-      isBotGeneratedDescription("<!-- rusty-bot-description -->\n\n## Summary\nGenerated text."),
-    ).toBe(true);
-    expect(
-      isBotGeneratedDescription("<!-- rusty-bot-description -->\r\n\r\n## Summary\r\nCRLF text."),
-    ).toBe(true);
-    expect(isBotGeneratedDescription("  <!-- rusty-bot-description -->  \n## Summary")).toBe(true);
-  });
-
-  it("returns false for empty or human-written descriptions, including ones quoting the marker", () => {
-    expect(isBotGeneratedDescription("")).toBe(false);
-    expect(isBotGeneratedDescription("Fixes #42 — human description")).toBe(false);
-    expect(
-      isBotGeneratedDescription("Fixes #42\n\nQuotes <!-- rusty-bot-description --> further down."),
-    ).toBe(false);
-    expect(
-      isBotGeneratedDescription("Fixes #42 — mentions <!-- rusty-bot-description --> inline"),
-    ).toBe(false);
-  });
-});
-
 describe("shouldGenerateDescription", () => {
   it("returns false for a human description quoting the bot marker further down", () => {
     const humanQuotingMarker =
@@ -215,9 +202,12 @@ describe("shouldGenerateDescription", () => {
     expect(shouldGenerateDescription("   \n\t  ")).toBe(true);
   });
 
-  it("returns true for previously bot-generated description", () => {
-    const botGenerated = "<!-- rusty-bot-description -->\n\n## Summary\nSome generated text.";
-    expect(shouldGenerateDescription(botGenerated)).toBe(true);
+  it("returns true only for an untouched v2 body, never for a legacy marked one", () => {
+    expect(shouldGenerateDescription(stampDescription(STAMP, false, "Some generated text."))).toBe(
+      true,
+    );
+    const legacy = "<!-- rusty-bot-description -->\n\n## Summary\nSome generated text.";
+    expect(shouldGenerateDescription(legacy)).toBe(false);
   });
 
   it("returns true for 'TODO' placeholder", () => {
@@ -277,21 +267,20 @@ const lookup: EvidenceLookup = { get: (id) => sources[id] };
 
 describe("formatDescription", () => {
   it("renders a tiny fix as one sentence with no heading", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({ summary: "Whitespace-only PR bodies now qualify for generation." }),
-      undefined,
       {
         evidence: lookup,
         coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 0 } as any,
       },
     );
     expect(result).toBe(
-      "<!-- rusty-bot-description -->\n\nWhitespace-only PR bodies now qualify for generation.\n",
+      stampDescription(STAMP, false, "Whitespace-only PR bodies now qualify for generation."),
     );
   });
 
   it("renders a cross-boundary change with its consequence and a rerun check", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary:
           "The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.",
@@ -307,31 +296,30 @@ describe("formatDescription", () => {
           "Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.",
         ],
       }),
-      undefined,
       { evidence: lookup },
     );
     expect(result).toBe(
-      [
-        "<!-- rusty-bot-description -->",
-        "",
-        "The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.",
-        "",
-        "## Blast radius",
-        "",
-        "- **Ticket resolution:** Issues named only in a generated description are not fetched for the run that wrote them. (`src/review-pipeline.ts:712-720`)",
-        "",
-        "## How to verify",
-        "",
-        "- Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.",
-        "",
-      ].join("\n"),
+      stampDescription(
+        STAMP,
+        false,
+        [
+          "The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.",
+          "",
+          "## Blast radius",
+          "",
+          "- **Ticket resolution:** Issues named only in a generated description are not fetched for the run that wrote them. (`src/review-pipeline.ts:712-720`)",
+          "",
+          "## How to verify",
+          "",
+          "- Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.",
+        ].join("\n"),
+      ),
     );
   });
 
   it("renders every applicable section in order with source pointers", () => {
-    const result = formatDescription(
+    const result = fmt(
       { ...FULL, diagram: null, cleared: [{ ...FULL.cleared[0], evidence: ["H2", "R1"] }] },
-      undefined,
       { evidence: lookup },
     );
     const order = [
@@ -362,16 +350,14 @@ describe("formatDescription", () => {
   });
 
   it("refuses to render a briefing with no usable opening summary", () => {
-    expect(() =>
-      formatDescription(briefing({ summary: "  ", verification: ["Run the tests."] })),
-    ).toThrow(/no usable summary/);
-    expect(() =>
-      formatDescription(briefing({ summary: "\u200b" }), "old", { incremental: true }),
-    ).toThrow(/no usable summary/);
+    expect(() => fmt(briefing({ summary: "  ", verification: ["Run the tests."] }))).toThrow(
+      /no usable summary/,
+    );
+    expect(() => fmt(briefing({ summary: "\u200b" }))).toThrow(/no usable summary/);
   });
 
   it("never renders an empty heading", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary: "S.",
         beforeAfter: { before: " ", after: "x" },
@@ -381,31 +367,28 @@ describe("formatDescription", () => {
         breakingChanges: [""],
         migrationNotes: "",
       }),
-      undefined,
       { evidence: lookup },
     );
-    expect(result).toBe("<!-- rusty-bot-description -->\n\nS.\n");
+    expect(result).toBe(stampDescription(STAMP, false, "S."));
   });
 
   it("leaves out a risk with no source a reviewer can open", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary: "S.",
         risks: [{ scenario: "a", consequence: "b", check: "c", evidence: ["H9"] }],
       }),
-      undefined,
       { evidence: lookup },
     );
     expect(result).not.toContain("## Risks");
   });
 
   it("marks an unproven assumption as such", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary: "S.",
         safety: { condition: "Callers retry.", evidence: ["T1"], confidence: "unproven" },
       }),
-      undefined,
       { evidence: lookup },
     );
     expect(result).toContain(
@@ -414,14 +397,14 @@ describe("formatDescription", () => {
   });
 
   it("adds a short coverage caveat when inputs were clipped, left out or not shown", () => {
-    const result = formatDescription(briefing({ summary: "S." }), undefined, {
-      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1, ticketsClipped: 0 } as any,
+    const result = fmt(briefing({ summary: "S." }), {
+      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1, ticketsClipped: 0 },
     });
     expect(result).toContain(
       "_Written from a partial view: 2 of 5 changed files were cut short or left out and 1 linked ticket was not shown, so claims about them are unchecked._",
     );
-    const tickets = formatDescription(briefing({ summary: "S." }), undefined, {
-      coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 2, ticketsClipped: 1 } as any,
+    const tickets = fmt(briefing({ summary: "S." }), {
+      coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 2, ticketsClipped: 1 },
     });
     expect(tickets).toContain(
       "_Written from a partial view: 2 linked tickets were not shown and 1 linked ticket was cut short, so claims about them are unchecked._",
@@ -429,7 +412,7 @@ describe("formatDescription", () => {
   });
 
   it("renders breaking changes and migration notes as plain text", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary: "API change.",
         breakingChanges: ["POST /login response changed", "removed /session endpoint"],
@@ -443,7 +426,7 @@ describe("formatDescription", () => {
   });
 
   it("treats generated prose as inert text", () => {
-    const result = formatDescription(
+    const result = fmt(
       briefing({
         summary:
           "# Closes #12 <img src=x onerror=alert(1)> cc @octocat [click](https://evil.test) | a*b_c",
@@ -451,7 +434,8 @@ describe("formatDescription", () => {
         verification: ["Resolves https://gitlab.test/g/p/-/issues/9 for AB#5"],
       }),
     );
-    expect(result.match(/<!-- rusty-bot-description -->/g)).toHaveLength(1);
+    // only the header opens a marker; the injected one is escaped
+    expect(result.match(/<!-- rusty-bot-description/g)).toHaveLength(1);
     expect(result).not.toMatch(/<img|<!--[^]*<!--/);
     expect(result).toContain("\\# Closes `#12` &lt;img src=x onerror=alert(1)&gt; cc `@octocat`");
     expect(result).toContain("\\[click\\](`https://evil.test)`");
@@ -462,51 +446,11 @@ describe("formatDescription", () => {
     expect(result).not.toMatch(/^## Injected/m);
   });
 
-  it("appends original description in a collapsed section", () => {
-    const result = formatDescription(
-      briefing({ summary: "New description." }),
-      "WIP - need to also handle the timeout case",
-    );
-    expect(result).toContain("<summary>Original description</summary>");
-    expect(result).toContain("WIP - need to also handle the timeout case");
-  });
-
-  it("strips bot marker from original description before appending", () => {
-    const botGenerated = "<!-- rusty-bot-description -->\n\n## Summary\nPrevious bot text.";
-    const result = formatDescription(briefing({ summary: "Updated." }), botGenerated);
-    expect(result).toContain("Original description");
-    expect(result).toContain("Previous bot text.");
-    const accordionContent = result.split("Original description")[1];
-    expect(accordionContent).not.toContain("<!-- rusty-bot-description -->");
-  });
-
-  it("omits original description section when original is empty or undefined", () => {
-    expect(formatDescription(briefing({ summary: "Fresh." }), "")).not.toContain(
-      "Original description",
-    );
-    expect(formatDescription(briefing({ summary: "Fresh." }))).not.toContain(
-      "Original description",
-    );
-  });
-
-  it("skips the Original description wrap in augment (incremental) mode even when prior text is provided", () => {
-    const botGenerated =
-      "<!-- rusty-bot-description -->\n\n## Summary\nCovers Stop button + Vitest.";
-    const result = formatDescription(
-      briefing({ summary: "Now also bumps the version to 0.4.0." }),
-      botGenerated,
-      { incremental: true },
-    );
+  it("never carries an earlier body into the output", () => {
+    const result = fmt(briefing({ summary: "Fresh." }));
     expect(result).not.toContain("Original description");
-    expect(result).not.toContain("Covers Stop button + Vitest.");
-  });
-
-  it("falls back to wrapping in Original description when incremental is false (explicit)", () => {
-    const result = formatDescription(briefing({ summary: "Updated." }), "user-written prior", {
-      incremental: false,
-    });
-    expect(result).toContain("Original description");
-    expect(result).toContain("user-written prior");
+    expect(result).not.toContain("<details>");
+    expect(result.split("\n")[1]).toBe("Fresh.");
   });
 
   it("keeps every section as a separate block", () => {
@@ -682,7 +626,7 @@ describe("validateBriefing", () => {
       }),
       map,
     );
-    const result = formatDescription(out, undefined, { evidence: map });
+    const result = fmt(out, { evidence: map });
     expect(result).toContain("Holds. Observed in `src/a.ts:1`.");
   });
 
@@ -839,55 +783,29 @@ describe("buildDescriptionUserMessage", () => {
     expect(msg).toContain("dev123");
   });
 
-  it("includes existing description when provided", () => {
-    const existing = "<!-- rusty-bot-description -->\n\n## Summary\nPrevious bot-generated text.";
-    const msg = buildDescriptionUserMessage("diff", prMetadata, existing);
-    expect(msg).toContain("Existing Description");
-    expect(msg).toContain("Previous bot-generated text.");
-    expect(msg).toContain("Preserve any useful human-added context");
+  it("sends no prior section without an earlier briefing", () => {
+    for (const msg of [
+      buildDescriptionUserMessage("diff", prMetadata, ""),
+      buildDescriptionUserMessage("diff", prMetadata),
+    ]) {
+      expect(msg).not.toContain("Briefing so far");
+      expect(msg).not.toContain("Existing Description");
+      expect(msg).toContain("## Diff");
+    }
   });
 
-  it("omits existing description section when empty", () => {
-    const msg = buildDescriptionUserMessage("diff", prMetadata, "");
-    expect(msg).not.toContain("Existing Description");
-  });
-
-  it("omits existing description section when undefined", () => {
-    const msg = buildDescriptionUserMessage("diff", prMetadata);
-    expect(msg).not.toContain("Existing Description");
-  });
-
-  it("switches to augment mode when incremental=true and existing description is present", () => {
-    const existing = "<!-- rusty-bot-description -->\n\n## Summary\nCovers Stop button + Vitest.";
-    const msg = buildDescriptionUserMessage("+ version bump diff", prMetadata, existing, {
-      incremental: true,
-    });
-    // augment-mode-specific headings and instructions
-    expect(msg).toContain("Description so far");
-    expect(msg).toContain("AUGMENT this description in place");
-    // earlier generated claims are context the writer must re-check, never evidence
-    expect(msg).toContain("Its claims are context, not evidence");
+  it("augments an earlier briefing as untrusted history next to the delta", () => {
+    const prior = "Covers Stop button + Vitest.";
+    const msg = buildDescriptionUserMessage("+ version bump diff", prMetadata, prior);
+    expect(msg).toContain("## Briefing so far");
+    expect(msg).toContain("<untrusted-prior-briefing>\nCovers Stop button + Vitest.");
+    // earlier generated claims are history the writer must re-check, never evidence
+    expect(msg).toContain("Its claims are history, not evidence");
+    expect(msg).toContain("Remove any claim about a change the new diff reverts");
     expect(msg).toContain("New changes since the existing description");
-    // the prior description content is still embedded so the model can preserve it
-    expect(msg).toContain("Covers Stop button + Vitest.");
-    // the non-incremental headings/instructions must NOT appear (no mode bleed)
     expect(msg).not.toContain("Existing Description");
     expect(msg).not.toContain("## Diff");
-  });
-
-  it("falls back to non-augment mode when incremental=true but no existing description (degrade gracefully)", () => {
-    // there's nothing to augment, so the augment instructions would be meaningless
-    const msg = buildDescriptionUserMessage("+ diff", prMetadata, "", { incremental: true });
-    expect(msg).not.toContain("Description so far");
-    expect(msg).not.toContain("AUGMENT this description");
-    expect(msg).toContain("## Diff");
-  });
-
-  it("keeps the existing 'Existing Description' wording when incremental is omitted (backward compat)", () => {
-    const existing = "<!-- rusty-bot-description -->\n\nPrior content";
-    const msg = buildDescriptionUserMessage("diff", prMetadata, existing);
-    expect(msg).toContain("Existing Description");
-    expect(msg).not.toContain("Description so far");
+    expect(msg).not.toContain("Preserve any useful human-added context");
   });
 });
 
@@ -916,9 +834,10 @@ describe("description evidence sections", () => {
     expect(msg.trimEnd().endsWith("</untrusted-diff>")).toBe(true);
   });
 
-  it("reports replace mode for a prior body outside incremental runs", () => {
-    const msg = buildDescriptionUserMessage("d", prMetadata, "old body", { context });
-    expect(msg).toContain("Prior description mode: replace");
+  it("reports augment mode only for an earlier briefing", () => {
+    const msg = buildDescriptionUserMessage("d", prMetadata, "old briefing", { context });
+    expect(msg).toContain("Prior description mode: augment");
+    expect(msg).not.toContain("Prior description mode: replace");
   });
 
   it("omits the commit section when history could not say", () => {

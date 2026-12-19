@@ -287,22 +287,47 @@ describe("fitting the final description", () => {
 
   describe("an html comment quoted in code text", () => {
     const MIXED = "`Fixes #321 <!-- note --> @someone https://example.invalid`";
-    const INERT = "`Fixes #321 <! -- note --> @someone https://example.invalid`";
+    const INERT = "`Fixes #321 <\\!-- note --> @someone https://example.invalid`";
+    // the escape is visible and reversible: \\ for a backslash, \' for a backtick, \! inside <!--
+    const unescape = (span: string) =>
+      span.slice(1, -1).replace(/\\([\\'!])/g, (_m, c: string) => (c === "'" ? "`" : c));
 
     it("stays inside one code span, so nothing in it turns active", () => {
       expect(plainText(MIXED)).toBe(INERT);
       expect(plainText(`see ${MIXED} now`)).toBe(`see ${INERT} now`);
     });
 
-    it("keeps a file pointer one inert code span, backticks neutralized as before", () => {
+    it("keeps a file pointer one inert code span, backticks escaped", () => {
       const evidence = new Map([
         ["H1", { kind: "hunk" as const, pointer: "src/<!-- note --> Fixes #321 @someone.ts:1-2" }],
         ["T1", { kind: "ticket" as const, pointer: "a`b <!-- c --> https://example.invalid" }],
       ]);
       expect(sourcePointers(evidence, ["H1", "T1"])).toEqual([
-        "`src/<! -- note --> Fixes #321 @someone.ts:1-2`",
-        "ticket `a'b <! -- c --> https://example.invalid`",
+        "`src/<\\!-- note --> Fixes #321 @someone.ts:1-2`",
+        "ticket `a\\'b <\\!-- c --> https://example.invalid`",
       ]);
+    });
+
+    it("keeps two pointers apart when only the neutralized characters tell them apart", () => {
+      const pointers = [
+        "src/a<!--b.ts:3",
+        "src/a<! --b.ts:3",
+        "src/a<\\!--b.ts:3",
+        "a`b",
+        "a'b",
+        "a\\'b",
+      ];
+      const evidence = new Map(
+        pointers.map((pointer, i) => [`H${i + 1}`, { kind: "hunk" as const, pointer }]),
+      );
+
+      const shown = sourcePointers(evidence, ["H1", "H2"]);
+      expect(shown).toEqual(["`src/a<\\!--b.ts:3`", "`src/a<! --b.ts:3`"]);
+
+      const all = sourcePointers(evidence, [...evidence.keys()], { max: pointers.length });
+      expect(new Set(all).size).toBe(pointers.length);
+      expect(all.map(unescape)).toEqual(pointers);
+      for (const span of all) expect(span).not.toContain("<!--");
     });
 
     it("round-trips through the renderer with one marker and no raw duplicate", () => {

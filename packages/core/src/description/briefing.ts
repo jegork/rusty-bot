@@ -289,10 +289,16 @@ function clip(text: string, max: number): string {
   return (space > max / 2 ? cut.slice(0, space) : cut) + "…";
 }
 
+/**
+ * a code span keeps its text literal in the stored body, where a backtick would end it and a
+ * comment opener such as the bot's own marker would read as a second marker. markdown has no
+ * escapes inside a code span, so these get a visible one that stays reversible: the backslash
+ * escapes itself, a backtick becomes \' and an opener <\!--, so two different sources never show
+ * the same text
+ */
 function codeSpan(text: string): string {
-  // a code span keeps its text literal in the stored body, where a comment opener such as the
-  // bot's own marker would read as a second one; a code span has no escapes, so a space breaks it
-  return "`" + text.replace(/`/g, "'").replace(/<!--/g, "<! --") + "`";
+  const escaped = text.replace(/\\/g, "\\\\").replace(/`/g, "\\'").replace(/<!--/g, "<\\!--");
+  return "`" + escaped + "`";
 }
 
 /**

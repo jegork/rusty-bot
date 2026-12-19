@@ -1298,23 +1298,29 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       const run = (args: string[], input?: Buffer | string) =>
         execFileSync("git", args, { cwd: dir, env, input }).toString();
       run(["init", "--initial-branch=main", "--quiet"]);
-      const blob = run(["hash-object", "-w", "--stdin"], Buffer.from([0, 1, 0, 255])).trim();
-      const entry = (name: Buffer) =>
-        Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from([0])]);
+      const blob = (tag: string) =>
+        run(
+          ["hash-object", "-w", "--stdin"],
+          Buffer.from([0, 1, 0, 255, ...Buffer.from(tag)]),
+        ).trim();
+      const entry = (name: Buffer, tag: string) =>
+        Buffer.concat([Buffer.from(`100644 blob ${blob(tag)}\t`), name, Buffer.from([0])]);
       const base = run(["mktree", "-z"], Buffer.alloc(0)).trim();
       const head = run(
         ["mktree", "-z"],
         Buffer.concat([
-          entry(Buffer.from([0x62, 0xff, 0x2e, 0x70, 0x6e, 0x67])),
-          entry(Buffer.from("r\uFFFD.png")),
+          // the same name around one invalid byte, and around a real U+FFFD, with different bytes
+          entry(Buffer.concat([Buffer.from("x"), Buffer.from([0xff]), Buffer.from(".png")]), "a"),
+          entry(Buffer.from("x\uFFFD.png"), "b"),
         ]),
       ).trim();
       raw = run(["-c", "core.quotePath=true", "diff", base, head]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    expect(raw).toContain('"b/b\\377.png"');
-    expect(raw).toContain('"b/r\\357\\277\\275.png"');
+    expect(raw).toContain('"b/x\\377.png"');
+    expect(raw).toContain('"b/x\\357\\277\\275.png"');
+    expect(new Set(raw.match(/index 0+\.\.[0-9a-f]+/g)).size).toBe(2);
     const { Octokit } = await import("octokit");
     const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
     const provider = new GitHubProvider({
@@ -1324,7 +1330,10 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       pullNumber: PULL_NUMBER,
     });
 
-    expect((await provider.getDiff()).map((p) => p.path)).toEqual(["r\uFFFD.png"]);
+    const patches = await provider.getDiff();
+    expect(patches).toEqual([
+      { path: "x\uFFFD.png", hunks: [], additions: 0, deletions: 0, isBinary: true },
+    ]);
   });
 
   it("drops a binary section whose path cannot be read rather than inventing one", async () => {

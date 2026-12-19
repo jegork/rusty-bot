@@ -332,7 +332,8 @@ async function plumbedCommit(entries: [name: Buffer, body: string][]): Promise<R
   return new RepoCheckout({ repoPath: path, tree: commit, approximate: false });
 }
 
-const INVALID_NAME = Buffer.concat([Buffer.from("bad"), Buffer.from([0xff]), Buffer.from(".ts")]);
+// the same name around one invalid byte, which decodes to exactly the real U+FFFD name below
+const INVALID_NAME = Buffer.concat([Buffer.from("name"), Buffer.from([0xff]), Buffer.from(".ts")]);
 
 describe("RepoCheckout.readBlob with names that need care", () => {
   it("reads exact leading-dash and literal backslash names", async () => {
@@ -347,13 +348,19 @@ describe("RepoCheckout.readBlob with names that need care", () => {
 
   it("never reads an undecodable name through the replacement character it decodes to", async () => {
     const checkout = await plumbedCommit([
-      [INVALID_NAME, "INVALID_BODY\n"],
-      [Buffer.from("real\uFFFD.ts"), "REAL_BODY\n"],
+      [INVALID_NAME, "INVALID_BODY tok_collide\n"],
+      [Buffer.from("name\uFFFD.ts"), "REAL_BODY tok_collide\n"],
     ]);
 
-    // git's listing of the invalid name decodes to the same text a real U+FFFD name would
-    expect(await checkout.readBlob("bad\uFFFD.ts")).toBeNull();
-    expect(await checkout.readBlob("real\uFFFD.ts")).toBe("REAL_BODY\n");
+    // both names decode to the same text, so a search cannot say which file a hit came from
+    const hits = await checkout.grep("tok_collide");
+    expect(hits.map((h) => h.file)).toEqual(["name\uFFFD.ts", "name\uFFFD.ts"]);
+    expect(hits.map((h) => h.content).sort()).toEqual([
+      "INVALID_BODY tok_collide",
+      "REAL_BODY tok_collide",
+    ]);
+    // a read names exact bytes, so it reaches the real U+FFFD file and never the invalid one
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBe("REAL_BODY tok_collide\n");
   });
 });
 

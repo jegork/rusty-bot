@@ -11,8 +11,6 @@ import { posix } from "node:path";
 import type { InvestigationContext } from "../agent/investigation-context.js";
 import type { CodeSearch, SearchScope, ToolCache } from "../agent/tool-cache.js";
 import {
-  createExploreCodeTool,
-  createFindSymbolTool,
   createGetFileContextTool,
   createGitHistoryTool,
   createSearchCodeTool,
@@ -127,22 +125,20 @@ function guardHistory(
 /**
  * the writer's tools over the run's shared resources, holding to the review's ignore rules:
  * ignored or ambiguous paths are never read, such search hits and history files never returned,
- * history is searched by content only, and the graph tools, whose answers cannot be filtered by
- * path, are left out when patterns are set.
+ * history is searched by content only, and the graph tools are never offered: their answers are
+ * opaque text that cannot be checked for ignored or ambiguous names, with or without patterns.
  * file reads are offered only from a source that returns exact blobs; a hosted read may resolve
  * a link to another, possibly ignored, file, so it is withheld.
  * hosted search shares the review's quota, so it answers from the cache until the review is
  * done; an approximate checkout is the merge commit, not the PR head, so it is not searched
  */
 export function createDescriptionToolFactories(
-  investigation: Pick<InvestigationContext, "toolCache" | "gitHistory" | "peekGraph">,
+  investigation: Pick<InvestigationContext, "toolCache" | "gitHistory">,
   options: { requiredReviewDone: () => boolean; ignorePatterns: string[] },
 ): DescriptionToolFactories {
   const { toolCache, gitHistory } = investigation;
   const isIgnored = descriptionPathGuard(options.ignorePatterns);
   const pinned = !toolCache.approximate;
-  const graph = () =>
-    pinned && options.ignorePatterns.length === 0 ? investigation.peekGraph() : null;
   const search: CodeSearch | null =
     toolCache.scope === "remote"
       ? toolCache.cacheOnlyHostedSearch(options.requiredReviewDone)
@@ -157,14 +153,8 @@ export function createDescriptionToolFactories(
       pinned && toolCache.exactBlobs
         ? createGetFileContextTool(guardReads(toolCache, isIgnored))
         : null,
-    exploreCode: () => {
-      const g = graph();
-      return g ? createExploreCodeTool(toolCache, g) : null;
-    },
-    findSymbol: () => {
-      const g = graph();
-      return g ? createFindSymbolTool(toolCache, g) : null;
-    },
+    exploreCode: () => null,
+    findSymbol: () => null,
     gitHistory: () =>
       gitHistory
         ? createGitHistoryTool(guardHistory(gitHistory, isIgnored), { pathLookups: false })

@@ -841,7 +841,8 @@ describe("description evidence", () => {
   it("counts files the ignore patterns removed as omitted without naming them", async () => {
     const { prompt, result } = await capturePrompt([patch("src/a.ts", 2)], { filteredOut: 3 });
     expect(result.coverage).toMatchObject({ files: 4, fullyShown: 1, omitted: 3, filtered: 3 });
-    expect(prompt).toContain("3 excluded by ignore patterns and not listed");
+    expect(prompt).toContain("3 withheld and not listed");
+    expect(prompt).not.toContain("ignore patterns");
   });
 
   it("compresses changed tests once when they fit the reserve", async () => {
@@ -1334,27 +1335,25 @@ describe("ignore rules at the writer's tool boundary", () => {
     expect(log).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves out graph tools, whose answers cannot be filtered, only when patterns are set", () => {
-    const { investigation } = resources();
-    const guarded = selectDescriptionTools(
-      createDescriptionToolFactories(investigation, {
+  it("never offers the writer graph lookups, whose opaque answers cannot be checked", async () => {
+    for (const ignorePatterns of [["vendor/**"], []]) {
+      const { investigation, graph } = resources();
+      const factories = createDescriptionToolFactories(investigation, {
         requiredReviewDone: () => true,
-        ignorePatterns: ["vendor/**"],
-      }),
-    );
-    const open = selectDescriptionTools(
-      createDescriptionToolFactories(investigation, {
-        requiredReviewDone: () => true,
-        ignorePatterns: [],
-      }),
-    );
-    expect(Object.keys(guarded).sort()).toEqual(["getFileContext", "searchCode"]);
-    expect(Object.keys(open).sort()).toEqual([
-      "exploreCode",
-      "findSymbol",
-      "getFileContext",
-      "searchCode",
-    ]);
+        ignorePatterns,
+      });
+      const { calls } = scriptedModel(async () => textResult());
+
+      await generatePRDescription(standard, META, "", {
+        maxSteps: 6,
+        investigation: viewOver(factories),
+      });
+
+      const offered = (calls[0].tools ?? []).map((t) => t.name).sort();
+      expect(offered).toEqual(["getFileContext", "searchCode"]);
+      expect(graph.explore).not.toHaveBeenCalled();
+      expect(graph.node).not.toHaveBeenCalled();
+    }
   });
 
   it("filters held-back hosted search the same way once it goes live", async () => {
@@ -1425,7 +1424,7 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
   it("sends no ignored name or content to the next request in a real lookup round", async () => {
     const { checkout, gitHistory } = await realRepo();
     const factories = createDescriptionToolFactories(
-      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory },
       { requiredReviewDone: () => true, ignorePatterns: IGNORE },
     );
     const reads = ["docs", "docs/", "docs/link.ts", "Docs/Notes", "docs/notes ", "src/app.ts"];
@@ -1482,7 +1481,7 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
       providerCodeSource(provider as never, "a".repeat(40), "commit"),
     );
     const factories = createDescriptionToolFactories(
-      { toolCache, gitHistory: undefined, peekGraph: () => null },
+      { toolCache, gitHistory: undefined },
       { requiredReviewDone: () => true, ignorePatterns: [] },
     );
 
@@ -1526,7 +1525,7 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
   it("never gives the writer path-scoped history, which cannot see a rename's ignored side", async () => {
     const { checkout, gitHistory } = await realRepo();
     const factories = createDescriptionToolFactories(
-      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory },
       { requiredReviewDone: () => true, ignorePatterns: IGNORE },
     );
     // the review's own scoped lookup lists the renamed file as added, its ignored source unseen
@@ -1557,7 +1556,8 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
 });
 
 describe("writer lookups fail closed on names git cannot show unambiguously", () => {
-  const INVALID = Buffer.concat([Buffer.from("bad"), Buffer.from([0xff]), Buffer.from(".ts")]);
+  // the same name around one invalid byte, which decodes to exactly the real U+FFFD name below
+  const INVALID = Buffer.concat([Buffer.from("name"), Buffer.from([0xff]), Buffer.from(".ts")]);
 
   async function plumbedRepo() {
     const path = await mkdtemp(join(tmpdir(), "rusty-desc-ambiguous-"));
@@ -1573,7 +1573,7 @@ describe("writer lookups fail closed on names git cannot show unambiguously", ()
     run(["init", "--initial-branch=main", "--quiet"]);
     const entries: [Buffer, string][] = [
       [INVALID, "INVALID_BODY tok_ambig\n"],
-      [Buffer.from("real\uFFFD.ts"), "REAL_FFFD_BODY tok_ambig\n"],
+      [Buffer.from("name\uFFFD.ts"), "REAL_FFFD_BODY tok_ambig\n"],
       [Buffer.from("line\nbreak.ts"), "NEWLINE_BODY tok_ambig\n"],
       [Buffer.from("cr\rname.ts"), "CR_BODY tok_ambig\n"],
       [Buffer.from("-dash.ts"), "DASH_BODY\n"],
@@ -1596,17 +1596,10 @@ describe("writer lookups fail closed on names git cannot show unambiguously", ()
   it("sends no ambiguous name or content to the next request, and keeps exact legal names", async () => {
     const { checkout, gitHistory } = await plumbedRepo();
     const factories = createDescriptionToolFactories(
-      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory },
       { requiredReviewDone: () => true, ignorePatterns: [] },
     );
-    const reads = [
-      "real\uFFFD.ts",
-      "bad\uFFFD.ts",
-      "line\nbreak.ts",
-      "-dash.ts",
-      "back\\slash.ts",
-      "../src.ts",
-    ];
+    const reads = ["name\uFFFD.ts", "line\nbreak.ts", "-dash.ts", "back\\slash.ts", "../src.ts"];
     const { calls } = scriptedModel(async (_options, index) =>
       index === 0
         ? toolCallsResult([
@@ -1656,7 +1649,21 @@ describe("binary and ignored files in the writer's evidence", () => {
     const message = userMessageText(calls[0]);
     expect(message).not.toContain("assets/");
     expect(message).toMatch(/images\/café\.png[^\n]*omitted/);
-    expect(message).toContain("1 excluded by ignore patterns and not listed");
+    expect(message).toContain("1 withheld and not listed");
+  });
+
+  it("withholds a binary name the adapter decoded to U+FFFD from the writer's inventory", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const binary: FilePatch = { ...patch("assets/x\uFFFD.png"), hunks: [], isBinary: true };
+    const raw = [patch("src/a.ts"), binary];
+    const isHidden = descriptionPathGuard([]);
+    const shown = raw.filter((p) => !isHidden(p.path));
+
+    await generatePRDescription(shown, META, "", { filteredOut: raw.length - shown.length });
+
+    const message = userMessageText(calls[0]);
+    expect(message).not.toContain("\uFFFD");
+    expect(message).toContain("src/a.ts");
   });
 
   it("lists a binary by path with its diff omitted and counts ignored files without a name", async () => {
@@ -1670,7 +1677,7 @@ describe("binary and ignored files in the writer's evidence", () => {
     const message = userMessageText(calls[0]);
     expect(message).toMatch(/assets\/logo\.png[^\n]*omitted/);
     expect(result.coverage).toMatchObject({ files: 4, fullyShown: 1, omitted: 3, filtered: 2 });
-    expect(message).toContain("2 excluded by ignore patterns and not listed");
+    expect(message).toContain("2 withheld and not listed");
   });
 });
 

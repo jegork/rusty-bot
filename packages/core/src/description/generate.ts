@@ -45,7 +45,7 @@ export interface DescriptionCoverage {
   clipped: number;
   /** files left out of the diff, including those with no textual diff and filtered ones */
   omitted: number;
-  /** files excluded by ignore patterns; neither listed nor shown */
+  /** files withheld from the writer, by ignore patterns or an ambiguous name; neither listed nor shown */
   filtered: number;
   testFiles: number;
   inventoryListed: number;
@@ -171,7 +171,7 @@ export interface GeneratePRDescriptionOptions {
   tickets?: TicketInfo[];
   /** model rounds including the final tool-free one; defaults to 1, a single call without tools */
   maxSteps?: number;
-  /** changed files left out by ignore patterns; counted as omitted, never named */
+  /** changed files withheld from the writer, by ignore patterns or an ambiguous name; counted as omitted, never named */
   filteredOut?: number;
 }
 
@@ -352,7 +352,7 @@ export async function generatePRDescription(
     const coverageLine =
       `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
       `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
-      (filtered > 0 ? ` (${filtered} excluded by ignore patterns and not listed)` : "") +
+      (filtered > 0 ? ` (${filtered} withheld and not listed)` : "") +
       `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
     const userMessage = buildDescriptionUserMessage(
       evidence.diff,

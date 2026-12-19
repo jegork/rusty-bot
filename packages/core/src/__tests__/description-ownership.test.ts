@@ -297,6 +297,34 @@ describe("fitting the final description", () => {
       expect(plainText(`see ${MIXED} now`)).toBe(`see ${INERT} now`);
     });
 
+    it("renders generated prose the same way again, with no escapes piling up", () => {
+      const WINDOWS = "Writes to `C:\\Users\\dev\\app\\out.log` on Windows.";
+      expect(plainText(WINDOWS)).toBe(WINDOWS);
+      expect(plainText(plainText(WINDOWS))).toBe(WINDOWS);
+      expect(plainText(plainText(MIXED))).toBe(INERT);
+      expect(plainText(INERT)).toBe(INERT);
+    });
+
+    it("keeps a body unchanged when an augmented run keeps its prose verbatim", () => {
+      const summary = `Writes \`C:\\Users\\dev\\out.log\` and quotes ${MIXED}.`;
+      const first = renderDescription(briefing({ summary }), { stamp: STAMP });
+      const owned = classifyDescription(first.markdown);
+      expect(owned).toMatchObject({ kind: "unchanged-generated" });
+      expect(first.markdown).toContain("`C:\\Users\\dev\\out.log`");
+      expect(first.markdown.match(/<!--/g)).toHaveLength(1);
+
+      // the next run carries the summary over word for word and renders it again
+      const kept = owned.kind === "unchanged-generated" ? owned.body : "";
+      const second = renderDescription(briefing({ summary: kept }), { stamp: STAMP });
+      const again = classifyDescription(second.markdown);
+      const third = renderDescription(
+        briefing({ summary: again.kind === "unchanged-generated" ? again.body : "" }),
+        { stamp: STAMP },
+      );
+      expect(second.markdown).toBe(first.markdown);
+      expect(third.markdown).toBe(first.markdown);
+    });
+
     it("keeps a file pointer one inert code span, backticks escaped", () => {
       const evidence = new Map([
         ["H1", { kind: "hunk" as const, pointer: "src/<!-- note --> Fixes #321 @someone.ts:1-2" }],

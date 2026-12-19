@@ -290,7 +290,17 @@ function clip(text: string, max: number): string {
 }
 
 /**
- * a code span keeps its text literal in the stored body, where a backtick would end it and a
+ * generated prose in a code span: shown as written, so a run that keeps the prose word for word
+ * renders the same bytes again. only a comment opener, which would read as a second marker in
+ * the stored body, is broken, and its stable stand-in never matches again. the spans plainText
+ * picks out hold no backtick
+ */
+function proseSpan(text: string): string {
+  return "`" + text.replace(/<!--/g, "<\\!--") + "`";
+}
+
+/**
+ * an evidence pointer: a code span keeps its text literal in the stored body, where a backtick would end it and a
  * comment opener such as the bot's own marker would read as a second marker. markdown has no
  * escapes inside a code span, so these get a visible one that stays reversible: the backslash
  * escapes itself, a backtick becomes \' and an opener <\!--, so two different sources never show
@@ -312,7 +322,7 @@ export function plainText(raw: string, max = MAX_FIELD_CHARS): string {
   for (const match of text.matchAll(INERT_SPANS)) {
     out += escapeMarkdown(text.slice(last, match.index));
     const span = match[0];
-    out += span.startsWith("`") ? codeSpan(span.slice(1, -1)) : codeSpan(span);
+    out += span.startsWith("`") ? proseSpan(span.slice(1, -1)) : proseSpan(span);
     last = match.index + span.length;
   }
   out += escapeMarkdown(text.slice(last));

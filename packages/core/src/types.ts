@@ -316,9 +316,11 @@ export interface GitProvider {
    * side-effect-free recheck of the captured revision after the diff was read: resolves a
    * drift reason, or null when unchanged. must not update state later writes rely on, such
    * as inline-comment anchors. without it the pipeline compares a fresh getPRMetadata.
+   * the signal is passed only by the optional description writer's recheck
    */
-  checkRevisionUnchanged?(captured: CapturedRevision): Promise<string | null>;
-  getPRMetadata(): Promise<PRMetadata>;
+  checkRevisionUnchanged?(captured: CapturedRevision, signal?: AbortSignal): Promise<string | null>;
+  /** the signal is passed only by the optional description writer's reread */
+  getPRMetadata(signal?: AbortSignal): Promise<PRMetadata>;
   getFileContent(path: string, ref: string, refKind?: GitRefKind): Promise<string | null>;
   searchCode(query: string): Promise<CodeSearchResult[]>;
   postSummaryComment(markdown: string, options?: PostSummaryCommentOptions): Promise<void>;
@@ -344,7 +346,7 @@ export interface GitProvider {
   /** fetch only the diff between an earlier sha and the current head; null if unreachable */
   getDiffSinceSha?(sinceSha: string, headSha: string): Promise<FilePatch[] | null>;
   /** the merge base of two refs or shas; null when it cannot be resolved */
-  getMergeBase?(ref: string, otherRef: string): Promise<string | null>;
+  getMergeBase?(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null>;
   /** read PR-wide context (summary + findings) embedded in a previously-posted summary comment, if any */
   getPriorReviewContext?(): Promise<PriorReviewContext | null>;
   /** PR labels, for platforms that have them; the risk policy reads the author's level from these */

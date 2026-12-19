@@ -787,10 +787,15 @@ function isShaRevision(stamp: DescriptionStamp): boolean {
  * a force push can drop changes the earlier briefing described without any removal showing in a
  * three-dot delta, so the delta is trusted only when the earlier head is an ancestor of this one
  */
-async function isAncestor(provider: GitProvider, earlier: string, later: string): Promise<boolean> {
+async function isAncestor(
+  provider: GitProvider,
+  earlier: string,
+  later: string,
+  signal: AbortSignal,
+): Promise<boolean> {
   if (!provider.getMergeBase) return false;
   try {
-    return (await provider.getMergeBase(earlier, later)) === earlier;
+    return (await provider.getMergeBase(earlier, later, signal)) === earlier;
   } catch {
     return false;
   }
@@ -818,11 +823,13 @@ async function readWriterBaseline(
   }
   if (!provider.readFullDiff) throw new Error("no side-effect-free diff read");
   const patches = await provider.readFullDiff(signal);
+  // a read that settled after the deadline starts no recheck: its result is dropped anyway
+  signal.throwIfAborted();
   // the live endpoint is tied to the captured head only by a side-effect-free recheck after it
   const expected = { headSha: metadata.headSha ?? "", targetBranch: metadata.targetBranch };
   const drift = provider.checkRevisionUnchanged
-    ? await provider.checkRevisionUnchanged(expected)
-    : describeMetadataDrift(expected, await provider.getPRMetadata());
+    ? await provider.checkRevisionUnchanged(expected, signal)
+    : describeMetadataDrift(expected, await provider.getPRMetadata(signal));
   if (drift) throw new BaselineMismatchError();
   return patches;
 }
@@ -869,7 +876,7 @@ async function chooseIncrementalInput(
     canAugment(ownership, ctx.lastReviewed, stamp) &&
     !isDiffIncomplete(ctx.rawPatches) &&
     (!isShaRevision(stamp) ||
-      (await isAncestor(ctx.platform.provider, ownership.stamp.revision, stamp.revision)))
+      (await isAncestor(ctx.platform.provider, ownership.stamp.revision, stamp.revision, signal)))
   ) {
     return writerInput(ctx.rawPatches, stamp, ctx.isHidden, ownership.body);
   }

@@ -423,7 +423,7 @@ export class GitHubProvider implements GitProvider {
     }
   }
 
-  async getMergeBase(ref: string, otherRef: string): Promise<string | null> {
+  async getMergeBase(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null> {
     try {
       const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
         owner: this.owner,
@@ -431,6 +431,7 @@ export class GitHubProvider implements GitProvider {
         basehead: `${ref}...${otherRef}`,
         // only the merge base is read; keep the commit list out of the payload
         per_page: 1,
+        ...(signal && { request: { signal } }),
       });
       const sha = (data as { merge_base_commit?: { sha?: unknown } }).merge_base_commit?.sha;
       return typeof sha === "string" ? sha : null;
@@ -476,8 +477,8 @@ export class GitHubProvider implements GitProvider {
     return data;
   }
 
-  async getPRMetadata(): Promise<PRMetadata> {
-    const data = await this.readPullRequest();
+  async getPRMetadata(signal?: AbortSignal): Promise<PRMetadata> {
+    const data = await this.readPullRequest(signal);
     return {
       id: String(data.number),
       title: data.title,

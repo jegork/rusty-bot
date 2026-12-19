@@ -1598,3 +1598,50 @@ describe("GitHubProvider diff completeness on real git diffs", () => {
     }
   });
 });
+
+describe("GitHubProvider optional rechecks carry the caller's signal", () => {
+  function providerRecording() {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = vi.fn((_url: string, init: RequestInit) => {
+      signals.push(init.signal);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            merge_base_commit: { sha: "m" },
+            number: 1,
+            title: "t",
+            body: "",
+            user: { login: "u" },
+            head: { ref: "f", sha: "h" },
+            base: { ref: "main" },
+            html_url: "https://example.invalid/pr/1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+    const octokit = new RustyOctokit({ auth: "token", request: { fetch } });
+    return {
+      provider: new GitHubProvider({ octokit, owner: "o", repo: "r", pullNumber: 1 }),
+      signals,
+    };
+  }
+
+  it("hands the signal to the merge-base and metadata requests", async () => {
+    const { provider, signals } = providerRecording();
+    const signal = new AbortController().signal;
+
+    await expect(provider.getMergeBase("a", "b", signal)).resolves.toBe("m");
+    await expect(provider.getPRMetadata(signal)).resolves.toMatchObject({ headSha: "h" });
+
+    expect(signals).toEqual([signal, signal]);
+  });
+
+  it("keeps the required metadata read without a signal", async () => {
+    const { provider, signals } = providerRecording();
+
+    await provider.getPRMetadata();
+
+    expect(signals).toEqual([undefined]);
+  });
+});

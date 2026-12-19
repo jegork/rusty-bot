@@ -271,11 +271,15 @@ export class GitLabProvider implements GitProvider {
    * run captured. a moved head, a retarget or base/start/head refs that differ from what
    * getPRMetadata saw (absent or partial ones included) or from the posting anchors are drift.
    */
-  async checkRevisionUnchanged(captured: {
-    headSha: string;
-    targetBranch: string;
-  }): Promise<string | null> {
-    const data = await this.request(this.mrBase, GitLabMergeRequestSchema);
+  async checkRevisionUnchanged(
+    captured: { headSha: string; targetBranch: string },
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const data = await this.request(
+      this.mrBase,
+      GitLabMergeRequestSchema,
+      signal ? { signal } : undefined,
+    );
     if (!data.sha) return `the MR head sha disappeared (expected ${captured.headSha})`;
     if (data.sha !== captured.headSha) {
       return `the MR head moved from ${captured.headSha} to ${data.sha}`;
@@ -368,12 +372,12 @@ export class GitLabProvider implements GitProvider {
     }
   }
 
-  async getMergeBase(ref: string, otherRef: string): Promise<string | null> {
+  async getMergeBase(ref: string, otherRef: string, signal?: AbortSignal): Promise<string | null> {
     try {
       const url =
         `${this.projectBase}/repository/merge_base?refs[]=${encodeURIComponent(ref)}` +
         `&refs[]=${encodeURIComponent(otherRef)}`;
-      return (await this.request(url, GitLabCommitRefSchema)).id;
+      return (await this.request(url, GitLabCommitRefSchema, signal ? { signal } : undefined)).id;
     } catch (err) {
       log.warn({ err, ref, otherRef }, "could not resolve merge base");
       return null;

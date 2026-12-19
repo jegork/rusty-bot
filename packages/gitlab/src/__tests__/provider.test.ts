@@ -558,6 +558,19 @@ describe("GitLabProvider", () => {
       expect(isDiffIncomplete(patches)).toBe(true);
     });
 
+    it("passes the caller's signal to the ancestry and drift rechecks", async () => {
+      const signal = new AbortController().signal;
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "m" }));
+      fetchSpy.mockResolvedValueOnce(jsonResponse(mr("HA", A)));
+      await expect(provider.getMergeBase("a", "b", signal)).resolves.toBe("m");
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "HA", targetBranch: "main" }, signal),
+      ).resolves.toBeTypeOf("string");
+      for (const [, init] of fetchSpy.mock.calls as [string, RequestInit][]) {
+        expect(init.signal).toBe(signal);
+      }
+    });
+
     it("passes the caller's signal to the snapshot and diff requests", async () => {
       const signal = new AbortController().signal;
       fetchSpy.mockResolvedValueOnce(jsonResponse({ ...mr("HA"), description: "x" }));

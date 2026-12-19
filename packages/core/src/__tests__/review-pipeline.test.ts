@@ -3747,7 +3747,7 @@ describe("runPrReview description baseline and write guard", () => {
 
     expect(provider.getDiff).not.toHaveBeenCalled();
     expect(provider.readFullDiff).not.toHaveBeenCalled();
-    expect(provider.getMergeBase).toHaveBeenCalledWith(OLD, HEAD);
+    expect(provider.getMergeBase).toHaveBeenCalledWith(OLD, HEAD, expect.any(AbortSignal));
     const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[0];
     expect(patches).toEqual(DELTA);
     expect(prior).toBe("Earlier briefing.");
@@ -3897,30 +3897,57 @@ describe("runPrReview description baseline and write guard", () => {
 
     await runPrReview(makePlatform(provider, { generateDescription: true }));
 
-    expect(checkRevisionUnchanged).toHaveBeenCalledWith({ headSha: HEAD, targetBranch: "main" });
+    expect(checkRevisionUnchanged).toHaveBeenCalledWith(
+      { headSha: HEAD, targetBranch: "main" },
+      expect.any(AbortSignal),
+    );
     expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
     expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
   });
 
-  it("gives up on a baseline read after 15 seconds and never writes from its late result", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      const late = deferred<FilePatch[]>();
-      const provider = incrementalProvider("", { readFullDiff: vi.fn(() => late.promise) });
+  it("gives the metadata reread the baseline signal when there is no side-effect-free recheck", async () => {
+    draft();
+    const provider = incrementalProvider("");
 
-      const run = runPrReview(makePlatform(provider, { generateDescription: true }));
-      await vi.advanceTimersByTimeAsync(15_000);
-      await expect(run).resolves.toBe(0);
-      late.resolve(FULL_PATCHES);
-      await vi.advanceTimersByTimeAsync(1);
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
 
-      expect(skipped("baseline-timeout")).toBe(true);
-      expect(mocks.generatePRDescription).not.toHaveBeenCalled();
-      expect(provider.updatePRDescription).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
+    // the run's own metadata read is unchanged; only the writer's reread carries the signal
+    expect(provider.getPRMetadata.mock.calls).toEqual([[], [expect.any(AbortSignal)]]);
+    expect(provider.readFullDiff).toHaveBeenCalledWith(expect.any(AbortSignal));
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["the metadata reread", {}],
+    ["the side-effect-free recheck", { checkRevisionUnchanged: vi.fn(async () => null) }],
+  ])(
+    "gives up on a baseline read after 15 seconds and skips %s after its late result",
+    async (_case, extra) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const late = deferred<FilePatch[]>();
+        const checkRevisionUnchanged = vi.fn(async () => null);
+        const provider = incrementalProvider("", {
+          readFullDiff: vi.fn(() => late.promise),
+          ...("checkRevisionUnchanged" in extra && { checkRevisionUnchanged }),
+        });
+
+        const run = runPrReview(makePlatform(provider, { generateDescription: true }));
+        await vi.advanceTimersByTimeAsync(15_000);
+        await expect(run).resolves.toBe(0);
+        late.resolve(FULL_PATCHES);
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(checkRevisionUnchanged).not.toHaveBeenCalled();
+        expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+        expect(skipped("baseline-timeout")).toBe(true);
+        expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+        expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each([
     [
@@ -3973,7 +4000,7 @@ describe("runPrReview description baseline and write guard", () => {
 
     await runPrReview(makePlatform(provider, { generateDescription: true }));
 
-    expect(provider.getMergeBase).not.toHaveBeenCalledWith(OLD, HEAD);
+    expect(provider.getMergeBase?.mock.calls.some(([ref]) => ref === OLD)).toBe(false);
     const [patches, , priorBriefing] = mocks.generatePRDescription.mock.calls[0];
     expect(patches).toEqual(FULL_PATCHES);
     expect(priorBriefing).toBeUndefined();
@@ -4038,6 +4065,9 @@ describe("runPrReview description baseline and write guard", () => {
       const run = runPrReview(makePlatform(provider, { generateDescription: true }));
       await vi.advanceTimersByTimeAsync(15_000);
       await expect(run).resolves.toBe(0);
+      const ancestry = provider.getMergeBase?.mock.calls.find(([ref]) => ref === OLD);
+      expect(ancestry?.slice(0, 2)).toEqual([OLD, HEAD]);
+      expect((ancestry?.[2] as AbortSignal | undefined)?.aborted).toBe(true);
       stalled.resolve(OLD);
       await vi.advanceTimersByTimeAsync(1);
 

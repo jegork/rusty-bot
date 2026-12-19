@@ -77,7 +77,8 @@ describe("GitHubProvider", () => {
       await provider.searchCode("foo repo:evil/x ORG:evil user:me -repo:y is:fork fork:true bar");
 
       const [, params] = octokit.request.mock.calls[0] as [string, { q: string }];
-      expect(params.q).toBe(`foo bar repo:${OWNER}/${REPO}`);
+      // fork:true only widens the search to this repository's forks of itself; it stays
+      expect(params.q).toBe(`foo fork:true bar repo:${OWNER}/${REPO}`);
     });
 
     it("treats a query that was only qualifiers as unavailable, not as no match", async () => {
@@ -1154,5 +1155,49 @@ describe("GitHubProvider searchCode over HTTP", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].pathname).toBe("/search/code");
     expect(requests[0].searchParams.get("q")).toBe("loadConfig repo:test-owner/test-repo");
+  });
+
+  it.each([
+    [
+      "a quoted literal that looks like a qualifier",
+      '"repo:evil/x is here" foo',
+      '"repo:evil/x is here" foo',
+    ],
+    [
+      "escaped quotes inside a literal",
+      '"say \\"hi\\" repo:evil/x" org:evil',
+      '"say \\"hi\\" repo:evil/x"',
+    ],
+    ["fork filters", "foo fork:true bar fork:only", "foo fork:true bar fork:only"],
+    ["scope qualifiers with quoted values", 'foo repo:"evil/x y" -org:"evil" bar', "foo bar"],
+    ["a scope qualifier inside parentheses", "(repo:evil/x) foo", "foo"],
+    ["an unclosed quote", '"unclosed repo:evil/x', '"unclosed repo:evil/x"'],
+    ["a trailing escape", "foo\\", "foo"],
+  ])("keeps %s in the request query while scoping it here", async (_case, query, terms) => {
+    const { Octokit } = await import("octokit");
+    const requests: URL[] = [];
+    const fetch = vi.fn(async (input: string | URL | Request) => {
+      requests.push(
+        new URL(typeof input === "string" ? input : input instanceof URL ? input : input.url),
+      );
+      return new Response(
+        JSON.stringify({ total_count: 0, incomplete_results: false, items: [] }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    });
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: "test-owner",
+      repo: "test-repo",
+      pullNumber: 1,
+    });
+
+    await provider.searchCode(query);
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].searchParams.get("q")).toBe(`${terms} repo:test-owner/test-repo`);
   });
 });

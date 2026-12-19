@@ -195,12 +195,38 @@ interface CachedPRComment {
 }
 
 // qualifiers that would widen or move the search off this repository; dropped from the query
-const SCOPE_QUALIFIER = /^-?(?:repo|org|user|owner|enterprise|is|fork)\s*:/i;
+// qualifiers that move a search to other repositories; fork:true and fork:only stay, since with
+// the appended repo: they only reach this repository's forks. a leading "(" is still a qualifier
+const SCOPE_QUALIFIER = /^\(*-?(?:repo|org|user|owner|enterprise|is)\s*:/i;
+
+// whitespace splits terms only outside double quotes, and a backslash escapes the next character,
+// matching how github reads `"say \"hi\""`. an unclosed quote is closed so the repo: appended
+// after the terms can never end up inside it, and a trailing lone backslash is dropped
+function splitQueryTerms(query: string): string[] {
+  const terms: string[] = [];
+  let term = "";
+  let quoted = false;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i];
+    if (ch === "\\") {
+      if (i + 1 < query.length) term += ch + query[++i];
+    } else if (ch === '"') {
+      quoted = !quoted;
+      term += ch;
+    } else if (!quoted && /\s/.test(ch)) {
+      if (term) terms.push(term);
+      term = "";
+    } else {
+      term += ch;
+    }
+  }
+  if (term) terms.push(quoted ? `${term}"` : term);
+  return terms;
+}
 
 function stripScopeQualifiers(query: string): string {
-  return query
-    .split(/\s+/)
-    .filter((token) => token !== "" && !SCOPE_QUALIFIER.test(token))
+  return splitQueryTerms(query)
+    .filter((term) => !SCOPE_QUALIFIER.test(term))
     .join(" ");
 }
 

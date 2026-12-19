@@ -144,14 +144,11 @@ describe("model:effort suffix reaches generateText", () => {
         investigation: {
           approximate: false,
           getFileContent: async () => null,
-          peekGraph: () => null,
           tools: {
             searchScope: "pr-head",
             pinned: true,
             searchCode: () => createSearchCodeTool(cache),
             getFileContext: () => null,
-            exploreCode: () => null,
-            findSymbol: () => null,
             gitHistory: () => null,
           },
         },

@@ -1003,7 +1003,6 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
           view: {
             approximate: investigation.toolCache.approximate,
             getFileContent: fetchSourceFile,
-            peekGraph: () => investigation.peekGraph(),
             tools: createDescriptionToolFactories(investigation, {
               requiredReviewDone: () => requiredReviewDone,
               ignorePatterns: config.ignorePatterns,

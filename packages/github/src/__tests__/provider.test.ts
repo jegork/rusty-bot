@@ -1244,11 +1244,12 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       write("images/café.png", binary("allowed"));
       write("assets/logo.png", binary("logo"));
       write("assets/a b/c d.png", binary("spaced"));
+      write("assets/a\nb.png", binary("newline"));
       git(["rm", "--quiet", "--", "old/ünï.bin"]);
       git(["add", "."]);
       git(["commit", "-m", "head", "--quiet"]);
-      // the default core.quotePath, as on the platform that renders the diff
-      return git(["diff", "HEAD~1", "HEAD"]);
+      // quoted names, as on the platform that renders the diff, whatever the local config says
+      return git(["-c", "core.quotePath=true", "diff", "HEAD~1", "HEAD"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1257,6 +1258,7 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
   it("decodes quoted binary paths and never lists a name it could not read", async () => {
     const raw = await realBinaryDiff();
     expect(raw).toContain('"b/assets/caf\\303\\251.png"');
+    expect(raw).toContain('"b/assets/a\\nb.png"');
     const { Octokit } = await import("octokit");
     const fetch = vi.fn(
       async () => new Response(raw, { status: 200, headers: { "content-type": "text/plain" } }),
@@ -1273,6 +1275,7 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
     expect(patches.map((p) => [p.path, p.isBinary]).sort()).toEqual(
       [
         ["assets/a b/c d.png", true],
+        ["assets/a\nb.png", true],
         ["assets/café.png", true],
         ["assets/logo.png", true],
         ["images/café.png", true],
@@ -1281,6 +1284,64 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       ].sort(),
     );
     for (const p of patches.filter((x) => x.isBinary)) expect(p.hunks).toEqual([]);
+  });
+
+  // a real `git diff` that adds one binary per name; each gets its own bytes
+  async function byteNamesDiff(names: Buffer[]): Promise<string> {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "rusty-gh-bytes-"));
+    try {
+      const env = fixtureEnv();
+      const run = (args: string[], input?: Buffer | string) =>
+        execFileSync("git", args, { cwd: dir, env, input }).toString();
+      run(["init", "--initial-branch=main", "--quiet"]);
+      const entry = (name: Buffer, i: number) => {
+        const blob = run(["hash-object", "-w", "--stdin"], Buffer.from([0, 1, 0, 255, i])).trim();
+        return Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), name, Buffer.from([0])]);
+      };
+      const base = run(["mktree", "-z"], Buffer.alloc(0)).trim();
+      const head = run(["mktree", "-z"], Buffer.concat(names.map(entry))).trim();
+      return run(["-c", "core.quotePath=true", "diff", base, head]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function diffThroughAdapter(raw: string) {
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+    return provider.getDiff();
+  }
+
+  // the same name around one invalid byte, and around a real U+FFFD
+  const INVALID_PNG = Buffer.concat([Buffer.from("x"), Buffer.from([0xff]), Buffer.from(".png")]);
+  const REAL_FFFD_PNG = Buffer.from("x\uFFFD.png");
+
+  it("drops a binary whose quoted name is not valid UTF-8, keeping a real U+FFFD name", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG, REAL_FFFD_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+    expect(raw).toContain('"b/x\\357\\277\\275.png"');
+    expect(new Set(raw.match(/index 0+\.\.[0-9a-f]+/g)).size).toBe(2);
+
+    expect(await diffThroughAdapter(raw)).toEqual([
+      { path: "x\uFFFD.png", hunks: [], additions: 0, deletions: 0, isBinary: true },
+    ]);
+  });
+
+  it("lists no patch at all for a binary whose only name is not valid UTF-8", async () => {
+    const raw = await byteNamesDiff([INVALID_PNG]);
+    expect(raw).toContain('"b/x\\377.png"');
+
+    expect(await diffThroughAdapter(raw)).toEqual([]);
   });
 
   it("drops a binary section whose path cannot be read rather than inventing one", async () => {
@@ -1295,6 +1356,24 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
     });
 
     expect(await provider.getDiff()).toEqual([]);
+  });
+
+  it("keeps a leading byte order mark as part of a quoted binary name", async () => {
+    const raw = [
+      'diff --git "a/\\357\\273\\277x.png" "b/\\357\\273\\277x.png"',
+      'Binary files /dev/null and "b/\\357\\273\\277x.png" differ',
+      "",
+    ].join("\n");
+    const { Octokit } = await import("octokit");
+    const fetch = vi.fn(async () => new Response(raw, { status: 200 }));
+    const provider = new GitHubProvider({
+      octokit: new Octokit({ request: { fetch } }),
+      owner: OWNER,
+      repo: REPO,
+      pullNumber: PULL_NUMBER,
+    });
+
+    expect((await provider.getDiff()).map((p) => p.path)).toEqual(["\uFEFFx.png"]);
   });
 
   it("takes a renamed binary's new path", async () => {

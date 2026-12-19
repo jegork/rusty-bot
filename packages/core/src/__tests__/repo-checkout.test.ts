@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -313,6 +313,60 @@ describe("RepoCheckout.readBlob", () => {
     expect(await checkout.readBlob("../outside.ts")).toBeNull();
     expect(await checkout.readBlob("-x")).toBeNull();
     expect(await checkout.readBlob("docs/notes\0")).toBeNull();
+  });
+});
+
+// a commit built from raw tree entries, so names can hold bytes no filesystem would take
+async function plumbedCommit(entries: [name: Buffer, body: string][]): Promise<RepoCheckout> {
+  const path = await tempDir("rusty-plumbed-");
+  const env = gitEnv(GIT_IDENTITY_ENV);
+  const run = (args: string[], input?: Buffer | string) =>
+    execFileSync("git", args, { cwd: path, env, input }).toString().trim();
+  run(["init", "--initial-branch=main", "--quiet"]);
+  const records = entries.map(([name, body]) => {
+    const oid = run(["hash-object", "-w", "--stdin"], body);
+    return Buffer.concat([Buffer.from(`100644 blob ${oid}\t`), name, Buffer.from([0])]);
+  });
+  const tree = run(["mktree", "-z"], Buffer.concat(records));
+  const commit = run(["commit-tree", tree, "-m", "plumbed"]);
+  return new RepoCheckout({ repoPath: path, tree: commit, approximate: false });
+}
+
+// the same name around one invalid byte, which decodes to exactly the real U+FFFD name below
+const INVALID_NAME = Buffer.concat([Buffer.from("name"), Buffer.from([0xff]), Buffer.from(".ts")]);
+
+describe("RepoCheckout.readBlob with names that need care", () => {
+  it("reads exact leading-dash and literal backslash names", async () => {
+    const checkout = await plumbedCommit([
+      [Buffer.from("-dash.ts"), "DASH_BODY\n"],
+      [Buffer.from("back\\slash.ts"), "BACKSLASH_BODY\n"],
+    ]);
+
+    expect(await checkout.readBlob("-dash.ts")).toBe("DASH_BODY\n");
+    expect(await checkout.readBlob("back\\slash.ts")).toBe("BACKSLASH_BODY\n");
+  });
+
+  it("never reads an undecodable name through the replacement character it decodes to", async () => {
+    const checkout = await plumbedCommit([
+      [INVALID_NAME, "INVALID_BODY tok_collide\n"],
+      [Buffer.from("name\uFFFD.ts"), "REAL_BODY tok_collide\n"],
+    ]);
+
+    // both names decode to the same text, so a search cannot say which file a hit came from
+    const hits = await checkout.grep("tok_collide");
+    expect(hits.map((h) => h.file)).toEqual(["name\uFFFD.ts", "name\uFFFD.ts"]);
+    expect(hits.map((h) => h.content).sort()).toEqual([
+      "INVALID_BODY tok_collide",
+      "REAL_BODY tok_collide",
+    ]);
+    // a read names exact bytes, so it reaches the real U+FFFD file and never the invalid one
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBe("REAL_BODY tok_collide\n");
+  });
+
+  it("reads nothing for an undecodable name alone, since no exact name reaches it", async () => {
+    const checkout = await plumbedCommit([[INVALID_NAME, "INVALID_BODY\n"]]);
+
+    expect(await checkout.readBlob("name\uFFFD.ts")).toBeNull();
   });
 });
 

@@ -139,10 +139,23 @@ const C_ESCAPES: Record<string, number> = {
   "\\": 92,
 };
 
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// bytes that are not valid utf-8 have no exact name; decoding them would put U+FFFD in their place
+// and could collide with a file whose name really holds that character
+function decodeExactUtf8(bytes: number[]): string | null {
+  try {
+    return STRICT_UTF8.decode(Uint8Array.from(bytes));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * one C-quoted name as git writes it under the default core.quotePath, e.g. `"a/caf\303\251.png"`,
  * read from the start of `text`: the decoded name and what follows the closing quote, or null
- * when it is not a complete quoted name. octal escapes are utf-8 bytes, so they decode together
+ * when it is not a complete quoted name or not valid utf-8. octal escapes are utf-8 bytes, so they
+ * decode together
  */
 function readQuotedName(text: string): { name: string; rest: string } | null {
   if (!text.startsWith('"')) return null;
@@ -150,7 +163,8 @@ function readQuotedName(text: string): { name: string; rest: string } | null {
   for (let i = 1; i < text.length; i++) {
     const ch = text[i];
     if (ch === '"') {
-      return { name: Buffer.from(bytes).toString("utf8"), rest: text.slice(i + 1) };
+      const name = decodeExactUtf8(bytes);
+      return name === null ? null : { name, rest: text.slice(i + 1) };
     }
     if (ch !== "\\") {
       bytes.push(...Buffer.from(ch, "utf8"));

@@ -565,13 +565,33 @@ describe("gitHistory tool", () => {
   });
 
   it("passes trimmed values and returns the log", async () => {
-    const result = { commits: [], truncated: true };
+    const result = { commits: [], truncated: false };
     const history = fakeHistory(vi.fn(async () => result));
 
     expect(await run(createGitHistoryTool(history), { path: " a/b ", query: " abc123 " })).toBe(
       result,
     );
     expect(history.log).toHaveBeenCalledWith({ path: "a/b", query: "abc123" });
+  });
+
+  it("says a truncated list is incomplete rather than letting it read as exhaustive", async () => {
+    const history = fakeHistory(vi.fn(async () => ({ commits: [], truncated: true })));
+
+    const out = await run(createGitHistoryTool(history), { query: "x" });
+
+    expect(out).toMatchObject({ commits: [], truncated: true });
+    expect(out.note).toContain("incomplete");
+  });
+
+  it("offers content search only when path lookups are off, ignoring a stray path", async () => {
+    const history = fakeHistory(vi.fn(async () => ({ commits: [], truncated: false })));
+    const t = createGitHistoryTool(history, { pathLookups: false });
+
+    expect(t.description).not.toContain("Give path");
+    await expect(run(t, { path: "a/b" })).resolves.toMatchObject({ error: "give query" });
+    await run(t, { path: "a/b", query: "abc" });
+    expect(history.log).toHaveBeenCalledTimes(1);
+    expect(history.log).toHaveBeenCalledWith({ path: undefined, query: "abc" });
   });
 
   it("reports a failed lookup as unknown, not as no matches", async () => {

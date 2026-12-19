@@ -221,20 +221,41 @@ export function createLoadSkillTool(cache: ToolCache, provider: GitProvider, ind
   });
 }
 
-export function createGitHistoryTool(history: Pick<GitHistory, "targetBranch" | "log">) {
+const HISTORY_INCOMPLETE_NOTE =
+  "more commits matched than are listed; this list is incomplete, so a commit missing from it " +
+  "is not evidence that no such commit exists";
+
+/**
+ * `pathLookups: false` offers content search only, for a caller that must filter every changed
+ * path: a path-scoped log diffs only the paths in scope, so a rename's other side is not seen
+ */
+export function createGitHistoryTool(
+  history: Pick<GitHistory, "targetBranch" | "log">,
+  options: { pathLookups?: boolean } = {},
+) {
+  const pathLookups = options.pathLookups ?? true;
+  const query = z.string().optional().describe("exact string whose addition or removal to find");
+  const usage = pathLookups
+    ? "Give path to list the commits that touched a file or directory, query to find the " +
+      "commits that added or removed an exact string (a migration revision id, a function or " +
+      `table name), or both. Returns up to ${HISTORY_COMMIT_LIMIT} commits, newest first, each ` +
+      "with the files it changed under path, or all of them without one "
+    : "Give query to find the commits that added or removed an exact string (a migration " +
+      "revision id, a function or table name). " +
+      `Returns up to ${HISTORY_COMMIT_LIMIT} commits, newest first, each with the files it changed `;
   return tool({
     description:
       `Search the commit history of the target branch (${history.targetBranch}), including ` +
-      "commits that were later reverted and the reverts themselves. Give path to list the " +
-      "commits that touched a file or directory, query to find the commits that added or " +
-      "removed an exact string (a migration revision id, a function or table name), or both. " +
-      `Returns up to ${HISTORY_COMMIT_LIMIT} commits, newest first, each with the files it ` +
-      "changed under path, or all of them without one (A added, M modified, D deleted, R renamed). Use it to check whether something " +
+      "commits that were later reverted and the reverts themselves. " +
+      usage +
+      "(A added, M modified, D deleted, R renamed). Use it to check whether something " +
       "this PR adds already existed, was removed, or was reverted. It does not see this PR's commits.",
-    inputSchema: z.object({
-      path: z.string().optional().describe("file or directory path relative to the repo root"),
-      query: z.string().optional().describe("exact string whose addition or removal to find"),
-    }),
+    inputSchema: pathLookups
+      ? z.object({
+          path: z.string().optional().describe("file or directory path relative to the repo root"),
+          query,
+        })
+      : z.object({ query }),
     outputSchema: z.object({
       commits: z.array(
         z.object({
@@ -246,16 +267,22 @@ export function createGitHistoryTool(history: Pick<GitHistory, "targetBranch" | 
         }),
       ),
       truncated: z.boolean(),
+      note: z.string().optional(),
       error: z.string().optional(),
     }),
-    execute: async ({ path, query }) => {
-      const cleanPath = path?.trim() || undefined;
-      const cleanQuery = query?.trim() || undefined;
+    execute: async (input: { path?: string; query?: string }) => {
+      const cleanPath = pathLookups ? input.path?.trim() || undefined : undefined;
+      const cleanQuery = input.query?.trim() || undefined;
       if (!cleanPath && !cleanQuery) {
-        return { commits: [], truncated: false, error: "give path, query, or both" };
+        return {
+          commits: [],
+          truncated: false,
+          error: pathLookups ? "give path, query, or both" : "give query",
+        };
       }
       try {
-        return await history.log({ path: cleanPath, query: cleanQuery });
+        const result = await history.log({ path: cleanPath, query: cleanQuery });
+        return result.truncated ? { ...result, note: HISTORY_INCOMPLETE_NOTE } : result;
       } catch {
         return {
           commits: [],

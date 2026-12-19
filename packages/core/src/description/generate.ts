@@ -36,7 +36,6 @@ import {
 } from "./briefing.js";
 import { renderDiagram, type DiagramFormat } from "./diagram.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
-import type { CodeGraphIndex } from "../repo/codegraph.js";
 
 const log = logger.child({ module: "description" });
 
@@ -53,7 +52,7 @@ export interface DescriptionCoverage {
   clipped: number;
   /** files left out of the diff, including those with no textual diff and filtered ones */
   omitted: number;
-  /** files excluded by ignore patterns; neither listed nor shown */
+  /** files withheld from the writer, by ignore patterns or an ambiguous name; neither listed nor shown */
   filtered: number;
   testFiles: number;
   inventoryListed: number;
@@ -159,7 +158,7 @@ export interface GeneratePRDescriptionOptions {
   tickets?: TicketInfo[];
   /** model rounds including the final tool-free one; defaults to 1, a single call without tools */
   maxSteps?: number;
-  /** changed files left out by ignore patterns; counted as omitted, never named */
+  /** changed files withheld from the writer, by ignore patterns or an ambiguous name; counted as omitted, never named */
   filteredOut?: number;
   /** how the platform shows a diagram; defaults to readable text */
   diagramFormat?: DiagramFormat;
@@ -170,8 +169,6 @@ export interface DescriptionInvestigationView {
   readonly approximate: boolean;
   /** reads a PR-head file through the run's shared cache */
   getFileContent(path: string): Promise<string | null>;
-  /** the run's CodeGraph index only if already built; never starts or waits for indexing */
-  peekGraph(): Pick<CodeGraphIndex, "explore" | "node"> | null;
   /** the tools the writer may build over the shared resources */
   readonly tools?: DescriptionToolFactories;
   /** present only for an exact full-history checkout */
@@ -357,7 +354,7 @@ export async function generatePRDescription(
     const coverageLine =
       `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
       `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
-      (filtered > 0 ? ` (${filtered} excluded by ignore patterns and not listed)` : "") +
+      (filtered > 0 ? ` (${filtered} withheld and not listed)` : "") +
       `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
     const userMessage = buildDescriptionUserMessage(
       evidence.diff,

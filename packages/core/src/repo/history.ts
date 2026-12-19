@@ -7,6 +7,8 @@ export const HISTORY_COMMIT_LIMIT = 20;
 export const HISTORY_FILES_PER_COMMIT = 10;
 const HISTORY_SUBJECT_CHARS = 200;
 const HISTORY_TIMEOUT_MS = 20_000;
+// characters of git output one history may keep across lookups once their runs are done
+export const HISTORY_RETAINED_PATH_CHARS = 2_000_000;
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 // a branch name is only ever interpolated into a ref we verify; this keeps it
 // from being read as an option or a revision expression
@@ -45,6 +47,8 @@ interface ParsedCommit {
 interface ParsedLog {
   commits: ParsedCommit[];
   truncated: boolean;
+  /** length of git's whole output; parsed names are slices of it and keep all of it alive */
+  rawChars: number;
 }
 
 // read-only `git log` over the target branch of a checkout that has its full
@@ -53,12 +57,17 @@ interface ParsedLog {
 export class GitHistory {
   private parsed = new Map<string, Promise<ParsedLog>>();
   private rendered = new Map<string, Promise<HistoryResult>>();
+  private retainedChars = 0;
+  private readonly retainLimit: number;
 
   constructor(
     readonly repoPath: string,
     readonly targetBranch: string,
     readonly ref: string,
-  ) {}
+    options: { retainedPathChars?: number } = {},
+  ) {
+    this.retainLimit = options.retainedPathChars ?? HISTORY_RETAINED_PATH_CHARS;
+  }
 
   /** never throws: null means this checkout cannot answer history questions. */
   static async resolve(repoPath: string, targetBranch: string): Promise<GitHistory | null> {
@@ -99,17 +108,36 @@ export class GitHistory {
     isHidden?: (path: string) => boolean,
   ): Promise<HistoryResult> {
     const key = JSON.stringify([options.path ?? "", options.query ?? ""]);
+    // an unfiltered answer is kept whole, so it never needs the parse again
+    const rendered = isHidden ? undefined : this.rendered.get(key);
+    if (rendered) return rendered;
     let parsed = this.parsed.get(key);
     if (!parsed) {
-      parsed = this.run(options);
-      this.parsed.set(key, parsed);
+      const p = this.run(options);
+      parsed = p;
+      this.parsed.set(key, p);
+      p.then(
+        (result) => this.retain(key, p, result),
+        () => undefined,
+      );
     }
     if (isHidden) return parsed.then((result) => render(result, isHidden));
-    const existing = this.rendered.get(key);
-    if (existing) return existing;
     const p = parsed.then((result) => render(result));
     this.rendered.set(key, p);
     return p;
+  }
+
+  // every caller sharing the run still gets the whole parse; only the cache lets go of it, so a
+  // commit touching thousands of files cannot pin git's output for the rest of the run. the charge
+  // is the whole output, lookahead commit included, since every kept slice holds all of it
+  private retain(key: string, p: Promise<ParsedLog>, result: ParsedLog) {
+    if (this.parsed.get(key) !== p) return;
+    const size = result.rawChars;
+    if (this.retainedChars + size > this.retainLimit) {
+      this.parsed.delete(key);
+      return;
+    }
+    this.retainedChars += size;
   }
 
   private async run({ path, query }: { path?: string; query?: string }): Promise<ParsedLog> {
@@ -163,7 +191,14 @@ function parseLog(stdout: string): ParsedLog {
   return {
     commits: commits.slice(0, HISTORY_COMMIT_LIMIT),
     truncated: commits.length > HISTORY_COMMIT_LIMIT,
+    rawChars: stdout.length,
   };
+}
+
+// a fresh copy of the characters: slices and concatenations of a parsed name can keep git's whole
+// output alive, so a rendered answer that outlives the parse holds only what it shows
+function ownCopy(text: string): string {
+  return Buffer.from(text, "utf16le").toString("utf16le");
 }
 
 function render(log: ParsedLog, isHidden?: (path: string) => boolean): HistoryResult {
@@ -173,17 +208,21 @@ function render(log: ParsedLog, isHidden?: (path: string) => boolean): HistoryRe
       : c.changes;
     // a commit that only touched hidden files is left out rather than shown empty
     if (isHidden && c.changes.length > 0 && changes.length === 0) return [];
-    const files = changes.map((change) => `${change.status} ${change.paths.join(" ")}`);
+    // only the files shown are formatted; the rest are counted
+    const files = changes
+      .slice(0, HISTORY_FILES_PER_COMMIT)
+      .map((change) => ownCopy(`${change.status} ${change.paths.join(" ")}`));
     return [
       {
-        sha: c.sha.slice(0, 12),
-        date: c.date,
-        subject:
+        sha: ownCopy(c.sha.slice(0, 12)),
+        date: ownCopy(c.date),
+        subject: ownCopy(
           c.subject.length > HISTORY_SUBJECT_CHARS
             ? c.subject.slice(0, HISTORY_SUBJECT_CHARS) + "…"
             : c.subject,
-        files: files.slice(0, HISTORY_FILES_PER_COMMIT),
-        moreFiles: Math.max(0, files.length - HISTORY_FILES_PER_COMMIT),
+        ),
+        files,
+        moreFiles: changes.length - files.length,
       },
     ];
   });

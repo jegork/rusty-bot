@@ -2231,26 +2231,29 @@ describe("runPrReview shared investigation context", () => {
     expect(sourceReads).toEqual([[PATCH.path, HEAD, "commit"]]);
   });
 
-  it("hands the description a read-only view that never starts indexing", async () => {
+  it("hands the description a view with no graph access that never starts indexing", async () => {
     const repo = await setupRepo();
     const provider = makeProvider({
       getPRMetadata: vi
         .fn()
         .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
     });
-    let peeked: unknown = "unset";
-    let graphTools: unknown[] = [];
+    let view: any;
     mocks.generatePRDescription.mockImplementationOnce(async (...args: any[]) => {
-      const view = args[3].investigation;
-      peeked = view.peekGraph();
-      graphTools = [view.tools.exploreCode(), view.tools.findSymbol()];
+      view = args[3].investigation;
       return { markdown: "generated", modelUsed: "m", tokenCount: 1 };
     });
 
     await runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path }));
 
-    expect(peeked).toBeNull();
-    expect(graphTools).toEqual([null, null]);
+    expect(view).not.toHaveProperty("peekGraph");
+    expect(Object.keys(view.tools).sort()).toEqual([
+      "getFileContext",
+      "gitHistory",
+      "pinned",
+      "searchCode",
+      "searchScope",
+    ]);
     expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
   });
 
@@ -2342,7 +2345,7 @@ describe("runPrReview shared investigation context", () => {
     // the hosted contents API follows in-repo links, so it cannot promise the exact blob
     expect(view.tools.getFileContext()).toBeNull();
     expect(view.tools.searchCode()).not.toBeNull();
-    expect(view.tools.exploreCode()).toBeNull();
+    expect(view.tools).not.toHaveProperty("exploreCode");
     expect(view.commitRange).toBeUndefined();
   });
 
@@ -2363,7 +2366,7 @@ describe("runPrReview shared investigation context", () => {
     expect(view.tools.getFileContext()).not.toBeNull();
     expect(view.tools.gitHistory()).not.toBeNull();
     // never builds the graph for the writer
-    expect(view.tools.exploreCode()).toBeNull();
+    expect(view.tools).not.toHaveProperty("exploreCode");
     expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
     expect(view.commitRange).toEqual({
       repoPath: repo.path,
@@ -2547,8 +2550,10 @@ describe("runPrReview shared investigation context", () => {
     });
     const binary: FilePatch = { ...PATCH, path: "assets/logo.png", hunks: [], isBinary: true };
     const ignoredBinary: FilePatch = { ...binary, path: "vendor/SECRET_BLOB.bin" };
+    // a name an adapter decoded to U+FFFD cannot be told apart from undecodable bytes
+    const ambiguousBinary: FilePatch = { ...binary, path: "assets/x\uFFFD.png" };
     const provider = makeProvider({
-      getDiff: vi.fn().mockResolvedValue([PATCH, binary, ignoredBinary]),
+      getDiff: vi.fn().mockResolvedValue([PATCH, binary, ignoredBinary, ambiguousBinary]),
       getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
     });
 
@@ -2565,7 +2570,8 @@ describe("runPrReview shared investigation context", () => {
       "assets/logo.png",
     ]);
     expect(JSON.stringify(patches)).not.toContain("SECRET_BLOB");
-    expect(options.filteredOut).toBe(1);
+    expect(JSON.stringify(patches)).not.toContain("\uFFFD");
+    expect(options.filteredOut).toBe(2);
     // the required review's own selection is unchanged: no binaries, no ignored files
     const reviewed = mocks.runMultiCallReview.mock.calls[0][0] as FilePatch[];
     expect(reviewed.map((p) => p.path)).toEqual(["src/index.ts"]);

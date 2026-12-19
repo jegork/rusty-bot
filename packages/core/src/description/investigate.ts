@@ -11,8 +11,6 @@ import { posix } from "node:path";
 import type { InvestigationContext } from "../agent/investigation-context.js";
 import type { CodeSearch, SearchScope, ToolCache } from "../agent/tool-cache.js";
 import {
-  createExploreCodeTool,
-  createFindSymbolTool,
   createGetFileContextTool,
   createGitHistoryTool,
   createSearchCodeTool,
@@ -46,9 +44,16 @@ export interface DescriptionToolFactories {
   /** null when there is no search that reflects this PR, e.g. on an approximate checkout */
   searchCode(): Tool | null;
   getFileContext(): Tool | null;
-  exploreCode(): Tool | null;
-  findSymbol(): Tool | null;
   gitHistory(): Tool | null;
+}
+
+// a name the evidence could misread: line terminators split or forge prompt lines, and U+FFFD is
+// what undecodable bytes become, so it cannot tell two different names apart
+const AMBIGUOUS_NAME = /[\n\r\v\f\u0085\u2028\u2029\uFFFD]/;
+
+// no empty or dot segments, never above the repository root; "" names the root itself
+function foldSegments(path: string): string {
+  return posix.normalize(`/${path}`).replace(/^\/+|\/+$/g, "");
 }
 
 /**
@@ -57,17 +62,19 @@ export interface DescriptionToolFactories {
  * what is read: a read takes the exact name or nothing
  */
 export function normalizeLookupPath(path: string): string {
-  return posix.normalize(`/${path.replace(/\\/g, "/")}`).replace(/^\/+|\/+$/g, "");
+  return foldSegments(path.replace(/\\/g, "/"));
 }
 
 /**
  * the writer's one decision on a path, for the initial inventory and every tool alike: hidden
  * when the exact name or its folded alias matches the review's ignore rules, case ignored so a
- * differently cased alias on a case-insensitive filesystem is hidden too, or when it names the root
+ * differently cased alias on a case-insensitive filesystem is hidden too, when it names the root,
+ * or when the name itself is ambiguous
  */
 export function descriptionPathGuard(ignorePatterns: string[]): (path: string) => boolean {
   const isIgnored = createIgnoreMatcher(ignorePatterns, { nocase: true });
   return (path) => {
+    if (AMBIGUOUS_NAME.test(path)) return true;
     const folded = normalizeLookupPath(path);
     return folded === "" || isIgnored(path) || isIgnored(folded);
   };
@@ -86,8 +93,9 @@ function guardSearch(search: CodeSearch, isIgnored: (path: string) => boolean): 
   };
 }
 
-// only an exact, already-canonical name is read; an alias such as `./a` or `a//b` is refused
-// rather than resolved, so a lookup can never land on a file other than the one it named
+// only an exact, already-canonical name is read; an alias such as `./a`, `a//b` or `../a` is
+// refused rather than resolved, so a lookup can never land on a file other than the one it named.
+// a backslash is an ordinary character in a git name, so `a\b` is read as itself
 function guardReads(
   cache: ToolCache,
   isIgnored: (path: string) => boolean,
@@ -96,43 +104,41 @@ function guardReads(
     scope: cache.scope,
     approximate: cache.approximate,
     getFileContent: (path) =>
-      isIgnored(path) || normalizeLookupPath(path) !== path
+      isIgnored(path) || foldSegments(path) !== path
         ? Promise.resolve({ content: null })
         : cache.getBlobContent(path),
   };
 }
 
+// query lookups only: a path-scoped log diffs just the paths in scope, so a rename from an ignored
+// file shows up as a plain addition that no filter could recognise
 function guardHistory(
   history: GitHistory,
   isIgnored: (path: string) => boolean,
 ): Pick<GitHistory, "targetBranch" | "log"> {
   return {
     targetBranch: history.targetBranch,
-    log: (input) =>
-      input.path !== undefined && isIgnored(input.path)
-        ? Promise.resolve({ commits: [], truncated: false })
-        : history.log(input, isIgnored),
+    log: (input) => history.log({ query: input.query }, isIgnored),
   };
 }
 
 /**
  * the writer's tools over the run's shared resources, holding to the review's ignore rules:
- * ignored paths are never read, ignored search hits and history files never returned, and the
- * graph tools, whose answers cannot be filtered by path, are left out when patterns are set.
+ * ignored or ambiguous paths are never read, such search hits and history files never returned,
+ * history is searched by content only, and the graph tools are never offered: their answers are
+ * opaque text that cannot be checked for ignored or ambiguous names, with or without patterns.
  * file reads are offered only from a source that returns exact blobs; a hosted read may resolve
  * a link to another, possibly ignored, file, so it is withheld.
  * hosted search shares the review's quota, so it answers from the cache until the review is
  * done; an approximate checkout is the merge commit, not the PR head, so it is not searched
  */
 export function createDescriptionToolFactories(
-  investigation: Pick<InvestigationContext, "toolCache" | "gitHistory" | "peekGraph">,
+  investigation: Pick<InvestigationContext, "toolCache" | "gitHistory">,
   options: { requiredReviewDone: () => boolean; ignorePatterns: string[] },
 ): DescriptionToolFactories {
   const { toolCache, gitHistory } = investigation;
   const isIgnored = descriptionPathGuard(options.ignorePatterns);
   const pinned = !toolCache.approximate;
-  const graph = () =>
-    pinned && options.ignorePatterns.length === 0 ? investigation.peekGraph() : null;
   const search: CodeSearch | null =
     toolCache.scope === "remote"
       ? toolCache.cacheOnlyHostedSearch(options.requiredReviewDone)
@@ -147,16 +153,10 @@ export function createDescriptionToolFactories(
       pinned && toolCache.exactBlobs
         ? createGetFileContextTool(guardReads(toolCache, isIgnored))
         : null,
-    exploreCode: () => {
-      const g = graph();
-      return g ? createExploreCodeTool(toolCache, g) : null;
-    },
-    findSymbol: () => {
-      const g = graph();
-      return g ? createFindSymbolTool(toolCache, g) : null;
-    },
     gitHistory: () =>
-      gitHistory ? createGitHistoryTool(guardHistory(gitHistory, isIgnored)) : null,
+      gitHistory
+        ? createGitHistoryTool(guardHistory(gitHistory, isIgnored), { pathLookups: false })
+        : null,
   };
 }
 
@@ -216,7 +216,10 @@ export async function readPrCommitSubjects(
   }
 }
 
-/** the applicable tools only; reads need a pinned source, the graph must already exist */
+/**
+ * the applicable tools only; reads need a pinned source. only the named slots are read, so a graph
+ * lookup, whose opaque answer cannot be checked for withheld names, never reaches the writer
+ */
 export function selectDescriptionTools(
   factories: DescriptionToolFactories | undefined,
 ): Record<string, Tool> {
@@ -226,11 +229,7 @@ export function selectDescriptionTools(
     ["searchCode", factories.searchCode()],
     ["gitHistory", factories.gitHistory()],
     ...(factories.pinned
-      ? ([
-          ["getFileContext", factories.getFileContext()],
-          ["exploreCode", factories.exploreCode()],
-          ["findSymbol", factories.findSymbol()],
-        ] as [string, Tool | null][])
+      ? ([["getFileContext", factories.getFileContext()]] as [string, Tool | null][])
       : []),
   ];
   for (const [name, t] of optional) if (t) tools[name] = t;
@@ -515,9 +514,6 @@ export function lookupPointer(tool: string, input: unknown, output: unknown): st
         ? `commit ${sha.slice(0, 12)}`
         : "history result";
     }
-    case "exploreCode":
-    case "findSymbol":
-      return nonEmpty(o.content) ? "CodeGraph result" : null;
     default:
       return null;
   }

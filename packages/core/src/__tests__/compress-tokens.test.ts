@@ -332,31 +332,70 @@ describe("compressDiffLabelled", () => {
     expect(sawFirstOnly).toBe(true);
   });
 
-  it("charges the separators between files", () => {
+  it("charges the characters actually printed, separators between files included", () => {
     const a = hunks("a", [[1, 0, 1, 1, "+ab"]]);
     const b = hunks("b", [[1, 0, 1, 1, "+ab"]]);
-    const result = compressDiffLabelled([a, b], 14, label);
-    expect(countTokens(result.compressed)).toBeLessThanOrEqual(14);
-    expect(result.usedTokens).toBeLessThanOrEqual(14);
+    const one = "## a\n__new hunk__ [H1]\n1 +ab";
+    expect(countTokens(one)).toBe(7);
+    const single = compressDiffLabelled([a], 7, label);
+    expect(single.compressed).toBe(one);
+    expect(single.usedTokens).toBe(7);
+    expect(single.emittedHunks).toEqual([{ patch: a, hunkIndex: 0 }]);
+
+    const both = compressDiffLabelled([a, b], 15, label);
+    expect(countTokens(both.compressed)).toBe(15);
+    expect(both.emittedHunks.map((h) => h.patch)).toEqual([a, b]);
+    expect(both.usedTokens).toBe(15);
+
+    const tight = compressDiffLabelled([a, b], 14, label);
+    expect(tight.emittedHunks).toHaveLength(1);
+    expect(countTokens(tight.compressed)).toBeLessThanOrEqual(14);
   });
 
-  it("fits exactly at the budget it needs and cuts earlier below it", () => {
-    const files = ["a", "b", "c"].map((p) => hunks(p, [[1, 0, 1, 2, `+${p}1\n+${p}2`]]));
-    const full = compressDiffLabelled(files, 10_000, label);
-    const exact = Array.from({ length: 200 }, (_, b) => b + 1).find(
-      (b) => compressDiffLabelled(files, b, label).compressed === full.compressed,
-    );
-    expect(exact).toBeDefined();
-    const at = compressDiffLabelled(files, exact ?? 0, label);
-    expect(countTokens(at.compressed)).toBeLessThanOrEqual(exact ?? 0);
-    expect(at.emittedHunks).toHaveLength(3);
-    for (let b = 1; b < (exact ?? 0); b++) {
-      const cut = compressDiffLabelled(files, b, label);
+  it.each([
+    ["one small file", () => [hunks("a", [[1, 0, 1, 1, "+ab"]])]],
+    [
+      "two small files",
+      () => [hunks("a", [[1, 0, 1, 1, "+ab"]]), hunks("b", [[1, 0, 1, 1, "+ab"]])],
+    ],
+    [
+      "three two-line files",
+      () => ["a", "b", "c"].map((p) => hunks(p, [[1, 0, 1, 2, `+${p}1\n+${p}2`]])),
+    ],
+    ["a long single line", () => [hunks("long.ts", [[1, 0, 1, 1, `+${"x".repeat(97)}`]])]],
+    [
+      "mixed hunks",
+      () => [
+        hunks("src/a.ts", [
+          [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
+          [20, 2, 21, 0, "-gone\n-also"],
+          [40, 0, 40, 1, "+tail"],
+        ]),
+        hunks("src/b.ts", [[5, 0, 5, 3, "+x\n+y\n+z"]]),
+      ],
+    ],
+  ])("fits %s exactly at the independent token count of its full output", (_name, make) => {
+    const files = make();
+    const full = compressDiffLabelled(files, Infinity, label);
+    const fullIds = full.compressed.match(/\[[^\]]+\]/g) ?? [];
+    // counted straight from the printed text, not from the compressor's own accounting
+    const exact = countTokens(full.compressed);
+    const at = compressDiffLabelled(files, exact, label);
+    expect(at.compressed).toBe(full.compressed);
+    expect(at.usedTokens).toBe(exact);
+    expect(at.emittedHunks).toEqual(full.emittedHunks);
+    expect(fullIds).toHaveLength(full.emittedHunks.length);
+    for (let budget = 0; budget < exact; budget++) {
+      const cut = compressDiffLabelled(files, budget, label);
       expect(cut.compressed).not.toBe(full.compressed);
-      expect(countTokens(cut.compressed)).toBeLessThanOrEqual(b);
-      // every id printed belongs to a hunk with at least one shown line
-      const printed = cut.compressed.match(/\[H\d+\]/g) ?? [];
-      expect(printed).toHaveLength(cut.emittedHunks.length);
+      expect(countTokens(cut.compressed)).toBeLessThanOrEqual(budget);
+      expect(cut.usedTokens).toBe(countTokens(cut.compressed));
+      // no bare id: every printed label belongs to a hunk with a shown line
+      const ids = cut.compressed.match(/\[[^\]]+\]/g) ?? [];
+      expect(ids).toHaveLength(cut.emittedHunks.length);
+      for (const block of cut.compressed.split("\n\n").filter(Boolean)) {
+        expect(block.split("\n").at(-1)?.startsWith("__")).toBe(false);
+      }
     }
   });
 

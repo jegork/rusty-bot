@@ -104,8 +104,10 @@ export function compressDiffLabelled(
   return compress(patches, maxTokens, label);
 }
 
-// a file after the first is joined with a blank line, which costs at most this much
-const SEPARATOR_TOKENS = countTokens("\n\n");
+// countTokens is a ceiling over characters, so a labelled diff is measured in characters
+const CHARS_PER_TOKEN = 4;
+// the blank line that joins a file to the one before it
+const SEPARATOR_CHARS = "\n\n".length;
 
 interface Formatted {
   patch: FilePatch;
@@ -144,8 +146,7 @@ function compress(
       label,
     );
     const text = lines.texts.join("\n");
-    // a labelled diff charges the blank line that joins it to the next file
-    return { patch, text, tokens: countTokens(text) + SEPARATOR_TOKENS, lines };
+    return { patch, text, tokens: countTokens(text), lines };
   });
 
   // selection favors the largest files, but emission keeps the caller's order so
@@ -154,35 +155,48 @@ function compress(
 
   const skippedFiles: string[] = [];
   const clippedPaths: string[] = [];
-  let remaining = maxTokens;
+  // the plain view keeps its per-file and per-line token estimates; the labelled view charges the
+  // characters it prints, separators between files included, and rounds the total once
+  const labelled = label !== undefined;
+  let remaining = labelled ? maxTokens * CHARS_PER_TOKEN : maxTokens;
+  let usedChars = 0;
+  let selected = 0;
 
   for (const f of bySize) {
-    if (f.tokens <= remaining) {
+    const separator = labelled && selected > 0 ? SEPARATOR_CHARS : 0;
+    const wholeCost = labelled ? separator + f.text.length : f.tokens;
+    if (wholeCost <= remaining) {
       f.shown = Infinity;
-      remaining -= f.tokens;
+      remaining -= wholeCost;
+      usedChars += wholeCost;
+      selected++;
     } else if (remaining > 0) {
       // try to include partial hunks; the plain view splits the printed text exactly as it always
       // has, so a path containing a newline is clipped line by line as before
       const pieces = f.lines ? f.lines.texts : f.text.split("\n");
       const costs: number[] = [];
-      let usedTokens = f.lines ? SEPARATOR_TOKENS : 0;
+      let used = separator;
 
       for (const piece of pieces) {
-        const lineTokens = countTokens(piece + "\n");
-        if (usedTokens + lineTokens > remaining) break;
-        costs.push(lineTokens);
-        usedTokens += lineTokens;
+        const cost = labelled
+          ? piece.length + (costs.length > 0 ? 1 : 0)
+          : countTokens(piece + "\n");
+        if (used + cost > remaining) break;
+        costs.push(cost);
+        used += cost;
       }
       // a labelled marker is printed only together with a line of its hunk
       if (f.lines) {
         while (costs.length > 0 && f.lines.kinds[costs.length - 1] === "marker") {
-          usedTokens -= costs.pop() ?? 0;
+          used -= costs.pop() ?? 0;
         }
       }
 
       if (costs.length > 1) {
         f.shown = costs.length;
-        remaining -= usedTokens;
+        remaining -= used;
+        usedChars += used;
+        selected++;
         clippedPaths.push(f.patch.path);
       } else {
         skippedFiles.push(f.patch.path);
@@ -219,7 +233,7 @@ function compress(
     compressed: included.join("\n\n"),
     skippedFiles,
     clippedPaths,
-    usedTokens: maxTokens - remaining,
+    usedTokens: labelled ? Math.ceil(usedChars / CHARS_PER_TOKEN) : maxTokens - remaining,
     emittedHunks,
   };
 }

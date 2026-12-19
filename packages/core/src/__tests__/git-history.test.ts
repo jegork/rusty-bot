@@ -301,6 +301,37 @@ describe("GitHistory parse retention", () => {
     expect(logRuns()).toBe(1);
   });
 
+  it("answers a repeated unfiltered lookup from its rendered answer without running git again", async () => {
+    const repo = await wideRepo(5);
+    const sharp = (await GitHistory.resolve(repo, "main"))!;
+    const history = new GitHistory(sharp.repoPath, sharp.targetBranch, sharp.ref, {
+      retainedPathChars: 1,
+    });
+    vi.mocked(execFile).mockClear();
+
+    const first = await history.log({ query: "wide-token" });
+    const second = await history.log({ query: "wide-token" });
+
+    expect(second).toBe(first);
+    expect(logRuns()).toBe(1);
+  });
+
+  it("charges a kept parse for git's whole output, not just the names it shows", async () => {
+    const repo = await wideRepo(5);
+    const sharp = (await GitHistory.resolve(repo, "main"))!;
+    // room for the five names and the subject, but not the hashes, dates and statuses around them
+    const names = 5 * "d/a-fairly-long-file-name-number-0.txt".length + "wide".length;
+    const history = new GitHistory(sharp.repoPath, sharp.targetBranch, sharp.ref, {
+      retainedPathChars: names + 10,
+    });
+    vi.mocked(execFile).mockClear();
+
+    await history.log({ query: "wide-token" }, () => false);
+    await history.log({ query: "wide-token" }, () => false);
+
+    expect(logRuns()).toBe(2);
+  });
+
   it("lets go of a completed parse over the retention budget, still sharing it in flight", async () => {
     const repo = await wideRepo(200);
     const sharp = (await GitHistory.resolve(repo, "main"))!;

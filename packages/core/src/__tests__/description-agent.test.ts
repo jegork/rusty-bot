@@ -74,7 +74,13 @@ const META: PRMetadata = {
 
 const DESCRIPTION_JSON = JSON.stringify({
   summary: "Reworks the loader.",
-  fileChanges: [],
+  beforeAfter: null,
+  impacts: [],
+  safety: null,
+  risks: [],
+  cleared: [],
+  verification: [],
+  diagram: null,
   breakingChanges: [],
   migrationNotes: null,
 });
@@ -1746,5 +1752,128 @@ describe("commit subjects through the generator", () => {
     expect(prompt).toContain("Commits after the local target branch");
     expect(prompt).toContain("not as a verified list");
     expect(result.coverage.commitSubjects).toBe(1);
+  });
+});
+
+describe("description evidence ids", () => {
+  const standard = [patch("src/loader.ts", 30), patch("src/other.ts", 40)];
+  const ticket: TicketInfo = {
+    id: "PROJ-7",
+    source: "jira",
+    title: "Load lazily",
+    description: "",
+    labels: [],
+  };
+
+  function answer(over: Record<string, unknown>) {
+    return JSON.stringify({
+      summary: "Reworks the loader.",
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      breakingChanges: [],
+      migrationNotes: null,
+      diagram: null,
+      ...over,
+    });
+  }
+
+  it("labels hunks, tickets and lookups and keeps only claims that cite them", async () => {
+    const { cache } = memoryCache({ "src/caller.ts": "CALLER_BODY" });
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([{ name: "getFileContext", input: { path: "src/caller.ts" } }])
+        : textResult(
+            answer({
+              impacts: [
+                { area: "Caller", effect: "loads lazily", evidence: ["R1"] },
+                { area: "Invented", effect: "nothing backs this", evidence: ["H99"] },
+                { area: "Ticketed", effect: "only asked for", evidence: ["T1"] },
+              ],
+              safety: {
+                condition: "Callers await load.",
+                evidence: ["T1"],
+                confidence: "observed",
+              },
+              risks: [
+                {
+                  scenario: "Cold start",
+                  consequence: "slower first call",
+                  check: "time it",
+                  evidence: ["H1"],
+                },
+              ],
+            }),
+          ),
+    );
+
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      tickets: [ticket],
+      investigation: viewOver(factoriesOver(cache)),
+    });
+
+    const first = userMessageText(calls[0]);
+    expect(first).toContain("__new hunk__ [H1]");
+    expect(first).toContain("__new hunk__ [H2]");
+    expect(first).toContain("[T1] PROJ-7: Load lazily");
+    expect(promptText(calls[1])).toContain("[R1]\\n<untrusted-tool-output>");
+
+    expect(result.markdown).toContain(
+      "- **Caller:** loads lazily (lookup `getFileContext src/caller.ts`)",
+    );
+    expect(result.markdown).not.toContain("Invented");
+    expect(result.markdown).not.toContain("Ticketed");
+    expect(result.markdown).toContain("Callers await load. _Unproven");
+    expect(result.markdown).toContain("Check: time it (`src/loader.ts:1-30`)");
+    expect(logMock.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        evidenceIds: 4,
+        dropped: expect.objectContaining({ impacts: 2, safetyDowngraded: true }),
+      }),
+      "drafted description",
+    );
+  });
+
+  it("gives a failed lookup no id", async () => {
+    const { cache } = memoryCache(
+      {},
+      {
+        getFileContent: async () => {
+          throw new Error("boom");
+        },
+      },
+    );
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([{ name: "getFileContext", input: { path: "src/a.ts" } }])
+        : textResult(answer({ impacts: [{ area: "A", effect: "e", evidence: ["R1"] }] })),
+    );
+    const result = await generatePRDescription(standard, META, "", {
+      maxSteps: 4,
+      investigation: viewOver(factoriesOver(cache)),
+    });
+    const toolResults = JSON.stringify(calls[1].prompt.filter((m) => m.role === "tool"));
+    expect(toolResults).toContain("the lookup failed");
+    expect(toolResults).not.toContain("[R1]");
+    expect(result.markdown).not.toContain("## Blast radius");
+  });
+
+  it("treats the prior generated description as context, not evidence", async () => {
+    const prior =
+      "<!-- rusty-bot-description -->\n\nOld claim.\n\n## Blast radius\n\n- **Old area:** old effect (`src/x.ts:1`)";
+    const { calls } = scriptedModel(async () =>
+      textResult(
+        answer({ impacts: [{ area: "Old area", effect: "old effect", evidence: ["H5"] }] }),
+      ),
+    );
+    const result = await generatePRDescription([patch("src/a.ts", 2)], META, prior, {
+      incremental: true,
+    });
+    expect(userMessageText(calls[0])).toContain("Its claims are context, not evidence");
+    expect(result.markdown).not.toContain("Old area");
   });
 });

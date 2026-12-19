@@ -22,11 +22,13 @@ import {
   readPrCommitSubjects,
   selectDescriptionTools,
   untilAborted,
+  DescriptionEvidenceMap,
   type DescriptionCommitRange,
   type DescriptionToolFactories,
   type DescriptionToolStats,
 } from "./investigate.js";
 import { MAX_DESCRIPTION_STEPS } from "./budget.js";
+import { renderBriefingBlocks, validateBriefing, type EvidenceLookup } from "./briefing.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 import type { CodeGraphIndex } from "../repo/codegraph.js";
 
@@ -96,6 +98,10 @@ export interface FormatDescriptionOptions {
    * with the same content rendered twice (and the wrap itself accumulating
    * one extra nesting level on every incremental re-review). */
   incremental?: boolean;
+  /** this run's evidence ids, so claims can point at their sources; risks without one are left out */
+  evidence?: EvidenceLookup;
+  /** what the writer did not see in full, for the coverage caveat */
+  coverage?: DescriptionCoverage;
 }
 
 export function formatDescription(
@@ -103,41 +109,11 @@ export function formatDescription(
   originalDescription?: string,
   options?: FormatDescriptionOptions,
 ): string {
-  const lines: string[] = [DESCRIPTION_MARKER, ""];
-
-  lines.push("## Summary");
-  lines.push("");
-  lines.push(output.summary);
-  lines.push("");
-
-  if (output.fileChanges.length > 0) {
-    lines.push("## Changes");
-    lines.push("");
-    lines.push("| File | Description |");
-    lines.push("|------|-------------|");
-    for (const change of output.fileChanges) {
-      const path = change.path.replace(/\|/g, "\\|");
-      const desc = change.description.replace(/\|/g, "\\|").replace(/\n+/g, " ");
-      lines.push(`| \`${path}\` | ${desc} |`);
-    }
-    lines.push("");
-  }
-
-  if (output.breakingChanges.length > 0) {
-    lines.push("## Breaking Changes");
-    lines.push("");
-    for (const change of output.breakingChanges) {
-      lines.push(`- ${change}`);
-    }
-    lines.push("");
-  }
-
-  if (output.migrationNotes) {
-    lines.push("## Migration Notes");
-    lines.push("");
-    lines.push(output.migrationNotes);
-    lines.push("");
-  }
+  const blocks = renderBriefingBlocks(output, {
+    ...(options?.evidence && { evidence: options.evidence }),
+    ...(options?.coverage && { coverage: options.coverage }),
+  });
+  const parts: string[] = [DESCRIPTION_MARKER, ...blocks.map((b) => b.markdown)];
 
   // augment mode skips the wrap entirely: the model's output already merged the
   // prior description's content, so re-attaching it would duplicate everything
@@ -146,16 +122,14 @@ export function formatDescription(
   const stripped =
     !skipOriginalWrap && originalDescription ? stripBotMarker(originalDescription) : "";
   if (stripped.length > 0) {
-    lines.push("<details>");
-    lines.push("<summary>Original description</summary>");
-    lines.push("");
-    lines.push(stripped);
-    lines.push("");
-    lines.push("</details>");
-    lines.push("");
+    parts.push(
+      ["<details>", "<summary>Original description</summary>", "", stripped, "", "</details>"].join(
+        "\n",
+      ),
+    );
   }
 
-  return lines.join("\n");
+  return parts.join("\n\n") + "\n";
 }
 
 export interface GeneratePRDescriptionOptions {
@@ -189,6 +163,8 @@ export interface DescriptionInvestigationView {
 }
 
 interface DescriptionEvidence {
+  /** ids for every hunk shown below, filled in further as tickets and lookups are added */
+  map: DescriptionEvidenceMap;
   diff: string;
   testDiff: string;
   inventory: InventoryEntry[];
@@ -234,9 +210,11 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
           ? "test"
           : "full",
   }));
+  const map = new DescriptionEvidenceMap();
   return {
-    diff: main.compressed,
-    testDiff: testSection.compressed,
+    map,
+    diff: map.labelHunks(main.compressed, others, "hunk"),
+    testDiff: map.labelHunks(testSection.compressed, tests, "test-hunk"),
     inventory,
     fullyShown: inventory.filter((e) => e.shown === "full" || e.shown === "test").length,
     clipped: clipped.size,
@@ -291,6 +269,7 @@ export async function generatePRDescription(
   const investigation = options?.investigation;
   const range = investigation?.commitRange;
   const tickets = formatTickets(options?.tickets ?? []);
+  for (const t of (options?.tickets ?? []).slice(0, tickets.included)) evidence.map.addTicket(t.id);
   const hasPrior = (existingDescription?.trim() ?? "").length > 0;
   const filtered = Math.max(0, options?.filteredOut ?? 0);
 
@@ -386,7 +365,7 @@ export async function generatePRDescription(
     if (toolNames.length === 0) {
       response = await generateStructured(single);
     } else {
-      const limited = limitDescriptionTools(candidates);
+      const limited = limitDescriptionTools(candidates, evidence.map);
       stats = limited.stats;
       const prepareStep = ({ stepNumber, steps }: { stepNumber: number; steps: unknown[] }) => {
         // the sdk answers a call it could not run with its own error text, input included,
@@ -439,9 +418,14 @@ export async function generatePRDescription(
     throw err;
   }
 
-  log.info(summary(), "drafted description");
+  const { briefing, drops } = validateBriefing(parsed, evidence.map);
+  log.info({ ...summary(), evidenceIds: evidence.map.size, dropped: drops }, "drafted description");
   return {
-    markdown: formatDescription(parsed, existingDescription, { incremental }),
+    markdown: formatDescription(briefing, existingDescription, {
+      incremental,
+      evidence: evidence.map,
+      coverage: finalCoverage,
+    }),
     modelUsed: modelName,
     tokenCount,
     coverage: finalCoverage,

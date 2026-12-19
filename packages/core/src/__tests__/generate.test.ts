@@ -602,7 +602,13 @@ describe("request budget gating in baseCall", () => {
           return fakeResult({
             output: {
               summary: "Adds x.",
-              fileChanges: [],
+              beforeAfter: null,
+              impacts: [],
+              safety: null,
+              risks: [],
+              cleared: [],
+              verification: [],
+              diagram: null,
               breakingChanges: [],
               migrationNotes: null,
             },
@@ -693,7 +699,18 @@ describe("generatePRDescription tool loop call shape", () => {
     };
   }
 
-  const answer = { summary: "s", fileChanges: [], breakingChanges: [], migrationNotes: null };
+  const answer = {
+    summary: "s",
+    beforeAfter: null,
+    impacts: [],
+    safety: null,
+    risks: [],
+    cleared: [],
+    verification: [],
+    diagram: null,
+    breakingChanges: [],
+    migrationNotes: null,
+  };
 
   it.each([
     ["native", "openai/gpt-x", true],

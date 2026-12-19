@@ -22,6 +22,7 @@ import { createIgnoreMatcher } from "../diff/filter.js";
 import { runGit } from "../repo/checkout.js";
 import type { RepoCheckout } from "../repo/checkout.js";
 import type { GitHistory } from "../repo/history.js";
+import type { FilePatch } from "../types.js";
 
 export const MAX_DESCRIPTION_TOOL_CALLS = 12;
 export const MAX_CONCURRENT_DESCRIPTION_TOOLS = 3;
@@ -284,7 +285,10 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefine
  * wrappers, notices, failures and refusals included, adds up to at most the shared limit.
  * a call that gets a slot only after the room is gone or its run was aborted does not run.
  */
-export function limitDescriptionTools(tools: Record<string, Tool>): {
+export function limitDescriptionTools(
+  tools: Record<string, Tool>,
+  evidence?: DescriptionEvidenceMap,
+): {
   tools: ToolSet;
   stats: DescriptionToolStats;
 } {
@@ -308,12 +312,20 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
     return text;
   };
   // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
-  const emitWrapped = (body: string): string => {
-    const whole = wrapUntrusted("tool-output", body);
-    if (whole.length <= room()) return emit(whole);
-    const keep = room() - WRAP_OVERHEAD - OUTPUT_CUT.length;
-    if (keep <= 0) return "";
-    return emit(wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
+  // a result that reaches the model is labelled with the evidence id it can cite
+  const emitWrapped = (name: string, input: unknown, body: string): string => {
+    const label = evidence ? `[${evidence.nextLookupId()}]\n` : "";
+    const whole = label + wrapUntrusted("tool-output", body);
+    let text: string;
+    if (whole.length <= room()) {
+      text = emit(whole);
+    } else {
+      const keep = room() - label.length - WRAP_OVERHEAD - OUTPUT_CUT.length;
+      if (keep <= 0) return "";
+      text = emit(label + wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
+    }
+    if (text !== "") evidence?.addLookup(name, input);
+    return text;
   };
 
   const release = () => {
@@ -391,7 +403,7 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
             stats.failed++;
             return emit(LOOKUP_FAILED);
           }
-          return emitWrapped(JSON.stringify(output ?? null));
+          return emitWrapped(name, input, JSON.stringify(output ?? null));
         } finally {
           release();
         }
@@ -432,4 +444,114 @@ export function isUnsupportedToolError(err: unknown): boolean {
   const ollama = ollamaRejection(cause);
   if (ollama) return ollama.status === 400 && UNSUPPORTED_TOOLS_TEXT.test(ollama.text);
   return false;
+}
+
+export type EvidenceKind = "hunk" | "test-hunk" | "ticket" | "lookup";
+
+export interface EvidenceSource {
+  kind: EvidenceKind;
+  /** where a reviewer can look: a path and line range, a ticket id, or a lookup target */
+  pointer: string;
+}
+
+const HUNK_MARKER = /^__(?:new|old) hunk__$/;
+const SAFE_LOOKUP_TARGET = /^[\w./-]{1,120}$/;
+
+// mirrors the diff compressor: a hunk prints a new-side block unless every line is a removal or
+// no-newline note, and an old-side block when it removes anything
+function hunkMarkerCount(content: string): number {
+  const lines = content.split("\n");
+  const hasNew = lines.some((l) => !l.startsWith("-") && !l.startsWith("\\"));
+  const hasOld = lines.some((l) => l.startsWith("-"));
+  return (hasNew ? 1 : 0) + (hasOld ? 1 : 0);
+}
+
+function hunkPointer(path: string, hunk: FilePatch["hunks"][number]): string {
+  if (hunk.newLines > 0) {
+    const end = hunk.newStart + hunk.newLines - 1;
+    return end > hunk.newStart ? `${path}:${hunk.newStart}-${end}` : `${path}:${hunk.newStart}`;
+  }
+  return `${path}:${hunk.oldStart} (removed)`;
+}
+
+function lookupTarget(input: unknown): string | undefined {
+  if (typeof input !== "object" || input === null) return undefined;
+  const { path, name } = input as { path?: unknown; name?: unknown };
+  const target = typeof path === "string" ? path : typeof name === "string" ? name : undefined;
+  return target !== undefined && SAFE_LOOKUP_TARGET.test(target) ? target : undefined;
+}
+
+/**
+ * the ids a writer may cite, each naming something this run actually put in front of it: a diff
+ * hunk that made it into the prompt, a linked ticket that fit, or a lookup result it was handed.
+ * claims are checked against this map after the answer is parsed, so an id the model invents,
+ * or one carried over from an earlier description, supports nothing.
+ */
+export class DescriptionEvidenceMap {
+  private readonly sources = new Map<string, EvidenceSource>();
+  private hunks = 0;
+  private tickets = 0;
+  private lookups = 0;
+
+  get(id: string): EvidenceSource | undefined {
+    return this.sources.get(id);
+  }
+
+  get size(): number {
+    return this.sources.size;
+  }
+
+  /**
+   * tags the first marker of every hunk the compressed diff still shows with a new id; a file cut
+   * short keeps ids only for the hunks that begin before the cut
+   */
+  labelHunks(compressed: string, patches: FilePatch[], kind: "hunk" | "test-hunk"): string {
+    if (compressed === "") return compressed;
+    const byPath = new Map(patches.map((p) => [p.path, p]));
+    let patch: FilePatch | undefined;
+    let next = 0;
+    let left = 0;
+    return compressed
+      .split("\n")
+      .map((line) => {
+        if (line.startsWith("## ")) {
+          patch = byPath.get(line.slice(3));
+          next = 0;
+          left = 0;
+          return line;
+        }
+        if (!patch || !HUNK_MARKER.test(line)) return line;
+        if (left > 0) {
+          left--;
+          return line;
+        }
+        while (next < patch.hunks.length && hunkMarkerCount(patch.hunks[next].content) === 0)
+          next++;
+        if (next >= patch.hunks.length) return line;
+        const hunk = patch.hunks[next++];
+        left = hunkMarkerCount(hunk.content) - 1;
+        const id = `H${++this.hunks}`;
+        this.sources.set(id, { kind, pointer: hunkPointer(patch.path, hunk) });
+        return `${line} [${id}]`;
+      })
+      .join("\n");
+  }
+
+  addTicket(ticketId: string): string {
+    const id = `T${++this.tickets}`;
+    this.sources.set(id, { kind: "ticket", pointer: ticketId });
+    return id;
+  }
+
+  /** the id the next lookup will get; nothing is recorded until addLookup */
+  nextLookupId(): string {
+    return `R${this.lookups + 1}`;
+  }
+
+  addLookup(tool: string, input: unknown): string {
+    const id = `R${++this.lookups}`;
+    const target = lookupTarget(input);
+    this.sources.set(id, { kind: "lookup", pointer: target ? `${tool} ${target}` : tool });
+    return id;
+  }
 }

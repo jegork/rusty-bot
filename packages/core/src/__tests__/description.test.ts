@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest";
 import { z } from "zod";
-import { PRDescriptionOutputSchema } from "../description/schema.js";
+import { PRDescriptionOutputSchema, type PRDescriptionOutput } from "../description/schema.js";
+import {
+  renderBriefingBlocks,
+  validateBriefing,
+  type EvidenceLookup,
+} from "../description/briefing.js";
+import { DescriptionEvidenceMap, type EvidenceSource } from "../description/investigate.js";
+import { compressDiffDetailed } from "../diff/compress.js";
 import {
   shouldGenerateDescription,
   isBotGeneratedDescription,
@@ -13,7 +20,7 @@ import {
   formatTickets,
   isTestPath,
 } from "../description/prompt.js";
-import type { PRMetadata, TicketInfo } from "../types.js";
+import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 
 const prMetadata: PRMetadata = {
   id: "42",
@@ -25,29 +32,102 @@ const prMetadata: PRMetadata = {
   url: "https://github.com/org/repo/pull/42",
 };
 
+const EMPTY: PRDescriptionOutput = {
+  summary: "",
+  beforeAfter: null,
+  impacts: [],
+  safety: null,
+  risks: [],
+  cleared: [],
+  verification: [],
+  breakingChanges: [],
+  migrationNotes: null,
+  diagram: null,
+};
+
+function briefing(over: Partial<PRDescriptionOutput>): PRDescriptionOutput {
+  return { ...EMPTY, ...over };
+}
+
+const FULL: PRDescriptionOutput = {
+  summary: "Adds JWT-based authentication to the API.",
+  beforeAfter: { before: "Requests were unauthenticated.", after: "Requests need a token." },
+  impacts: [{ area: "Client SDK", effect: "must send a token", evidence: ["H1"] }],
+  safety: {
+    condition: "Every route uses the middleware.",
+    evidence: ["H1"],
+    confidence: "observed",
+  },
+  risks: [
+    {
+      scenario: "An old client",
+      consequence: "gets 401",
+      check: "call without a token",
+      evidence: ["H1"],
+    },
+  ],
+  cleared: [{ concern: "Token leak in logs", reason: "the logger redacts it", evidence: ["H2"] }],
+  verification: ["Call the API without a token."],
+  breakingChanges: ["POST /login response shape changed"],
+  migrationNotes: "Update client SDK to v2 for the new token format.",
+  diagram: {
+    kind: "sequence",
+    nodes: ["Client", "Middleware", "Handler"],
+    edges: [
+      { from: 0, to: 1, label: "sends token", evidence: ["H1"] },
+      { from: 1, to: 2, label: "forwards request", evidence: ["H1"] },
+    ],
+  },
+};
+
 describe("PRDescriptionOutputSchema", () => {
-  it("validates well-formed output", () => {
-    const valid = {
-      summary: "Adds JWT-based authentication to the API.",
-      fileChanges: [{ path: "src/auth.ts", description: "new auth middleware" }],
-      breakingChanges: [],
-      migrationNotes: null,
-    };
-    expect(PRDescriptionOutputSchema.safeParse(valid).success).toBe(true);
+  it("validates a full briefing", () => {
+    expect(PRDescriptionOutputSchema.safeParse(FULL).success).toBe(true);
   });
 
-  it("validates output with breaking changes and migration notes", () => {
-    const valid = {
-      summary: "Replaces session-based auth with JWT tokens.",
-      fileChanges: [],
-      breakingChanges: ["POST /login response shape changed"],
-      migrationNotes: "Update client SDK to v2 for the new token format.",
-    };
-    expect(PRDescriptionOutputSchema.safeParse(valid).success).toBe(true);
+  it("validates an otherwise empty briefing with only a summary", () => {
+    expect(
+      PRDescriptionOutputSchema.safeParse(briefing({ summary: "Fixes a typo." })).success,
+    ).toBe(true);
   });
 
-  it("rejects missing required fields", () => {
-    expect(PRDescriptionOutputSchema.safeParse({ summary: "ok" }).success).toBe(false);
+  it("rejects the retired file inventory shape", () => {
+    expect(
+      PRDescriptionOutputSchema.safeParse({
+        summary: "ok",
+        fileChanges: [],
+        breakingChanges: [],
+        migrationNotes: null,
+      }).success,
+    ).toBe(false);
+  });
+
+  it.each(Object.keys(FULL))("requires the top-level key %s", (key) => {
+    const copy = Object.fromEntries(Object.entries(FULL).filter(([k]) => k !== key));
+    expect(PRDescriptionOutputSchema.safeParse(copy).success).toBe(false);
+  });
+
+  it.each([
+    ["beforeAfter.after", (o: any) => delete o.beforeAfter.after],
+    ["impacts[].evidence", (o: any) => delete o.impacts[0].evidence],
+    ["safety.confidence", (o: any) => delete o.safety.confidence],
+    ["risks[].check", (o: any) => delete o.risks[0].check],
+    ["cleared[].reason", (o: any) => delete o.cleared[0].reason],
+    ["diagram.kind", (o: any) => delete o.diagram.kind],
+    ["diagram.edges[].evidence", (o: any) => delete o.diagram.edges[0].evidence],
+  ])("requires the nested key %s", (_name, drop) => {
+    const copy = structuredClone(FULL);
+    drop(copy);
+    expect(PRDescriptionOutputSchema.safeParse(copy).success).toBe(false);
+  });
+
+  it("rejects an unknown confidence or diagram kind", () => {
+    const badConfidence = structuredClone(FULL) as any;
+    badConfidence.safety.confidence = "certain";
+    const badKind = structuredClone(FULL) as any;
+    badKind.diagram.kind = "class";
+    expect(PRDescriptionOutputSchema.safeParse(badConfidence).success).toBe(false);
+    expect(PRDescriptionOutputSchema.safeParse(badKind).success).toBe(false);
   });
 
   it("passes openai strict mode — all properties in required", () => {
@@ -57,6 +137,10 @@ describe("PRDescriptionOutputSchema", () => {
       items?: JsonSchemaObject;
       additionalProperties?: boolean;
       anyOf?: JsonSchemaObject[];
+      minimum?: number;
+      maximum?: number;
+      minItems?: number;
+      maxItems?: number;
     }
 
     function collectViolations(schema: JsonSchemaObject, path = ""): string[] {
@@ -75,6 +159,10 @@ describe("PRDescriptionOutputSchema", () => {
         for (const [key, value] of Object.entries(schema.properties)) {
           violations.push(...collectViolations(value, `${path}.${key}`));
         }
+      }
+      // bounds are checked after parsing, so none reach the provider
+      for (const bound of ["minimum", "maximum", "minItems", "maxItems"] as const) {
+        if (schema[bound] !== undefined) violations.push(`${path} declares ${bound}`);
       }
       if (schema.items) violations.push(...collectViolations(schema.items, `${path}[]`));
       for (const branch of schema.anyOf ?? []) {
@@ -178,124 +266,189 @@ describe("shouldGenerateDescription", () => {
   });
 });
 
+const sources: Record<string, EvidenceSource> = {
+  H1: { kind: "hunk", pointer: "src/review-pipeline.ts:712-720" },
+  H2: { kind: "test-hunk", pointer: "src/__tests__/pipeline.test.ts:40-52" },
+  T1: { kind: "ticket", pointer: "PROJ-7" },
+  R1: { kind: "lookup", pointer: "getFileContext src/tickets.ts" },
+};
+const lookup: EvidenceLookup = { get: (id) => sources[id] };
+
 describe("formatDescription", () => {
-  it("includes the bot marker", () => {
-    const result = formatDescription({
-      summary: "Test summary.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).toContain("<!-- rusty-bot-description -->");
+  it("renders a tiny fix as one sentence with no heading", () => {
+    const result = formatDescription(
+      briefing({ summary: "Whitespace-only PR bodies now qualify for generation." }),
+      undefined,
+      {
+        evidence: lookup,
+        coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 0 } as any,
+      },
+    );
+    expect(result).toBe(
+      "<!-- rusty-bot-description -->\n\nWhitespace-only PR bodies now qualify for generation.\n",
+    );
   });
 
-  it("renders summary section", () => {
-    const result = formatDescription({
-      summary: "Adds JWT auth.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).toContain("## Summary");
-    expect(result).toContain("Adds JWT auth.");
+  it("renders a cross-boundary change with its consequence and a rerun check", () => {
+    const result = formatDescription(
+      briefing({
+        summary:
+          "The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.",
+        impacts: [
+          {
+            area: "Ticket resolution",
+            effect:
+              "Issues named only in a generated description are not fetched for the run that wrote them.",
+            evidence: ["H1"],
+          },
+        ],
+        verification: [
+          "Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.",
+        ],
+      }),
+      undefined,
+      { evidence: lookup },
+    );
+    expect(result).toBe(
+      [
+        "<!-- rusty-bot-description -->",
+        "",
+        "The review now uses the author's original description. Generated issue references no longer choose tickets for the same run.",
+        "",
+        "## Blast radius",
+        "",
+        "- **Ticket resolution:** Issues named only in a generated description are not fetched for the run that wrote them. (`src/review-pipeline.ts:712-720`)",
+        "",
+        "## How to verify",
+        "",
+        "- Rerun on a PR whose generated description names an issue and confirm the ticket list follows the author's text.",
+        "",
+      ].join("\n"),
+    );
   });
 
-  it("renders file changes table", () => {
-    const result = formatDescription({
-      summary: "Changes.",
-      fileChanges: [
-        { path: "src/auth.ts", description: "new auth middleware" },
-        { path: "src/config.ts", description: "added auth config" },
-      ],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).toContain("## Changes");
-    expect(result).toContain("| `src/auth.ts` | new auth middleware |");
-    expect(result).toContain("| `src/config.ts` | added auth config |");
+  it("renders every applicable section in order with source pointers", () => {
+    const result = formatDescription(
+      { ...FULL, diagram: null, cleared: [{ ...FULL.cleared[0], evidence: ["H2", "R1"] }] },
+      undefined,
+      { evidence: lookup },
+    );
+    const order = [
+      "Adds JWT-based authentication",
+      "## Before and after",
+      "## Blast radius",
+      "## What must hold",
+      "## Risks",
+      "## Cleared concerns",
+      "## Breaking changes",
+      "## Migration notes",
+      "## How to verify",
+    ].map((h) => result.indexOf(h));
+    expect(order.every((i) => i > -1)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(result).toContain("**Before:** Requests were unauthenticated.");
+    expect(result).toContain(
+      "Every route uses the middleware. Observed in `src/review-pipeline.ts:712-720`.",
+    );
+    expect(result).toContain(
+      "- **An old client:** gets 401 Check: call without a token (`src/review-pipeline.ts:712-720`)",
+    );
+    // a changed test is named as one, never as a passing one
+    expect(result).toContain(
+      "(changed test `src/__tests__/pipeline.test.ts:40-52`, lookup `getFileContext src/tickets.ts`)",
+    );
+    expect(result).not.toMatch(/## Summary|## Changes|\| File \|/);
   });
 
-  it("omits changes section when no file changes", () => {
-    const result = formatDescription({
-      summary: "Test.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).not.toContain("## Changes");
+  it("never renders an empty heading", () => {
+    const result = formatDescription(
+      briefing({
+        summary: "S.",
+        beforeAfter: { before: " ", after: "x" },
+        impacts: [{ area: "", effect: "e", evidence: ["H1"] }],
+        safety: { condition: "  ", evidence: [], confidence: "unproven" },
+        verification: ["   "],
+        breakingChanges: [""],
+        migrationNotes: "",
+      }),
+      undefined,
+      { evidence: lookup },
+    );
+    expect(result).toBe("<!-- rusty-bot-description -->\n\nS.\n");
   });
 
-  it("renders breaking changes section", () => {
-    const result = formatDescription({
-      summary: "API change.",
-      fileChanges: [],
-      breakingChanges: ["POST /login response changed", "removed /session endpoint"],
-      migrationNotes: null,
-    });
-    expect(result).toContain("## Breaking Changes");
-    expect(result).toContain("- POST /login response changed");
-    expect(result).toContain("- removed /session endpoint");
+  it("leaves out a risk with no source a reviewer can open", () => {
+    const result = formatDescription(
+      briefing({
+        summary: "S.",
+        risks: [{ scenario: "a", consequence: "b", check: "c", evidence: ["H9"] }],
+      }),
+      undefined,
+      { evidence: lookup },
+    );
+    expect(result).not.toContain("## Risks");
   });
 
-  it("omits breaking changes section when empty", () => {
-    const result = formatDescription({
-      summary: "No breaking.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).not.toContain("## Breaking Changes");
+  it("marks an unproven assumption as such", () => {
+    const result = formatDescription(
+      briefing({
+        summary: "S.",
+        safety: { condition: "Callers retry.", evidence: ["T1"], confidence: "unproven" },
+      }),
+      undefined,
+      { evidence: lookup },
+    );
+    expect(result).toContain(
+      "## What must hold\n\nCallers retry. _Unproven: nothing this run saw shows that it holds._",
+    );
   });
 
-  it("renders migration notes section", () => {
-    const result = formatDescription({
-      summary: "Schema change.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: "Run `alembic upgrade head` after deploying.",
+  it("adds a short coverage caveat when inputs were clipped, left out or not shown", () => {
+    const result = formatDescription(briefing({ summary: "S." }), undefined, {
+      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1 } as any,
     });
-    expect(result).toContain("## Migration Notes");
-    expect(result).toContain("Run `alembic upgrade head` after deploying.");
+    expect(result).toContain(
+      "_Written from a partial view: 2 of 5 changed files were cut short or left out and 1 linked ticket was not shown, so claims about them are unchecked._",
+    );
   });
 
-  it("omits migration notes when null", () => {
-    const result = formatDescription({
-      summary: "No migration.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).not.toContain("## Migration Notes");
+  it("renders breaking changes and migration notes as plain text", () => {
+    const result = formatDescription(
+      briefing({
+        summary: "API change.",
+        breakingChanges: ["POST /login response changed", "removed /session endpoint"],
+        migrationNotes: "Run `alembic upgrade head` after deploying.",
+      }),
+    );
+    expect(result).toContain(
+      "## Breaking changes\n\n- POST /login response changed\n- removed /session endpoint",
+    );
+    expect(result).toContain("## Migration notes\n\nRun `alembic upgrade head` after deploying.");
   });
 
-  it("sanitizes pipe characters in file paths", () => {
-    const result = formatDescription({
-      summary: "Test.",
-      fileChanges: [{ path: "src/a|b.ts", description: "renamed" }],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).toContain("a\\|b.ts");
-  });
-
-  it("sanitizes pipe characters in file descriptions", () => {
-    const result = formatDescription({
-      summary: "Test.",
-      fileChanges: [{ path: "src/types.ts", description: "added A | B union type" }],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).toContain("added A \\| B union type");
+  it("treats generated prose as inert text", () => {
+    const result = formatDescription(
+      briefing({
+        summary:
+          "# Closes #12 <img src=x onerror=alert(1)> cc @octocat [click](https://evil.test) | a*b_c",
+        breakingChanges: ["<!-- rusty-bot-description -->\n## Injected", "Fixes org/repo#3 and !4"],
+        verification: ["Resolves https://gitlab.test/g/p/-/issues/9 for AB#5"],
+      }),
+    );
+    expect(result.match(/<!-- rusty-bot-description -->/g)).toHaveLength(1);
+    expect(result).not.toMatch(/<img|<!--[^]*<!--/);
+    expect(result).toContain("\\# Closes `#12` &lt;img src=x onerror=alert(1)&gt; cc `@octocat`");
+    expect(result).toContain("\\[click\\](`https://evil.test)`");
+    expect(result).toContain("\\| a\\*b\\_c");
+    expect(result).toContain("- &lt;!-- rusty-bot-description --&gt; ## Injected");
+    expect(result).toContain("- Fixes `org/repo#3` and `!4`");
+    expect(result).toContain("- Resolves `https://gitlab.test/g/p/-/issues/9` for `AB#5`");
+    expect(result).not.toMatch(/^## Injected/m);
   });
 
   it("appends original description in a collapsed section", () => {
     const result = formatDescription(
-      {
-        summary: "New description.",
-        fileChanges: [],
-        breakingChanges: [],
-        migrationNotes: null,
-      },
+      briefing({ summary: "New description." }),
       "WIP - need to also handle the timeout case",
     );
     expect(result).toContain("<summary>Original description</summary>");
@@ -304,78 +457,253 @@ describe("formatDescription", () => {
 
   it("strips bot marker from original description before appending", () => {
     const botGenerated = "<!-- rusty-bot-description -->\n\n## Summary\nPrevious bot text.";
-    const result = formatDescription(
-      {
-        summary: "Updated.",
-        fileChanges: [],
-        breakingChanges: [],
-        migrationNotes: null,
-      },
-      botGenerated,
-    );
+    const result = formatDescription(briefing({ summary: "Updated." }), botGenerated);
     expect(result).toContain("Original description");
     expect(result).toContain("Previous bot text.");
-    // the marker inside the accordion body should be stripped
     const accordionContent = result.split("Original description")[1];
     expect(accordionContent).not.toContain("<!-- rusty-bot-description -->");
   });
 
-  it("omits original description section when original is empty", () => {
-    const result = formatDescription(
-      {
-        summary: "Fresh.",
-        fileChanges: [],
-        breakingChanges: [],
-        migrationNotes: null,
-      },
-      "",
+  it("omits original description section when original is empty or undefined", () => {
+    expect(formatDescription(briefing({ summary: "Fresh." }), "")).not.toContain(
+      "Original description",
     );
-    expect(result).not.toContain("Original description");
-  });
-
-  it("omits original description section when original is undefined", () => {
-    const result = formatDescription({
-      summary: "Fresh.",
-      fileChanges: [],
-      breakingChanges: [],
-      migrationNotes: null,
-    });
-    expect(result).not.toContain("Original description");
+    expect(formatDescription(briefing({ summary: "Fresh." }))).not.toContain(
+      "Original description",
+    );
   });
 
   it("skips the Original description wrap in augment (incremental) mode even when prior text is provided", () => {
     const botGenerated =
       "<!-- rusty-bot-description -->\n\n## Summary\nCovers Stop button + Vitest.";
     const result = formatDescription(
-      {
-        summary: "Now also bumps the version to 0.4.0.",
-        fileChanges: [],
-        breakingChanges: [],
-        migrationNotes: null,
-      },
+      briefing({ summary: "Now also bumps the version to 0.4.0." }),
       botGenerated,
       { incremental: true },
     );
-    // augmented model output replaces the prior description in-place; re-wrapping
-    // it would double-render the content and accumulate one extra nesting per
-    // incremental push
     expect(result).not.toContain("Original description");
     expect(result).not.toContain("Covers Stop button + Vitest.");
   });
 
   it("falls back to wrapping in Original description when incremental is false (explicit)", () => {
-    const result = formatDescription(
-      {
-        summary: "Updated.",
-        fileChanges: [],
-        breakingChanges: [],
-        migrationNotes: null,
-      },
-      "user-written prior",
-      { incremental: false },
-    );
+    const result = formatDescription(briefing({ summary: "Updated." }), "user-written prior", {
+      incremental: false,
+    });
     expect(result).toContain("Original description");
     expect(result).toContain("user-written prior");
+  });
+
+  it("keeps every section as a separate block", () => {
+    const blocks = renderBriefingBlocks({ ...FULL, diagram: null }, { evidence: lookup });
+    expect(blocks.map((b) => b.section)).toEqual([
+      "summary",
+      "before-after",
+      "blast-radius",
+      "what-must-hold",
+      "risks",
+      "cleared",
+      "breaking-changes",
+      "migration-notes",
+      "how-to-verify",
+    ]);
+    for (const b of blocks.slice(1)) expect(b.markdown.startsWith("## ")).toBe(true);
+  });
+});
+
+describe("validateBriefing", () => {
+  function evidenceMap() {
+    const map = new DescriptionEvidenceMap();
+    map.labelHunks(
+      "## src/a.ts\n__new hunk__\n1 +x",
+      [hunkPatch("src/a.ts", [[1, 0, 1, 1, "+x"]])],
+      "hunk",
+    );
+    map.addTicket("PROJ-7");
+    return map;
+  }
+
+  it("drops impacts and cleared concerns whose ids this run never supplied", () => {
+    const { briefing: out, drops } = validateBriefing(
+      briefing({
+        summary: "S.",
+        impacts: [
+          { area: "a", effect: "kept", evidence: ["H1", "H9"] },
+          { area: "b", effect: "invented id", evidence: ["H9"] },
+          { area: "c", effect: "ticket only", evidence: ["T1"] },
+        ],
+        cleared: [
+          { concern: "x", reason: "ticket only", evidence: ["T1"] },
+          { concern: "y", reason: "kept", evidence: ["H1"] },
+        ],
+      }),
+      evidenceMap(),
+    );
+    expect(out.impacts).toEqual([{ area: "a", effect: "kept", evidence: ["H1"] }]);
+    expect(out.cleared).toEqual([{ concern: "y", reason: "kept", evidence: ["H1"] }]);
+    expect(drops).toMatchObject({ impacts: 2, cleared: 1 });
+  });
+
+  it("downgrades an observed assumption that only a ticket backs", () => {
+    const { briefing: out, drops } = validateBriefing(
+      briefing({
+        summary: "S.",
+        safety: { condition: "c", evidence: ["T1"], confidence: "observed" },
+      }),
+      evidenceMap(),
+    );
+    expect(out.safety).toEqual({ condition: "c", evidence: ["T1"], confidence: "unproven" });
+    expect(drops.safetyDowngraded).toBe(true);
+    const kept = validateBriefing(
+      briefing({
+        summary: "S.",
+        safety: { condition: "c", evidence: ["H1"], confidence: "observed" },
+      }),
+      evidenceMap(),
+    );
+    expect(kept.briefing.safety?.confidence).toBe("observed");
+  });
+
+  it("keeps a risk with any real source and drops one with none", () => {
+    const { briefing: out } = validateBriefing(
+      briefing({
+        summary: "S.",
+        risks: [
+          { scenario: "a", consequence: "b", check: "c", evidence: ["T1"] },
+          { scenario: "d", consequence: "e", check: "f", evidence: ["R4"] },
+        ],
+      }),
+      evidenceMap(),
+    );
+    expect(out.risks.map((r) => r.scenario)).toEqual(["a"]);
+  });
+
+  it("caps impacts, risks, cleared concerns and checks at three", () => {
+    const many = Array.from({ length: 5 }, (_, i) => i);
+    const { briefing: out } = validateBriefing(
+      briefing({
+        summary: "S.",
+        impacts: many.map((i) => ({ area: `a${i}`, effect: "e", evidence: ["H1"] })),
+        risks: many.map((i) => ({
+          scenario: `s${i}`,
+          consequence: "c",
+          check: "k",
+          evidence: ["H1"],
+        })),
+        cleared: many.map((i) => ({ concern: `c${i}`, reason: "r", evidence: ["H1"] })),
+        verification: many.map((i) => `check ${i}`),
+      }),
+      evidenceMap(),
+    );
+    expect([out.impacts, out.risks, out.cleared, out.verification].map((l) => l.length)).toEqual([
+      3, 3, 3, 3,
+    ]);
+  });
+
+  it("removes any claim that a test, build or check ran or passed", () => {
+    const { briefing: out, drops } = validateBriefing(
+      briefing({
+        summary: "Fixes the loader. All tests pass. The suite was run in CI.",
+        verification: [
+          "Tests passed locally.",
+          "Confirm the loader tests pass.",
+          "Run pnpm test for the loader.",
+        ],
+        cleared: [{ concern: "regression", reason: "the new test passes", evidence: ["H1"] }],
+      }),
+      evidenceMap(),
+    );
+    expect(out.summary).toBe("Fixes the loader.");
+    expect(out.verification).toEqual([
+      "Confirm the loader tests pass.",
+      "Run pnpm test for the loader.",
+    ]);
+    expect(out.cleared).toEqual([]);
+    expect(drops.runClaims).toBe(4);
+  });
+
+  it("drops diagram edges no code backs", () => {
+    const { briefing: out, drops } = validateBriefing(
+      briefing({
+        summary: "S.",
+        diagram: {
+          kind: "flow",
+          nodes: ["A", "B", "C"],
+          edges: [
+            { from: 0, to: 1, label: "x", evidence: ["H1"] },
+            { from: 1, to: 2, label: "y", evidence: ["T1"] },
+          ],
+        },
+      }),
+      evidenceMap(),
+    );
+    expect(out.diagram?.edges.map((e) => e.label)).toEqual(["x"]);
+    expect(drops.diagramEdges).toBe(1);
+  });
+
+  it("gives ids carried over from an earlier description no weight", () => {
+    const { briefing: out } = validateBriefing(
+      briefing({
+        summary: "S.",
+        impacts: [{ area: "earlier work", effect: "e", evidence: ["H7"] }],
+      }),
+      evidenceMap(),
+    );
+    expect(out.impacts).toEqual([]);
+  });
+});
+
+function hunkPatch(path: string, hunks: [number, number, number, number, string][]): FilePatch {
+  return {
+    path,
+    additions: 0,
+    deletions: 0,
+    isBinary: false,
+    hunks: hunks.map(([oldStart, oldLines, newStart, newLines, content]) => ({
+      oldStart,
+      oldLines,
+      newStart,
+      newLines,
+      content,
+    })),
+  };
+}
+
+describe("DescriptionEvidenceMap.labelHunks", () => {
+  const patches = [
+    hunkPatch("src/a.ts", [
+      [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
+      [20, 2, 21, 0, "-gone\n-also"],
+      [40, 0, 40, 1, "+tail"],
+    ]),
+    hunkPatch("src/b.ts", [[5, 0, 5, 1, "+b"]]),
+  ];
+
+  it("tags the first marker of each shown hunk and records where it is", () => {
+    const { compressed } = compressDiffDetailed(patches, 10_000);
+    const map = new DescriptionEvidenceMap();
+    const labelled = map.labelHunks(compressed, patches, "hunk");
+    expect(labelled.match(/\[H\d+\]/g)).toEqual(["[H1]", "[H2]", "[H3]", "[H4]"]);
+    expect(labelled).toContain("__new hunk__ [H1]");
+    expect(labelled).toMatch(/__old hunk__\n2 -old/);
+    expect([1, 2, 3, 4].map((i) => map.get(`H${i}`)?.pointer)).toEqual([
+      "src/a.ts:1-2",
+      "src/a.ts:20 (removed)",
+      "src/a.ts:40",
+      "src/b.ts:5",
+    ]);
+  });
+
+  it("gives no id to hunks a clipped file never shows", () => {
+    const big = hunkPatch("src/big.ts", [
+      [1, 0, 1, 40, Array.from({ length: 40 }, (_, i) => `+line ${i}`).join("\n")],
+      [100, 0, 100, 1, "+late"],
+    ]);
+    const { compressed, clippedPaths } = compressDiffDetailed([big], 60);
+    expect(clippedPaths).toEqual(["src/big.ts"]);
+    const map = new DescriptionEvidenceMap();
+    map.labelHunks(compressed, [big], "test-hunk");
+    expect(map.get("H1")).toEqual({ kind: "test-hunk", pointer: "src/big.ts:1-40" });
+    expect(map.get("H2")).toBeUndefined();
   });
 });
 
@@ -424,7 +752,8 @@ describe("buildDescriptionUserMessage", () => {
     // augment-mode-specific headings and instructions
     expect(msg).toContain("Description so far");
     expect(msg).toContain("AUGMENT this description in place");
-    expect(msg).toContain("Do NOT rewrite from scratch");
+    // earlier generated claims are context the writer must re-check, never evidence
+    expect(msg).toContain("Its claims are context, not evidence");
     expect(msg).toContain("New changes since the existing description");
     // the prior description content is still embedded so the model can preserve it
     expect(msg).toContain("Covers Stop button + Vitest.");
@@ -484,6 +813,17 @@ describe("description evidence sections", () => {
       context: { ...context, commits: undefined },
     });
     expect(msg).not.toContain("## Commits after the local target branch");
+  });
+
+  it("asks for a traced, evidence-cited briefing that never claims a check ran", () => {
+    const system = buildDescriptionSystemPrompt();
+    expect(system).toContain("Trace at least one downstream consumer");
+    expect(system).toContain("challenge the key assumption");
+    expect(system).toContain("Keep observation apart from inference");
+    expect(system).toContain("Never state a motivation");
+    expect(system).toContain("A changed or added test is not a passed test");
+    expect(system).toContain("never that it was built");
+    expect(system).not.toContain("Group related file changes");
   });
 
   it("adds investigation rules only when tools are offered", () => {
@@ -589,7 +929,7 @@ describe("formatTickets", () => {
 
   it("includes titles and acceptance criteria only", () => {
     const { text, included } = formatTickets([ticket(1, "must work"), ticket(2)]);
-    expect(text).toBe("T-1: title 1\nAcceptance criteria:\nmust work\n\nT-2: title 2");
+    expect(text).toBe("[T1] T-1: title 1\nAcceptance criteria:\nmust work\n\n[T2] T-2: title 2");
     expect(included).toBe(2);
   });
 

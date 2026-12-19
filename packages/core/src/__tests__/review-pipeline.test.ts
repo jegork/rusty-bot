@@ -1007,7 +1007,13 @@ describe("runPrReview title and description", () => {
     vi.stubEnv("RUSTY_LLM_MODEL", modelId);
     const answer = JSON.stringify({
       summary: "PUBLISHED_ANSWER",
-      fileChanges: [],
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
       breakingChanges: [],
       migrationNotes: null,
     });

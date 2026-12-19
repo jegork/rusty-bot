@@ -1,0 +1,400 @@
+import type { PRDescriptionOutput } from "./schema.js";
+import type { EvidenceSource } from "./investigate.js";
+
+export const MAX_BRIEFING_ITEMS = 3;
+const MAX_SUMMARY_CHARS = 600;
+const MAX_FIELD_CHARS = 300;
+const MAX_POINTERS = 3;
+const MAX_POINTER_CHARS = 120;
+
+export interface EvidenceLookup {
+  get(id: string): EvidenceSource | undefined;
+}
+
+const NO_EVIDENCE: EvidenceLookup = { get: () => undefined };
+
+/** counts of what the writer did not see in full; structurally a subset of the run's coverage */
+export interface BriefingCoverage {
+  files: number;
+  clipped: number;
+  omitted: number;
+  ticketsOmitted: number;
+}
+
+export type BriefingSection =
+  | "summary"
+  | "before-after"
+  | "how-it-works"
+  | "blast-radius"
+  | "what-must-hold"
+  | "risks"
+  | "cleared"
+  | "breaking-changes"
+  | "migration-notes"
+  | "how-to-verify"
+  | "coverage";
+
+/** one self-contained piece of markdown; a caller over a platform limit can drop whole blocks */
+export interface BriefingBlock {
+  section: BriefingSection;
+  markdown: string;
+}
+
+export interface BriefingDrops {
+  impacts: number;
+  risks: number;
+  cleared: number;
+  verification: number;
+  diagramEdges: number;
+  safetyDowngraded: boolean;
+  runClaims: number;
+}
+
+const RESULT_WORD =
+  /\b(?:passed|passes|passing|succeeded|succeeds|is green|are green|went green|were run|was run|ran)\b/i;
+const CHECK_WORD = /\b(?:tests?|specs?|suites?|ci|checks?|builds?|pipelines?|lint)\b/i;
+const BARE_PASS = /\btests?\s+(?:now\s+|all\s+)?pass\b/i;
+const SUGGESTION = /\b(?:confirm|check|ensure|verify|make sure|see whether|see if)\b/i;
+
+/**
+ * nothing is executed while writing, so any sentence saying a test, build or check ran or passed
+ * is unsupported by construction; a suggestion to confirm that something passes is not a claim
+ */
+export function claimsCheckRan(text: string): boolean {
+  if (RESULT_WORD.test(text) && CHECK_WORD.test(text)) return true;
+  return BARE_PASS.test(text) && !SUGGESTION.test(text);
+}
+
+function withoutRunClaims(text: string): { text: string; removed: number } {
+  const sentences = text.match(/[^.!?]+[.!?]*\s*/g) ?? [];
+  const kept = sentences.filter((s) => !claimsCheckRan(s));
+  return { text: kept.join("").trim(), removed: sentences.length - kept.length };
+}
+
+function supports(evidence: EvidenceLookup, ids: string[], allowTickets: boolean): string[] {
+  return ids.filter((id) => {
+    const source = evidence.get(id);
+    return source !== undefined && (allowTickets || source.kind !== "ticket");
+  });
+}
+
+function isImplementation(evidence: EvidenceLookup, ids: string[]): boolean {
+  return supports(evidence, ids, false).length > 0;
+}
+
+/**
+ * holds a parsed answer to the evidence this run supplied: unsupported impacts, cleared concerns
+ * and diagram edges are dropped, an observed assumption without code behind it becomes unproven,
+ * a risk needs at least one real source, a ticket never proves an implementation, nothing may
+ * claim a check ran, and the lists are cut to their limits
+ */
+export function validateBriefing(
+  output: PRDescriptionOutput,
+  evidence: EvidenceLookup,
+): { briefing: PRDescriptionOutput; drops: BriefingDrops } {
+  let runClaims = 0;
+  const noRunClaim = (...texts: string[]) => {
+    const ok = !texts.some(claimsCheckRan);
+    if (!ok) runClaims++;
+    return ok;
+  };
+
+  const summary = withoutRunClaims(output.summary);
+  runClaims += summary.removed;
+
+  const beforeAfter =
+    output.beforeAfter && noRunClaim(output.beforeAfter.before, output.beforeAfter.after)
+      ? output.beforeAfter
+      : null;
+
+  const impacts = output.impacts
+    .filter((i) => isImplementation(evidence, i.evidence) && noRunClaim(i.area, i.effect))
+    .map((i) => ({ ...i, evidence: supports(evidence, i.evidence, false) }));
+
+  let safety = output.safety;
+  let safetyDowngraded = false;
+  if (safety && !noRunClaim(safety.condition)) safety = null;
+  if (safety) {
+    const proof = supports(evidence, safety.evidence, false);
+    if (safety.confidence === "observed" && proof.length === 0) safetyDowngraded = true;
+    safety = {
+      ...safety,
+      evidence: supports(evidence, safety.evidence, true),
+      confidence: proof.length > 0 ? safety.confidence : "unproven",
+    };
+  }
+
+  const risks = output.risks
+    .filter(
+      (r) =>
+        supports(evidence, r.evidence, true).length > 0 &&
+        noRunClaim(r.scenario, r.consequence, r.check),
+    )
+    .map((r) => ({ ...r, evidence: supports(evidence, r.evidence, true) }));
+
+  const cleared = output.cleared
+    .filter((c) => isImplementation(evidence, c.evidence) && noRunClaim(c.concern, c.reason))
+    .map((c) => ({ ...c, evidence: supports(evidence, c.evidence, false) }));
+
+  const verification = output.verification.filter((v) => v.trim() !== "" && noRunClaim(v));
+  const breakingChanges = output.breakingChanges.filter((b) => b.trim() !== "" && noRunClaim(b));
+  const migrationNotes =
+    output.migrationNotes && noRunClaim(output.migrationNotes) ? output.migrationNotes : null;
+
+  let diagram = output.diagram;
+  let diagramEdges = 0;
+  if (diagram) {
+    const edges = diagram.edges.filter((e) => isImplementation(evidence, e.evidence));
+    diagramEdges = diagram.edges.length - edges.length;
+    diagram = {
+      ...diagram,
+      edges: edges.map((e) => ({ ...e, evidence: supports(evidence, e.evidence, false) })),
+    };
+  }
+
+  const briefing: PRDescriptionOutput = {
+    summary: summary.text,
+    beforeAfter,
+    impacts: impacts.slice(0, MAX_BRIEFING_ITEMS),
+    safety,
+    risks: risks.slice(0, MAX_BRIEFING_ITEMS),
+    cleared: cleared.slice(0, MAX_BRIEFING_ITEMS),
+    verification: verification.slice(0, MAX_BRIEFING_ITEMS),
+    breakingChanges,
+    migrationNotes,
+    diagram,
+  };
+  return {
+    briefing,
+    drops: {
+      impacts: output.impacts.length - impacts.length,
+      risks: output.risks.length - risks.length,
+      cleared: output.cleared.length - cleared.length,
+      verification: output.verification.length - verification.length,
+      diagramEdges,
+      safetyDowngraded,
+      runClaims,
+    },
+  };
+}
+
+// control characters and bidi overrides could hide text or break the line a field sits on
+const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g;
+
+// spans that markdown would turn into a link, a mention, an issue reference or a closing directive;
+// each is shown inert inside a code span. a code span the writer wrote is kept as one
+const INERT_SPANS = new RegExp(
+  [
+    "`[^`]{1,80}`",
+    "\\bhttps?:\\/\\/[^\\s<>`]+",
+    "\\bwww\\.[^\\s<>`]+",
+    "(?<![\\w@/.])@[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\\/[A-Za-z0-9_.-]+)?",
+    "(?:\\b[\\w.-]+\\/[\\w.-]+)?#\\d+\\b",
+    "\\b[A-Z][A-Z0-9]{0,9}[#-]\\d+\\b",
+    "(?<![\\w!])!\\d+\\b",
+  ].join("|"),
+  "g",
+);
+
+function escapeMarkdown(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/[\\`*_[\]|~]/g, "\\$&");
+}
+
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  return (space > max / 2 ? cut.slice(0, space) : cut) + "…";
+}
+
+function codeSpan(text: string): string {
+  return "`" + text.replace(/`/g, "'") + "`";
+}
+
+/**
+ * model text as one line of inert markdown: no html, links, images, mentions, issue references
+ * or closing directives, and nothing that can start a heading, list or the bot's own markup
+ */
+export function plainText(raw: string, max = MAX_FIELD_CHARS): string {
+  const text = clip(raw.replace(UNSAFE_CHARS, " ").replace(/\s+/g, " ").trim(), max);
+  let out = "";
+  let last = 0;
+  for (const match of text.matchAll(INERT_SPANS)) {
+    out += escapeMarkdown(text.slice(last, match.index));
+    const span = match[0];
+    out += span.startsWith("`") ? codeSpan(span.slice(1, -1)) : codeSpan(span);
+    last = match.index + span.length;
+  }
+  out += escapeMarkdown(text.slice(last));
+  // a leading marker would turn the line into a heading, list or rule
+  return out.replace(/^([#+\-=])/, "\\$1").replace(/^(\d+)([.)])/, "$1\\$2");
+}
+
+function pointerText(source: EvidenceSource): string {
+  const pointer = codeSpan(
+    clip(source.pointer.replace(UNSAFE_CHARS, " ").trim(), MAX_POINTER_CHARS),
+  );
+  switch (source.kind) {
+    case "hunk":
+      return pointer;
+    case "test-hunk":
+      return `changed test ${pointer}`;
+    case "ticket":
+      return `ticket ${pointer}`;
+    case "lookup":
+      return `lookup ${pointer}`;
+  }
+}
+
+function pointers(evidence: EvidenceLookup, ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    const source = evidence.get(id);
+    if (!source) continue;
+    const text = pointerText(source);
+    if (seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length === MAX_POINTERS) break;
+  }
+  return out;
+}
+
+function cite(list: string[]): string {
+  return list.length > 0 ? ` (${list.join(", ")})` : "";
+}
+
+function section(heading: string, body: string): string {
+  return `## ${heading}\n\n${body}`;
+}
+
+function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
+  if (!coverage) return null;
+  const partial = coverage.clipped + coverage.omitted;
+  const parts: string[] = [];
+  if (partial > 0) {
+    parts.push(
+      `${partial} of ${coverage.files} changed ${coverage.files === 1 ? "file was" : "files were"} cut short or left out`,
+    );
+  }
+  if (coverage.ticketsOmitted > 0) {
+    parts.push(
+      `${coverage.ticketsOmitted} linked ${coverage.ticketsOmitted === 1 ? "ticket was" : "tickets were"} not shown`,
+    );
+  }
+  return parts.length > 0
+    ? `_Written from a partial view: ${parts.join(" and ")}, so claims about them are unchecked._`
+    : null;
+}
+
+export interface RenderBriefingOptions {
+  evidence?: EvidenceLookup;
+  coverage?: BriefingCoverage;
+  /** the rendered How it works body, or null when there is no diagram worth showing */
+  howItWorks?: string | null;
+}
+
+/** the briefing as ordered blocks, each present only when it has something to say */
+export function renderBriefingBlocks(
+  output: PRDescriptionOutput,
+  options: RenderBriefingOptions = {},
+): BriefingBlock[] {
+  const evidence = options.evidence ?? NO_EVIDENCE;
+  const blocks: BriefingBlock[] = [];
+  const add = (s: BriefingSection, markdown: string | null) => {
+    if (markdown) blocks.push({ section: s, markdown });
+  };
+
+  const summary = plainText(output.summary, MAX_SUMMARY_CHARS);
+  add("summary", summary || null);
+
+  const ba = output.beforeAfter;
+  const before = ba ? plainText(ba.before) : "";
+  const after = ba ? plainText(ba.after) : "";
+  add(
+    "before-after",
+    before && after
+      ? section("Before and after", `**Before:** ${before}\n\n**After:** ${after}`)
+      : null,
+  );
+
+  add("how-it-works", options.howItWorks ? section("How it works", options.howItWorks) : null);
+
+  const impacts = output.impacts
+    .slice(0, MAX_BRIEFING_ITEMS)
+    .map((i) => ({ area: plainText(i.area), effect: plainText(i.effect), ids: i.evidence }))
+    .filter((i) => i.area && i.effect)
+    .map((i) => `- **${i.area}:** ${i.effect}${cite(pointers(evidence, i.ids))}`);
+  add("blast-radius", impacts.length > 0 ? section("Blast radius", impacts.join("\n")) : null);
+
+  const safety = output.safety;
+  const condition = safety ? plainText(safety.condition) : "";
+  if (safety && condition) {
+    const sources = pointers(evidence, safety.evidence);
+    const observed = safety.confidence === "observed" && sources.length > 0;
+    add(
+      "what-must-hold",
+      section(
+        "What must hold",
+        observed
+          ? `${condition} Observed in ${sources.join(", ")}.`
+          : `${condition} _Unproven: nothing this run saw shows that it holds._`,
+      ),
+    );
+  }
+
+  // a risk is shown only with a source a reviewer can open
+  const risks = output.risks
+    .slice(0, MAX_BRIEFING_ITEMS)
+    .map((r) => ({
+      scenario: plainText(r.scenario),
+      consequence: plainText(r.consequence),
+      check: plainText(r.check),
+      sources: pointers(evidence, r.evidence),
+    }))
+    .filter((r) => r.scenario && r.consequence && r.sources.length > 0)
+    .map(
+      (r) =>
+        `- **${r.scenario}:** ${r.consequence}` +
+        (r.check ? ` Check: ${r.check}` : "") +
+        cite(r.sources),
+    );
+  add("risks", risks.length > 0 ? section("Risks", risks.join("\n")) : null);
+
+  const cleared = output.cleared
+    .slice(0, MAX_BRIEFING_ITEMS)
+    .map((c) => ({ concern: plainText(c.concern), reason: plainText(c.reason), ids: c.evidence }))
+    .filter((c) => c.concern && c.reason)
+    .map((c) => `- **${c.concern}:** ${c.reason}${cite(pointers(evidence, c.ids))}`);
+  add("cleared", cleared.length > 0 ? section("Cleared concerns", cleared.join("\n")) : null);
+
+  const breaking = output.breakingChanges.map((b) => plainText(b)).filter(Boolean);
+  add(
+    "breaking-changes",
+    breaking.length > 0
+      ? section("Breaking changes", breaking.map((b) => `- ${b}`).join("\n"))
+      : null,
+  );
+
+  const migration = output.migrationNotes
+    ? plainText(output.migrationNotes, MAX_SUMMARY_CHARS)
+    : "";
+  add("migration-notes", migration ? section("Migration notes", migration) : null);
+
+  const checks = output.verification
+    .slice(0, MAX_BRIEFING_ITEMS)
+    .map((v) => plainText(v))
+    .filter(Boolean);
+  add(
+    "how-to-verify",
+    checks.length > 0 ? section("How to verify", checks.map((c) => `- ${c}`).join("\n")) : null,
+  );
+
+  add("coverage", coverageCaveat(options.coverage));
+  return blocks;
+}

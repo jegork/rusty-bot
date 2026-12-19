@@ -532,3 +532,75 @@ describe("providerCodeSource", () => {
     expect(provider.searchCode).toHaveBeenCalledWith("q");
   });
 });
+
+describe("ToolCache cache-only hosted search view", () => {
+  function remoteCache() {
+    const provider = makeProvider();
+    const cache = new ToolCache({
+      scope: "remote",
+      approximate: false,
+      searchCode: provider.searchCode,
+      getFileContent: provider.getFileContent,
+    });
+    return { provider, cache };
+  }
+
+  it("answers from what the review already searched and never spends quota on a miss", async () => {
+    const { provider, cache } = remoteCache();
+    let live = false;
+    const view = cache.withCacheOnlyHostedSearch(() => live);
+    await cache.searchCode("cached");
+
+    await expect(view.searchCode("cached")).resolves.toEqual({
+      results: [{ file: "cached.ts", line: 1, content: "const cached = 1" }],
+      count: 1,
+    });
+    await expect(view.searchCode("miss")).rejects.toBeInstanceOf(SearchUnavailableError);
+    expect(provider.searchCode).toHaveBeenCalledTimes(1);
+
+    live = true;
+    await view.searchCode("miss");
+    expect(provider.searchCode).toHaveBeenCalledTimes(2);
+    // the live search landed in the shared cache, so the review reuses it
+    await cache.searchCode("miss");
+    expect(provider.searchCode).toHaveBeenCalledTimes(2);
+  });
+
+  it("joins a search the review still has in flight instead of starting another", async () => {
+    let release!: () => void;
+    const searchCode = vi.fn(
+      () =>
+        new Promise<{ file: string; line: number; content: string }[]>((resolve) => {
+          release = () => resolve([]);
+        }),
+    );
+    const cache = new ToolCache({
+      scope: "remote",
+      approximate: false,
+      searchCode,
+      getFileContent: async () => null,
+    });
+    const view = cache.withCacheOnlyHostedSearch(() => false);
+    const reviewSearch = cache.searchCode("q");
+    const viewSearch = view.searchCode("q");
+    release();
+    await expect(viewSearch).resolves.toEqual(await reviewSearch);
+    expect(searchCode).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares file reads with the cache it views and leaves local search live", async () => {
+    const provider = makeProvider();
+    const local = new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode: provider.searchCode,
+      getFileContent: provider.getFileContent,
+    });
+    const view = local.withCacheOnlyHostedSearch(() => false);
+    await view.getFileContent("a.ts");
+    await local.getFileContent("a.ts");
+    await view.searchCode("q");
+    expect(provider.getFileContent).toHaveBeenCalledTimes(1);
+    expect(provider.searchCode).toHaveBeenCalledTimes(1);
+  });
+});

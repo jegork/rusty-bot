@@ -144,6 +144,61 @@ export class ToolCache {
   findSymbol(graph: CodeGraphIndex, name: string) {
     return shareRead(this.symbolCache, name, () => graph.node(name));
   }
+
+  /** a search this cache already holds or has in flight; never starts one */
+  peekSearch(query: string) {
+    return this.searchCache.get(query);
+  }
+
+  /**
+   * a view sharing every read with this cache whose hosted searches only answer from what is
+   * already cached until `live()` is true, so optional work never spends the platform's search
+   * quota while required review still needs it. a miss is reported as unavailable, not as no match.
+   */
+  withCacheOnlyHostedSearch(live: () => boolean): ToolCache {
+    return new CacheOnlyHostedSearch(this, live);
+  }
+}
+
+class CacheOnlyHostedSearch extends ToolCache {
+  constructor(
+    private readonly inner: ToolCache,
+    private readonly live: () => boolean,
+  ) {
+    super({
+      scope: inner.scope,
+      approximate: inner.approximate,
+      searchCode: () => Promise.resolve([]),
+      getFileContent: () => Promise.resolve(null),
+    });
+  }
+
+  override searchCode(query: string) {
+    if (this.scope !== "remote" || this.live()) return this.inner.searchCode(query);
+    return (
+      this.inner.peekSearch(query) ?? Promise.reject(new SearchUnavailableError("rate_limited"))
+    );
+  }
+
+  override getFileContent(path: string) {
+    return this.inner.getFileContent(path);
+  }
+
+  override exploreCode(graph: CodeGraphIndex, query: string) {
+    return this.inner.exploreCode(graph, query);
+  }
+
+  override findSymbol(graph: CodeGraphIndex, name: string) {
+    return this.inner.findSymbol(graph, name);
+  }
+
+  override loadSkillFile(path: string, read: () => Promise<string | null>) {
+    return this.inner.loadSkillFile(path, read);
+  }
+
+  override peekSearch(query: string) {
+    return this.inner.peekSearch(query);
+  }
 }
 
 // one in-flight read per key, shared by every caller and never cancelled by any

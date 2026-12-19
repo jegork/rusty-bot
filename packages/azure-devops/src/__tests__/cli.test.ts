@@ -534,7 +534,26 @@ describe("iteration revision checks through the real adapter", () => {
       // the required review saw the file and recorded the iteration it reviewed
       const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
       expect(summary?.body).toContain("rusty-bot:last-iteration:7");
-      expect(modelRequests.some((r) => r.includes("src/a.ts"))).toBe(true);
+      // the review is told apart by its own contract, not by call order: it asks for the review
+      // output's fields and offers the review tools, while the writer asks for neither
+      const reviewDiffs = modelRequests.flatMap((raw) => {
+        const body = JSON.parse(raw) as {
+          messages: { role: string; content: unknown }[];
+          tools?: { function: { name: string } }[];
+        };
+        const system = body.messages.find((m) => m.role === "system")?.content;
+        const isReview =
+          typeof system === "string" &&
+          system.includes("filesReviewed") &&
+          system.includes("recommendation") &&
+          (body.tools ?? []).some((t) => t.function.name === "getFileContext");
+        if (!isReview) return [];
+        return body.messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content));
+      });
+      expect(reviewDiffs.length).toBeGreaterThan(0);
+      expect(
+        reviewDiffs.some((d) => d.includes("## src/a.ts") && d.includes(`+line from ${HEAD}`)),
+      ).toBe(true);
     });
   });
 

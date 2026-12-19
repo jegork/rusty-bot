@@ -533,7 +533,7 @@ describe("providerCodeSource", () => {
   });
 });
 
-describe("ToolCache cache-only hosted search view", () => {
+describe("ToolCache cache-only hosted search", () => {
   function remoteCache() {
     const provider = makeProvider();
     const cache = new ToolCache({
@@ -548,14 +548,18 @@ describe("ToolCache cache-only hosted search view", () => {
   it("answers from what the review already searched and never spends quota on a miss", async () => {
     const { provider, cache } = remoteCache();
     let live = false;
-    const view = cache.withCacheOnlyHostedSearch(() => live);
+    const view = cache.cacheOnlyHostedSearch(() => live);
     await cache.searchCode("cached");
 
     await expect(view.searchCode("cached")).resolves.toEqual({
       results: [{ file: "cached.ts", line: 1, content: "const cached = 1" }],
       count: 1,
     });
-    await expect(view.searchCode("miss")).rejects.toBeInstanceOf(SearchUnavailableError);
+    // a deliberate miss, not the platform limiting us: no cooldown for the review
+    await expect(view.searchCode("miss")).rejects.toMatchObject({
+      constructor: SearchUnavailableError,
+      reason: "unavailable",
+    });
     expect(provider.searchCode).toHaveBeenCalledTimes(1);
 
     live = true;
@@ -580,7 +584,7 @@ describe("ToolCache cache-only hosted search view", () => {
       searchCode,
       getFileContent: async () => null,
     });
-    const view = cache.withCacheOnlyHostedSearch(() => false);
+    const view = cache.cacheOnlyHostedSearch(() => false);
     const reviewSearch = cache.searchCode("q");
     const viewSearch = view.searchCode("q");
     release();
@@ -588,7 +592,7 @@ describe("ToolCache cache-only hosted search view", () => {
     expect(searchCode).toHaveBeenCalledTimes(1);
   });
 
-  it("shares file reads with the cache it views and leaves local search live", async () => {
+  it("is search only and leaves local search live", async () => {
     const provider = makeProvider();
     const local = new ToolCache({
       scope: "pr-head",
@@ -596,11 +600,11 @@ describe("ToolCache cache-only hosted search view", () => {
       searchCode: provider.searchCode,
       getFileContent: provider.getFileContent,
     });
-    const view = local.withCacheOnlyHostedSearch(() => false);
-    await view.getFileContent("a.ts");
-    await local.getFileContent("a.ts");
+    const view = local.cacheOnlyHostedSearch(() => false);
+    // @ts-expect-error the view searches and nothing else
+    expect(view.getFileContent).toBeUndefined();
     await view.searchCode("q");
-    expect(provider.getFileContent).toHaveBeenCalledTimes(1);
+    await local.searchCode("q");
     expect(provider.searchCode).toHaveBeenCalledTimes(1);
   });
 });

@@ -45,6 +45,16 @@ export function readsPrFiles(cache: ToolCache, sourceRef: string | undefined): b
   return cache.scope === "pr-head" || !cache.approximate || Boolean(sourceRef);
 }
 
+/** the one capability the search tool needs; a ToolCache is one */
+export interface CodeSearch {
+  readonly scope: SearchScope;
+  readonly approximate: boolean;
+  searchCode(query: string): Promise<{
+    results: { file: string; line: number; content: string }[];
+    count: number;
+  }>;
+}
+
 export function checkoutCodeSource(checkout: RepoCheckout): CodeSource {
   return {
     scope: "pr-head",
@@ -151,53 +161,19 @@ export class ToolCache {
   }
 
   /**
-   * a view sharing every read with this cache whose hosted searches only answer from what is
-   * already cached until `live()` is true, so optional work never spends the platform's search
-   * quota while required review still needs it. a miss is reported as unavailable, not as no match.
+   * search only, answered from what this cache already holds until `live()` is true, so optional
+   * work never spends the platform's search quota while required review still needs it. a miss
+   * is reported as unavailable, not as no match. local searches are never held back
    */
-  withCacheOnlyHostedSearch(live: () => boolean): ToolCache {
-    return new CacheOnlyHostedSearch(this, live);
-  }
-}
-
-class CacheOnlyHostedSearch extends ToolCache {
-  constructor(
-    private readonly inner: ToolCache,
-    private readonly live: () => boolean,
-  ) {
-    super({
-      scope: inner.scope,
-      approximate: inner.approximate,
-      searchCode: () => Promise.resolve([]),
-      getFileContent: () => Promise.resolve(null),
-    });
-  }
-
-  override searchCode(query: string) {
-    if (this.scope !== "remote" || this.live()) return this.inner.searchCode(query);
-    return (
-      this.inner.peekSearch(query) ?? Promise.reject(new SearchUnavailableError("rate_limited"))
-    );
-  }
-
-  override getFileContent(path: string) {
-    return this.inner.getFileContent(path);
-  }
-
-  override exploreCode(graph: CodeGraphIndex, query: string) {
-    return this.inner.exploreCode(graph, query);
-  }
-
-  override findSymbol(graph: CodeGraphIndex, name: string) {
-    return this.inner.findSymbol(graph, name);
-  }
-
-  override loadSkillFile(path: string, read: () => Promise<string | null>) {
-    return this.inner.loadSkillFile(path, read);
-  }
-
-  override peekSearch(query: string) {
-    return this.inner.peekSearch(query);
+  cacheOnlyHostedSearch(live: () => boolean): CodeSearch {
+    return {
+      scope: this.scope,
+      approximate: this.approximate,
+      searchCode: (query) =>
+        this.scope !== "remote" || live()
+          ? this.searchCode(query)
+          : (this.peekSearch(query) ?? Promise.reject(new SearchUnavailableError("unavailable"))),
+    };
   }
 }
 

@@ -2372,6 +2372,38 @@ describe("runPrReview shared investigation context", () => {
     expect(options.maxSteps).toBe(10);
   });
 
+  it("lists a binary the patterns keep for the writer while the review still skips it", async () => {
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "generated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const binary: FilePatch = { ...PATCH, path: "assets/logo.png", hunks: [], isBinary: true };
+    const ignoredBinary: FilePatch = { ...binary, path: "vendor/SECRET_BLOB.bin" };
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PATCH, binary, ignoredBinary]),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        config: { style: "balanced", focusAreas: [], ignorePatterns: ["vendor/**"] },
+      }),
+    );
+
+    const [patches, , , options] = mocks.generatePRDescription.mock.calls[0];
+    expect((patches as FilePatch[]).map((p) => p.path)).toEqual([
+      "src/index.ts",
+      "assets/logo.png",
+    ]);
+    expect(JSON.stringify(patches)).not.toContain("SECRET_BLOB");
+    expect(options.filteredOut).toBe(1);
+    // the required review's own selection is unchanged: no binaries, no ignored files
+    const reviewed = mocks.runMultiCallReview.mock.calls[0][0] as FilePatch[];
+    expect(reviewed.map((p) => p.path)).toEqual(["src/index.ts"]);
+  });
+
   it("keeps a borrowed index alive until the review settles, then disposes it once", async () => {
     const repo = await setupRepo();
     const graph = makeGraph();

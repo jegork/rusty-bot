@@ -1,16 +1,6 @@
 import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { STRUCTURED_OUTPUT_VALIDATION_ERROR_ID } from "./agent/generate.js";
-import {
-  createInvestigationContext,
-  type InvestigationContext,
-} from "./agent/investigation-context.js";
-import {
-  createExploreCodeTool,
-  createFindSymbolTool,
-  createGetFileContextTool,
-  createGitHistoryTool,
-  createSearchCodeTool,
-} from "./agent/tools.js";
+import { createInvestigationContext } from "./agent/investigation-context.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
@@ -30,9 +20,9 @@ import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
 import { resolveDescriptionBudget, type DescriptionBudget } from "./description/budget.js";
 import {
+  createDescriptionToolFactories,
   describeCommitRange,
   untilAborted,
-  type DescriptionToolFactories,
 } from "./description/investigate.js";
 import {
   generatePRDescription,
@@ -43,7 +33,7 @@ import {
 } from "./description/generate.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
 import { expandContext } from "./diff/context.js";
-import { filterFiles } from "./diff/filter.js";
+import { createIgnoreMatcher, filterFiles } from "./diff/filter.js";
 import { summarizeLanguages } from "./diff/language.js";
 import { formatSummaryComment } from "./formatter/summary.js";
 import { formatMissingRiskLabelComment, formatRiskDisagreementComment } from "./formatter/risk.js";
@@ -674,43 +664,9 @@ function isDescriptionWriterEnabled(platform: ReviewPlatform, metadata: PRMetada
   return platform.generateDescription && shouldGenerateDescription(metadata.description);
 }
 
-// the writer may only build these tools, each over a resource the run already owns. reads
-// count as pinned only when they come from the head commit itself, whatever the search scope
-function buildDescriptionToolFactories(
-  investigation: InvestigationContext,
-  requiredReviewDone: () => boolean,
-): DescriptionToolFactories {
-  const { toolCache, gitHistory } = investigation;
-  const pinned = !toolCache.approximate;
-  const graph = () => (pinned ? investigation.peekGraph() : null);
-  // hosted search shares the review's quota: answer from its cache until the review is done.
-  // an approximate checkout is the merge commit, not the PR head, so it is not searched at all
-  const searchCache =
-    toolCache.scope === "remote"
-      ? toolCache.withCacheOnlyHostedSearch(requiredReviewDone)
-      : toolCache.approximate
-        ? null
-        : toolCache;
-  return {
-    searchScope: toolCache.scope,
-    pinned,
-    searchCode: () => (searchCache ? createSearchCodeTool(searchCache) : null),
-    getFileContext: () => (pinned ? createGetFileContextTool(toolCache) : null),
-    exploreCode: () => {
-      const g = graph();
-      return g ? createExploreCodeTool(toolCache, g) : null;
-    },
-    findSymbol: () => {
-      const g = graph();
-      return g ? createFindSymbolTool(toolCache, g) : null;
-    },
-    gitHistory: () => (gitHistory ? createGitHistoryTool(gitHistory) : null),
-  };
-}
-
 interface DescriptionJob {
   patches: FilePatch[];
-  /** changed files the ignore patterns removed; counted, never named */
+  /** changed files the ignore patterns removed; counted, never named. binaries are not among them */
   filteredOut: number;
   incremental: boolean;
   view: DescriptionInvestigationView;
@@ -1029,9 +985,12 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
           gitHistory: investigation.gitHistory,
           headSha: originalMetadata.headSha,
         });
+        // the review's ignore rules without its binary filter: a binary is listed, just not shown
+        const isIgnored = createIgnoreMatcher(config.ignorePatterns);
+        const patches = rawPatches.filter((p) => !isIgnored(p.path));
         return {
-          patches: reviewable,
-          filteredOut: rawPatches.length - reviewable.length,
+          patches,
+          filteredOut: rawPatches.length - patches.length,
           incremental: incrementalUsed,
           budget: resolveDescriptionBudget(rawPatches),
           ticketsPromise,
@@ -1039,7 +998,10 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
             approximate: investigation.toolCache.approximate,
             getFileContent: fetchSourceFile,
             peekGraph: () => investigation.peekGraph(),
-            tools: buildDescriptionToolFactories(investigation, () => requiredReviewDone),
+            tools: createDescriptionToolFactories(investigation, {
+              requiredReviewDone: () => requiredReviewDone,
+              ignorePatterns: config.ignorePatterns,
+            }),
             ...(commitRange && { commitRange }),
           },
         };

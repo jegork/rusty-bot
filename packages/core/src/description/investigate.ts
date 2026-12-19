@@ -7,8 +7,18 @@ import {
   type ToolSet,
 } from "ai";
 import { OllamaError } from "ai-sdk-ollama";
-import type { SearchScope } from "../agent/tool-cache.js";
+import { posix } from "node:path";
+import type { InvestigationContext } from "../agent/investigation-context.js";
+import type { CodeSearch, SearchScope, ToolCache } from "../agent/tool-cache.js";
+import {
+  createExploreCodeTool,
+  createFindSymbolTool,
+  createGetFileContextTool,
+  createGitHistoryTool,
+  createSearchCodeTool,
+} from "../agent/tools.js";
 import { wrapUntrusted } from "../agent/untrusted.js";
+import { createIgnoreMatcher } from "../diff/filter.js";
 import { runGit } from "../repo/checkout.js";
 import type { RepoCheckout } from "../repo/checkout.js";
 import type { GitHistory } from "../repo/history.js";
@@ -37,6 +47,121 @@ export interface DescriptionToolFactories {
   exploreCode(): Tool | null;
   findSymbol(): Tool | null;
   gitHistory(): Tool | null;
+}
+
+/**
+ * the path a lookup names, as both the ignore rules and the read see it: forward slashes, no
+ * empty or dot segments, and never above the repository root. "" names the root itself
+ */
+export function normalizeLookupPath(path: string): string {
+  return posix.normalize(`/${path.replace(/\\/g, "/").trim()}`).replace(/^\/+|\/+$/g, "");
+}
+
+/**
+ * the review's ignore rules for the writer's lookups. matching ignores case so a differently
+ * cased alias of an ignored path on a case-insensitive filesystem is refused too
+ */
+export function descriptionPathGuard(ignorePatterns: string[]): (path: string) => boolean {
+  const isIgnored = createIgnoreMatcher(ignorePatterns, { nocase: true });
+  return (path) => {
+    const normal = normalizeLookupPath(path);
+    return normal === "" || isIgnored(normal);
+  };
+}
+
+function guardSearch(search: CodeSearch, isIgnored: (path: string) => boolean): CodeSearch {
+  return {
+    scope: search.scope,
+    approximate: search.approximate,
+    // counts are taken after the filter so they say nothing about ignored files either
+    searchCode: async (query) => {
+      const { results } = await search.searchCode(query);
+      const kept = results.filter((r) => !isIgnored(r.file));
+      return { results: kept, count: kept.length };
+    },
+  };
+}
+
+function guardReads(
+  cache: ToolCache,
+  isIgnored: (path: string) => boolean,
+): Pick<ToolCache, "scope" | "approximate" | "getFileContent"> {
+  return {
+    scope: cache.scope,
+    approximate: cache.approximate,
+    getFileContent: (path) =>
+      isIgnored(path)
+        ? Promise.resolve({ content: null })
+        : cache.getFileContent(normalizeLookupPath(path)),
+  };
+}
+
+// a name-status line is `<status> <path>`, or `<status> <old> <new>` for a rename or copy
+function historyLineIgnored(line: string, isIgnored: (path: string) => boolean): boolean {
+  const rest = line.slice(line.indexOf(" ") + 1);
+  return isIgnored(rest) || rest.split(" ").some((part) => part !== "" && isIgnored(part));
+}
+
+function guardHistory(
+  history: GitHistory,
+  isIgnored: (path: string) => boolean,
+): Pick<GitHistory, "targetBranch" | "log"> {
+  return {
+    targetBranch: history.targetBranch,
+    log: async (input) => {
+      if (input.path !== undefined && isIgnored(input.path))
+        return { commits: [], truncated: false };
+      const result = await history.log(input);
+      const commits = result.commits.flatMap((c) => {
+        const files = c.files.filter((line) => !historyLineIgnored(line, isIgnored));
+        // a commit that only touched ignored files is left out rather than shown empty
+        if (c.files.length > 0 && files.length === 0 && c.moreFiles === 0) return [];
+        return [{ ...c, files }];
+      });
+      return { ...result, commits };
+    },
+  };
+}
+
+/**
+ * the writer's tools over the run's shared resources, holding to the review's ignore rules:
+ * ignored paths are never read, ignored search hits and history files never returned, and the
+ * graph tools, whose answers cannot be filtered by path, are left out when patterns are set.
+ * hosted search shares the review's quota, so it answers from the cache until the review is
+ * done; an approximate checkout is the merge commit, not the PR head, so it is not searched
+ */
+export function createDescriptionToolFactories(
+  investigation: Pick<InvestigationContext, "toolCache" | "gitHistory" | "peekGraph">,
+  options: { requiredReviewDone: () => boolean; ignorePatterns: string[] },
+): DescriptionToolFactories {
+  const { toolCache, gitHistory } = investigation;
+  const isIgnored = descriptionPathGuard(options.ignorePatterns);
+  const pinned = !toolCache.approximate;
+  const graph = () =>
+    pinned && options.ignorePatterns.length === 0 ? investigation.peekGraph() : null;
+  const search: CodeSearch | null =
+    toolCache.scope === "remote"
+      ? toolCache.cacheOnlyHostedSearch(options.requiredReviewDone)
+      : toolCache.approximate
+        ? null
+        : toolCache;
+  return {
+    searchScope: toolCache.scope,
+    pinned,
+    searchCode: () => (search ? createSearchCodeTool(guardSearch(search, isIgnored)) : null),
+    getFileContext: () =>
+      pinned ? createGetFileContextTool(guardReads(toolCache, isIgnored)) : null,
+    exploreCode: () => {
+      const g = graph();
+      return g ? createExploreCodeTool(toolCache, g) : null;
+    },
+    findSymbol: () => {
+      const g = graph();
+      return g ? createFindSymbolTool(toolCache, g) : null;
+    },
+    gitHistory: () =>
+      gitHistory ? createGitHistoryTool(guardHistory(gitHistory, isIgnored)) : null,
+  };
 }
 
 /** validated input for the one fixed `git log` over this PR's own commits */

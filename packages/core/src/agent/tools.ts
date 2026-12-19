@@ -4,7 +4,7 @@ import type { CodeGraphIndex } from "../repo/codegraph.js";
 import { HISTORY_COMMIT_LIMIT, type GitHistory } from "../repo/history.js";
 import { parseSkillFile, type SkillIndex } from "../skills.js";
 import type { GitProvider } from "../types.js";
-import type { ToolCache } from "./tool-cache.js";
+import type { CodeSearch, ToolCache } from "./tool-cache.js";
 import { SearchUnavailableError } from "./search-errors.js";
 
 export const MAX_SEARCH_RESULTS = 5;
@@ -28,11 +28,11 @@ const APPROXIMATE_CHECKOUT_NOTE =
   " The checkout is the merge of this PR into its target branch, so line numbers in files " +
   "the target branch also changed may be offset.";
 
-function approximateNote(cache: ToolCache): string {
+function approximateNote(cache: Pick<ToolCache, "scope" | "approximate">): string {
   return cache.scope === "pr-head" && cache.approximate ? APPROXIMATE_CHECKOUT_NOTE : "";
 }
 
-export function createSearchCodeTool(cache: ToolCache) {
+export function createSearchCodeTool(cache: CodeSearch) {
   const source =
     cache.scope === "pr-head"
       ? "Results come from this PR's head commit, so code added or renamed in this PR is included."
@@ -102,7 +102,9 @@ export function capFileContent(input: { content: string | null }) {
   };
 }
 
-export function createGetFileContextTool(cache: ToolCache) {
+export function createGetFileContextTool(
+  cache: Pick<ToolCache, "scope" | "approximate" | "getFileContent">,
+) {
   const source = cache.scope === "pr-head" ? "the PR head" : "the PR's source branch";
   return tool({
     description:
@@ -219,7 +221,7 @@ export function createLoadSkillTool(cache: ToolCache, provider: GitProvider, ind
   });
 }
 
-export function createGitHistoryTool(history: GitHistory) {
+export function createGitHistoryTool(history: Pick<GitHistory, "targetBranch" | "log">) {
   return tool({
     description:
       `Search the commit history of the target branch (${history.targetBranch}), including ` +

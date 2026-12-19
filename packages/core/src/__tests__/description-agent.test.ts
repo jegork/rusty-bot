@@ -30,6 +30,7 @@ const { generatePRDescription, TEST_DIFF_RESERVE_TOKENS } =
 const { chooseDescriptionBudget, resolveDescriptionBudget, readDescriptionMaxSteps } =
   await import("../description/budget.js");
 const {
+  createDescriptionToolFactories,
   describeCommitRange,
   isUnsupportedToolError,
   limitDescriptionTools,
@@ -1219,6 +1220,192 @@ describe("description tool loop budget and cancellation", () => {
     );
 
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("ignore rules at the writer's tool boundary", () => {
+  const standard = [patch("src/loader.ts", 30), patch("src/other.ts", 40)];
+  const files: Record<string, string> = {
+    "src/loader.ts": "LOADER_BODY",
+    "vendor/lib/secret.ts": "IGNORED_BODY",
+  };
+
+  function graphStub() {
+    return {
+      dir: "/tmp/g",
+      explore: vi.fn(async () => "explored"),
+      node: vi.fn(async () => "node"),
+      dispose: vi.fn(async () => undefined),
+    };
+  }
+
+  function resources(opts: { scope?: "pr-head" | "remote"; history?: unknown } = {}) {
+    const getFileContent = vi.fn(async (p: string) => files[p] ?? null);
+    const searchCode = vi.fn(async () => [
+      { file: "vendor/lib/secret.ts", line: 1, content: "IGNORED_HIT" },
+      { file: "src/loader.ts", line: 2, content: "load()" },
+    ]);
+    const toolCache = new ToolCache({
+      scope: opts.scope ?? "pr-head",
+      approximate: false,
+      searchCode,
+      getFileContent,
+    });
+    const graph = graphStub();
+    return {
+      getFileContent,
+      searchCode,
+      graph,
+      investigation: {
+        toolCache,
+        gitHistory: opts.history as InstanceType<typeof GitHistory> | undefined,
+        peekGraph: () => graph,
+      },
+    };
+  }
+
+  it("never reads an ignored path or returns an ignored hit in a real lookup round", async () => {
+    const { investigation, getFileContent } = resources();
+    const factories = createDescriptionToolFactories(investigation, {
+      requiredReviewDone: () => true,
+      ignorePatterns: ["vendor/**"],
+    });
+    const aliases = [
+      "vendor/lib/secret.ts",
+      "./vendor/lib/secret.ts",
+      "src/../vendor/lib/secret.ts",
+      "/vendor/lib/secret.ts",
+      "vendor//lib/./secret.ts",
+      "../../vendor/lib/secret.ts",
+      "vendor\\lib\\secret.ts",
+      "VENDOR/lib/secret.ts",
+    ];
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([
+            ...aliases.map((path) => ({ name: "getFileContext", input: { path } })),
+            { name: "getFileContext", input: { path: "./src/loader.ts" } },
+            { name: "searchCode", input: { query: "load" } },
+          ])
+        : textResult(),
+    );
+
+    await generatePRDescription(standard, META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(getFileContent.mock.calls.map(([p]) => p)).toEqual(["src/loader.ts"]);
+    const second = promptText(calls[1]);
+    expect(second).toContain("LOADER_BODY");
+    expect(second).not.toContain("IGNORED_BODY");
+    expect(second).not.toContain("IGNORED_HIT");
+    // the count is taken after the filter, so it does not betray the ignored hit either
+    expect(second).toContain('\\"totalMatches\\":1');
+  });
+
+  it("filters ignored files out of history answers and refuses an ignored history path", async () => {
+    const log = vi.fn(async () => ({
+      commits: [
+        {
+          sha: "1",
+          date: "2026-01-01",
+          subject: "mixed",
+          files: ["M src/a.ts", "A vendor/x.ts"],
+          moreFiles: 0,
+        },
+        {
+          sha: "2",
+          date: "2026-01-01",
+          subject: "only ignored",
+          files: ["M vendor/y.ts"],
+          moreFiles: 0,
+        },
+        {
+          sha: "3",
+          date: "2026-01-01",
+          subject: "renamed out",
+          files: ["R100 vendor/z.ts src/z.ts"],
+          moreFiles: 0,
+        },
+      ],
+      truncated: false,
+    }));
+    const { investigation } = resources({ history: { targetBranch: "main", log } });
+    const factories = createDescriptionToolFactories(investigation, {
+      requiredReviewDone: () => true,
+      ignorePatterns: ["vendor/**"],
+    });
+    const history = factories.gitHistory()!;
+    const run = (input: Record<string, unknown>) =>
+      history.execute!(input, {} as never) as Promise<{
+        commits: { sha: string; files: string[] }[];
+      }>;
+
+    const answer = await run({ query: "x" });
+    expect(answer.commits).toEqual([expect.objectContaining({ sha: "1", files: ["M src/a.ts"] })]);
+    expect(JSON.stringify(answer)).not.toContain("vendor");
+
+    await expect(run({ path: "./vendor/" })).resolves.toMatchObject({ commits: [] });
+    expect(log).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves out graph tools, whose answers cannot be filtered, only when patterns are set", () => {
+    const { investigation } = resources();
+    const guarded = selectDescriptionTools(
+      createDescriptionToolFactories(investigation, {
+        requiredReviewDone: () => true,
+        ignorePatterns: ["vendor/**"],
+      }),
+    );
+    const open = selectDescriptionTools(
+      createDescriptionToolFactories(investigation, {
+        requiredReviewDone: () => true,
+        ignorePatterns: [],
+      }),
+    );
+    expect(Object.keys(guarded).sort()).toEqual(["getFileContext", "searchCode"]);
+    expect(Object.keys(open).sort()).toEqual([
+      "exploreCode",
+      "findSymbol",
+      "getFileContext",
+      "searchCode",
+    ]);
+  });
+
+  it("filters held-back hosted search the same way once it goes live", async () => {
+    const { investigation, searchCode } = resources({ scope: "remote" });
+    let live = false;
+    const factories = createDescriptionToolFactories(investigation, {
+      requiredReviewDone: () => live,
+      ignorePatterns: ["vendor/**"],
+    });
+    const search = factories.searchCode()!;
+    const run = () => search.execute!({ query: "load" }, {} as never) as Promise<any>;
+
+    await expect(run()).resolves.toMatchObject({ unavailable: true });
+    expect(searchCode).not.toHaveBeenCalled();
+    live = true;
+    const out = await run();
+    expect(out.results.map((r: { file: string }) => r.file)).toEqual(["src/loader.ts"]);
+    expect(out.totalMatches).toBe(1);
+  });
+});
+
+describe("binary and ignored files in the writer's evidence", () => {
+  it("lists a binary by path with its diff omitted and counts ignored files without a name", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const binary: FilePatch = { ...patch("assets/logo.png"), hunks: [], isBinary: true };
+
+    const result = await generatePRDescription([patch("src/a.ts"), binary], META, "", {
+      filteredOut: 2,
+    });
+
+    const message = userMessageText(calls[0]);
+    expect(message).toMatch(/assets\/logo\.png[^\n]*omitted/);
+    expect(result.coverage).toMatchObject({ files: 4, fullyShown: 1, omitted: 3, filtered: 2 });
+    expect(message).toContain("2 excluded by ignore patterns and not listed");
   });
 });
 

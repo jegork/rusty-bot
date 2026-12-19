@@ -72,26 +72,29 @@ export function formatPathInventory(
   entries: InventoryEntry[],
   limit = MAX_INVENTORY_CHARS,
 ): { text: string; listed: number; omitted: number } {
-  const lines = entries.map((e) => {
+  const total = entries.length;
+  // paths are formatted only while they can still fit, so a huge change costs no more than a small one
+  const lines: string[] = [];
+  let used = 0;
+  for (const e of entries) {
     const note = e.shown === "full" ? "" : ` [${e.shown === "test" ? "test" : `diff ${e.shown}`}]`;
-    return `- ${e.path} (+${e.additions}/-${e.deletions})${note}`;
-  });
+    const line = `- ${e.path} (+${e.additions}/-${e.deletions})${note}`;
+    const cost = line.length + (lines.length > 0 ? 1 : 0);
+    if (used + cost > limit) break;
+    lines.push(line);
+    used += cost;
+  }
   const render = (n: number) => {
     const shown = lines.slice(0, n);
-    if (n < lines.length) shown.push(omittedNotice(lines.length - n));
+    if (n < total) shown.push(omittedNotice(total - n));
     return shown.join("\n");
   };
-  let listed = 0;
-  let used = 0;
-  while (listed < lines.length && used + lines[listed].length + (listed > 0 ? 1 : 0) <= limit) {
-    used += lines[listed].length + (listed > 0 ? 1 : 0);
-    listed++;
-  }
+  let listed = lines.length;
   while (listed > 0 && render(listed).length > limit) listed--;
   const text = render(listed);
   return text.length <= limit
-    ? { text, listed, omitted: lines.length - listed }
-    : { text: "", listed: 0, omitted: lines.length };
+    ? { text, listed, omitted: total - listed }
+    : { text: "", listed: 0, omitted: total };
 }
 
 /** ticket titles and acceptance criteria, whole tickets only, until the limit */

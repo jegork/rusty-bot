@@ -502,6 +502,25 @@ describe("description evidence sections", () => {
 });
 
 describe("formatPathInventory", () => {
+  it("formats only the paths that can still fit, however many changed", () => {
+    let read = 0;
+    const entries = Array.from({ length: 50_000 }, (_, i) => ({
+      get path() {
+        read++;
+        return `src/file-${i}.ts`;
+      },
+      additions: 1,
+      deletions: 0,
+      shown: "full" as const,
+    }));
+
+    const { listed, omitted } = formatPathInventory(entries, 4_000);
+
+    expect(listed + omitted).toBe(50_000);
+    // no more paths are formatted than the shortest line could fit, plus the one that did not
+    expect(read).toBeLessThanOrEqual(Math.ceil(4_000 / "- src/file-0.ts (+1/-0)".length) + 1);
+  });
+
   it("lists every path with its line counts and how the diff shows it", () => {
     const { text, listed, omitted } = formatPathInventory([
       { path: "src/a.ts", additions: 2, deletions: 1, shown: "full" },

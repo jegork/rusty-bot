@@ -327,3 +327,23 @@ describe("How it works in the briefing", () => {
     expect(result).not.toContain("How it works");
   });
 });
+
+// a real mermaid v11 parser, loaded only when MERMAID_ENTRY names its absolute ESM entry
+const MERMAID_ENTRY = process.env.MERMAID_ENTRY;
+if (MERMAID_ENTRY) {
+  describe("mermaid grammar", () => {
+    it("parses all diagram kinds", async () => {
+      const mod = (await import(MERMAID_ENTRY)) as {
+        parse?: (text: string) => Promise<unknown>;
+        default?: { parse: (text: string) => Promise<unknown> };
+      };
+      const parse = mod.parse ?? mod.default?.parse;
+      expect(typeof parse).toBe("function");
+      const outputs = KINDS.map((kind) => compileMermaid(checked(FIXTURES[kind])));
+      expect(outputs).toEqual(KINDS.map((kind) => GOLDEN[kind]));
+      for (const text of outputs) {
+        await expect(parse?.(text)).resolves.toBeTruthy();
+      }
+    }, 60_000);
+  });
+}

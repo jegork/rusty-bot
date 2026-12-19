@@ -791,6 +791,11 @@ describe("claimsCheckOutcome", () => {
     "Ran pnpm test.",
     "Tests passed when run locally.",
     "The build failed when run on CI.",
+    "The tests that cover migrations passed locally.",
+    "Tests and compilation passed locally.",
+    "Before the refactor we ran the tests.",
+    "Whether CI ran the tests or not, we ran the suite locally.",
+    "The runner records whether CI ran the tests; we ran the suite.",
   ])("treats %j as a claim that a check ran", (text) => {
     expect(claimsCheckOutcome(text)).toBe(true);
   });

@@ -63,13 +63,18 @@ const AFTER_WORDS =
   "locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|against|and|but|so|as|here|there|today|too|also|anymore|yet";
 const afterOutcome = (extra: string) =>
   `(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:${AFTER_WORDS}${extra})\\b)`;
-// "passed when run locally" reports a run; "fails when the schema is missing" describes behavior
-const OUTCOME = `(?:${PAST_OUTCOME}${afterOutcome("|when")}|${PRESENT_OUTCOME}${afterOutcome("")})`;
-// up to four words between subject and verb, none of them a modal that makes it hypothetical or a
-// word that starts another clause, so the verb belongs to the check it follows
-const GAP =
+// up to four words between subject and verb, none of them a modal that makes it hypothetical. a
+// past result keeps short relative clauses and coordination ("tests that cover x passed"); a present
+// verb must not follow a word that starts another clause, so "passes when no rule is broken" stays
+// behavior
+const PAST_GAP = "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to)\\b)[\\w'-]+){0,4}?";
+const PRESENT_GAP =
   "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to|when|if|whether|because|that|which|while|unless|and|but|so|where|until|once|since)\\b)[\\w'-]+){0,4}?";
-const OUTCOME_CLAIM = new RegExp(`\\b${CHECK_NOUN}\\b${GAP}\\s+${OUTCOME}`, "i");
+// "passed when run locally" reports a run; "fails when the schema is missing" describes behavior
+const OUTCOME_CLAIM = new RegExp(
+  `\\b${CHECK_NOUN}\\b(?:${PAST_GAP}\\s+${PAST_OUTCOME}${afterOutcome("|when")}|${PRESENT_GAP}\\s+${PRESENT_OUTCOME}${afterOutcome("")})`,
+  "gi",
+);
 const RESULT_ADJECTIVE = new RegExp(
   `\\b(?:passing|failing|green|successful|broken)\\s+${CHECK_NOUN}\\b`,
   "i",
@@ -81,8 +86,11 @@ const INSTRUCTION =
 // "ran pnpm test", "I ran the tests", "we have run the suite": a report that something was run
 const RAN_REPORT = new RegExp(
   `(?:^\\s*|\\b(?:i|we|i've|we've|they|ci|the bot)\\s+)(?:ran|re-?ran|executed|(?:have|has|had)\\s+run)\\b(?:\\s+[\\w@./'-]+){0,3}?\\s+${CHECK_NOUN}\\b`,
-  "i",
+  "gi",
 );
+// only an indirect question or condition right before the subject ("records whether CI ran the
+// tests") keeps a run report from being one; a temporal preface ("before the refactor") does not
+const INDIRECT_RUN = /\b(?:whether|if)\s+$/i;
 const HYPOTHETICAL =
   /\b(?:if|when|whenever|unless|until|once|whether|before)\s+(?:[\w'-]+\s+){0,3}$/i;
 
@@ -95,10 +103,21 @@ function splitSentences(text: string): string[] {
 function sentenceClaims(sentence: string): boolean {
   if (INSTRUCTION.test(sentence)) return false;
   if (RESULT_ADJECTIVE.test(sentence)) return true;
-  // "records whether CI ran the tests" asks about a run rather than reporting one
-  const stated = (match: RegExpExecArray | null) =>
-    match !== null && !HYPOTHETICAL.test(sentence.slice(0, match.index));
-  return stated(RAN_REPORT.exec(sentence)) || stated(OUTCOME_CLAIM.exec(sentence));
+  return (
+    someCandidate(sentence, RAN_REPORT, INDIRECT_RUN) ||
+    someCandidate(sentence, OUTCOME_CLAIM, HYPOTHETICAL)
+  );
+}
+
+// each match is judged by its own preface, so an exempt candidate does not hide a later report
+function someCandidate(sentence: string, pattern: RegExp, exempt: RegExp): boolean {
+  pattern.lastIndex = 0;
+  for (let match = pattern.exec(sentence); match !== null; match = pattern.exec(sentence)) {
+    if (!exempt.test(sentence.slice(0, match.index))) return true;
+    // restart one character on so a candidate overlapping the exempt one is still found
+    pattern.lastIndex = match.index + 1;
+  }
+  return false;
 }
 
 /**

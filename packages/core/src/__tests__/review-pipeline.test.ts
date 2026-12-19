@@ -1077,6 +1077,11 @@ describe("runPrReview title and description", () => {
     "We ran the tests.",
     "Ran pnpm test.",
     "Tests passed when run locally.",
+    "The tests that cover migrations passed locally.",
+    "Tests and compilation passed locally.",
+    "Before the refactor we ran the tests.",
+    "Whether CI ran the tests or not, we ran the suite locally.",
+    "The runner records whether CI ran the tests; we ran the suite.",
   ])("never publishes an incremental draft whose only summary is %j", async (summary) => {
     const { MockLanguageModelV3 } = await import("ai/test");
     const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
@@ -1125,6 +1130,50 @@ describe("runPrReview title and description", () => {
     expect(existing).toBe(prior);
     expect(options.incremental).toBe(true);
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("publishes a summary that only says whether a check ran", async () => {
+    const { MockLanguageModelV3 } = await import("ai/test");
+    const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+    mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const summary = "The runner records whether CI ran the tests.";
+    const answer = JSON.stringify({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
+      breakingChanges: [],
+      migrationNotes: null,
+    });
+    mocks.resolveModel.mockReturnValue(
+      new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text" as const, text: answer }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: 1, text: 1, reasoning: undefined },
+          },
+          warnings: [],
+        }),
+      }),
+    );
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(provider.updatePRDescription).mock.calls[0][0])).toContain(summary);
   });
 
   it.each([

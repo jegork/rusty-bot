@@ -156,7 +156,8 @@ export interface IncrementalStrategy {
   /**
    * whether target-branch commits entered the PR between the two revisions (a
    * merge of the target, or a rebase onto it), seen as the PR's merge base
-   * moving. null when it cannot be told; may throw.
+   * moving. only `false` keeps a run incremental; `true`, `null`, a thrown
+   * error, or an omitted method falls back to a full PR review.
    */
   targetMergedSince?(
     lastReviewed: string,
@@ -223,22 +224,36 @@ interface ResolvedScope {
   readAt: string | null;
 }
 
-async function detectTargetMerge(
+type MergeBaseStatus = "unchanged" | "changed" | "unknown";
+
+async function checkMergeBaseStatus(
   incremental: IncrementalStrategy,
   lastReviewed: string,
   current: string | null,
   metadata: PRMetadata,
-): Promise<boolean> {
-  if (!current || !incremental.targetMergedSince) return false;
+): Promise<MergeBaseStatus> {
+  if (!current || !incremental.targetMergedSince) {
+    log.info(
+      { lastReviewed, current, targetBranch: metadata.targetBranch },
+      "cannot verify whether the target branch was merged in; falling back to full review",
+    );
+    return "unknown";
+  }
   try {
     const merged = await incremental.targetMergedSince(lastReviewed, current, metadata);
-    if (merged === null) {
-      log.info({ lastReviewed, current }, "could not tell whether the target branch was merged in");
-    }
-    return merged === true;
+    if (merged === false) return "unchanged";
+    if (merged === true) return "changed";
+    log.info(
+      { lastReviewed, current, targetBranch: metadata.targetBranch },
+      "could not verify whether the target branch was merged in; falling back to full review",
+    );
+    return "unknown";
   } catch (err) {
-    log.warn({ err }, "failed to check for a target branch merge; treating the delta as PR code");
-    return false;
+    log.warn(
+      { err, lastReviewed, current, targetBranch: metadata.targetBranch },
+      "failed to check for a target branch merge; falling back to full review",
+    );
+    return "unknown";
   }
 }
 
@@ -268,14 +283,27 @@ async function resolveReviewScope(
     return full(`${priorRuns} incremental reviews since the last whole-PR review`);
   }
 
+  // a delta after a target merge carries the target's own changes, which are
+  // not this PR's code; only proceed incrementally when the merge base is
+  // proven unchanged
+  const mergeBaseStatus = await checkMergeBaseStatus(incremental, lastReviewed, current, metadata);
+  switch (mergeBaseStatus) {
+    case "changed":
+      return full(`${metadata.targetBranch} was merged in since the last review`);
+    case "unknown":
+      return full(
+        `could not verify whether ${metadata.targetBranch} was merged in since the last review`,
+      );
+    case "unchanged":
+      break;
+    default: {
+      const _exhaustive: never = mergeBaseStatus;
+      return _exhaustive;
+    }
+  }
+
   const delta = await incremental.getDiffSince(lastReviewed, current, metadata);
   if (!delta) return full("the changes since the last review could not be computed");
-
-  // a delta after a target merge carries the target's own changes, which are
-  // not this PR's code; the merge-base diff of the whole PR leaves them out
-  if (await detectTargetMerge(incremental, lastReviewed, current, metadata)) {
-    return full(`${metadata.targetBranch} was merged in since the last review`);
-  }
 
   return {
     scope: { mode: "incremental", reason: "re-review of new commits" },
@@ -1408,7 +1436,13 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
 
     // only a whole-PR review sees every file side by side; a delta would hide the other copies
     if (scope.mode === "full" && isDesignPassEnabled()) {
-      review = await applyDesignPass(review, reviewable, reviewMetadata, platform.maxTokens);
+      review = await applyDesignPass(
+        review,
+        reviewable,
+        reviewMetadata,
+        platform.maxTokens,
+        config.conventionFile ? { conventionFile: config.conventionFile } : undefined,
+      );
     }
     // all required model calls have finished; unblock concurrency-1 optional drafts
     releaseDeferredOptional();

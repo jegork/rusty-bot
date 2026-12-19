@@ -201,12 +201,19 @@ describe("buildPlatform", () => {
     });
 
     it("checks for a target merge between the two iterations", async () => {
-      const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
+      const targetMergedSinceIteration = vi
+        .fn()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("api down"));
       useProvider({ targetMergedSinceIteration });
+      const { incremental } = platform();
 
-      await expect(platform().incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(
-        true,
-      );
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(true);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(false);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBeNull();
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).rejects.toThrow("api down");
       expect(targetMergedSinceIteration).toHaveBeenCalledWith("6", "9");
     });
   });
@@ -674,13 +681,16 @@ describe("iteration revision checks through the real adapter", () => {
       expect(changeReads()).toEqual([]);
     });
 
+    // without a captured iteration the merge base cannot be verified, so the run reviews the
+    // whole PR at an iteration it pins itself and rechecks, and never reads an unpinned delta
     it("stops the run before any write when a marker meets an empty latest read", async () => {
       world.emptyIterationReads = 1;
       world.iterations = [at(5, "sha5"), at(7, "shaA")];
       world.onChanges = () => world.iterations.push(at(8, "shaB"));
 
-      await expect(runPrReview(platform())).rejects.toThrow(/no iteration to pin/);
-      expect(changeReads()).toEqual([]);
+      await expect(runPrReview(platform())).rejects.toThrow(/revision 7 is no longer the latest/);
+      expect(changeReads().some((u) => u.includes("$compareTo"))).toBe(false);
+      expect(changeReads().every((u) => u.includes("/iterations/7/changes?"))).toBe(true);
       expect(writes).toEqual([]);
     });
   });

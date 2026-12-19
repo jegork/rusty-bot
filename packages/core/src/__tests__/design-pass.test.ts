@@ -274,4 +274,31 @@ describe("applyDesignPass", () => {
 
     expect(result.recommendation).toBe("address_before_merge");
   });
+
+  it("forwards repo convention guidance to the design-pass judge when provided", async () => {
+    modelReturns([designFinding()]);
+    const rules = "Shared tenant helpers live in api/tenant.py.";
+
+    await applyDesignPass(review(), PATCHES, META, 10_000, { conventionFile: rules });
+
+    const [, , judgeConfig] = mocks.judgeFindings.mock.calls[0] as [
+      unknown,
+      unknown,
+      { enabled: boolean; threshold: number; conventionFile?: string },
+    ];
+    expect(judgeConfig.conventionFile).toBe(rules);
+  });
+
+  it("leaves conventionFile unset on the design-pass judge when absent", async () => {
+    modelReturns([designFinding()]);
+
+    await applyDesignPass(review(), PATCHES, META, 10_000);
+
+    const [, , judgeConfig] = mocks.judgeFindings.mock.calls[0] as [
+      unknown,
+      unknown,
+      Record<string, unknown>,
+    ];
+    expect(judgeConfig).not.toHaveProperty("conventionFile");
+  });
 });

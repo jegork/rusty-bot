@@ -644,8 +644,11 @@ describe("GitHubProvider", () => {
       );
     });
 
-    it("is null when the response has no merge base", async () => {
+    it("is null when the response has no merge base or an empty sha", async () => {
       octokit.request.mockResolvedValueOnce({ data: {} });
+      await expect(provider.getMergeBase("main", "abc")).resolves.toBeNull();
+
+      octokit.request.mockResolvedValueOnce({ data: { merge_base_commit: { sha: "" } } });
       await expect(provider.getMergeBase("main", "abc")).resolves.toBeNull();
     });
 

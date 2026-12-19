@@ -1382,9 +1382,17 @@ describe("AzureDevOpsProvider", () => {
     });
 
     it.each([
-      ["an iteration is missing", [{ id: 5, commonRefCommit: { commitId: "x" } }]],
+      ["prior iteration is missing", [{ id: 5, commonRefCommit: { commitId: "x" } }]],
+      ["current iteration is missing", [{ id: 3, commonRefCommit: { commitId: "x" } }]],
       ["a merge base is missing", [{ id: 3 }, { id: 5, commonRefCommit: { commitId: "x" } }]],
       ["a merge base is null", [{ id: 3, commonRefCommit: null }, { id: 5 }]],
+      [
+        "a merge base commitId is empty",
+        [
+          { id: 3, commonRefCommit: { commitId: "" } },
+          { id: 5, commonRefCommit: { commitId: "x" } },
+        ],
+      ],
     ])("is null when %s", async (_label, value) => {
       iterations(value);
       await expect(provider.targetMergedSinceIteration("3", "5")).resolves.toBeNull();

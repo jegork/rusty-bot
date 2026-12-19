@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RustyBotCore from "@rusty-bot/core";
 import type { FilePatch } from "@rusty-bot/core";
-import { runTriagedReview } from "@rusty-bot/core";
+import { fetchConventionFile, runTriagedReview } from "@rusty-bot/core";
 import { run } from "../cli.js";
 import type { CliArgs } from "../args.js";
 
@@ -131,5 +131,27 @@ describe("run", () => {
 
     await expect(run(args)).rejects.toThrow(/\.rusty-bot\.json/);
     expect(runTriagedReview).not.toHaveBeenCalled();
+  });
+
+  it("loads convention guidance once from the base ref and forwards it into runTriagedReview", async () => {
+    vi.mocked(fetchConventionFile).mockResolvedValueOnce("CLI target-ref rules");
+
+    await run(args);
+
+    expect(fetchConventionFile).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetchConventionFile).mock.calls[0]?.[1]).toBe("base");
+    expect(vi.mocked(runTriagedReview).mock.calls[0]?.[0].config.conventionFile).toBe(
+      "CLI target-ref rules",
+    );
+  });
+
+  it("leaves config.conventionFile unset when no convention file exists on the base ref", async () => {
+    vi.mocked(fetchConventionFile).mockResolvedValueOnce(null);
+
+    await run(args);
+
+    expect(vi.mocked(runTriagedReview).mock.calls[0]?.[0].config).not.toHaveProperty(
+      "conventionFile",
+    );
   });
 });

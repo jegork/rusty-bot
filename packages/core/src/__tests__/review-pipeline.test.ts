@@ -159,11 +159,11 @@ function makeProvider(overrides: Partial<Record<keyof GitProvider, unknown>> = {
     updatePRTitle: vi.fn().mockResolvedValue(undefined),
     getLastReviewedSha: vi.fn().mockResolvedValue(null),
     getDiffSinceSha: vi.fn().mockResolvedValue(null),
+    getMergeBase: vi.fn().mockResolvedValue("base"),
     getPriorReviewContext: vi.fn().mockResolvedValue(null),
     readDescriptionSnapshot: vi.fn(),
   };
   const provider = { ...base, ...overrides } as typeof base & {
-    getMergeBase?: ReturnType<typeof vi.fn>;
     readFullDiff?: ReturnType<typeof vi.fn>;
   };
   // by default nothing changes between capture and the write: the snapshot echoes the metadata
@@ -2175,6 +2175,7 @@ describe("runPrReview captured revision strategy", () => {
       readState: vi.fn(async () => ({ lastReviewed: null, current: "7" })),
       getDiffSince: vi.fn(async () => [PATCH]),
       marker: (current: string) => ({ lastReviewedIteration: current }),
+      targetMergedSince: vi.fn(async () => false),
       getFullDiff: vi.fn(async (current: string | null) => ({
         patches: [PATCH],
         revision: current,
@@ -2228,6 +2229,11 @@ describe("runPrReview captured revision strategy", () => {
 
     await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
       /revision 7 is no longer the latest/,
+    );
+    expect(incremental.targetMergedSince).toHaveBeenCalledWith(
+      "6",
+      "7",
+      expect.objectContaining({ targetBranch: "main" }),
     );
     expect(incremental.getDiffSince).toHaveBeenCalledWith(
       "6",
@@ -2918,6 +2924,22 @@ describe("runTriagedReview", () => {
       triageTokenCount: 5,
     });
   });
+
+  it("forwards config.conventionFile to runCascadeReview when cascade is enabled", async () => {
+    mocks.isCascadeEnabled.mockReturnValue(true);
+    mocks.runTriage.mockResolvedValue({
+      files: [{ path: PATCH.path, classification: "deep-review", reason: "r" }],
+      modelUsed: "t",
+      tokenCount: 5,
+    });
+
+    await runTriagedReview({
+      ...base,
+      config: { ...base.config, conventionFile: "cascade rules" },
+    });
+
+    expect(mocks.runCascadeReview.mock.calls[0][2].conventionFile).toBe("cascade rules");
+  });
 });
 
 describe("runPrReview risk policy", () => {
@@ -3551,6 +3573,7 @@ describe("runPrReview review scope", () => {
 
     expect(provider.getMergeBase).toHaveBeenCalledWith("main", "old");
     expect(provider.getMergeBase).toHaveBeenCalledWith("main", HEAD);
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
     expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
     expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
     expect(summary(provider)).toContain(
@@ -3577,30 +3600,208 @@ describe("runPrReview review scope", () => {
   });
 
   it.each([
-    ["one merge base is unknown", mergeBases(null, "merged")],
+    ["prior merge base is unknown", mergeBases(null, "merged")],
+    ["current merge base is unknown", mergeBases("fork", null)],
+    ["both merge bases are unknown", mergeBases(null, null)],
     ["the lookup throws", vi.fn().mockRejectedValue(new Error("api down"))],
-  ])("treats the delta as PR code when %s", async (_label, getMergeBase) => {
+    ["the provider cannot resolve merge bases", undefined],
+  ])("falls back to a full PR review when %s", async (_label, getMergeBase) => {
     const provider = makeProvider({
       getLastReviewedSha: vi.fn().mockResolvedValue("old"),
-      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH, MAIN_ONLY]),
+      getPriorReviewContext: vi.fn().mockResolvedValue(
+        prior({
+          incrementalRuns: 3,
+          unconfirmed: [
+            { file: "x.py", line: 1, severity: "warning", message: "stale", carriedRuns: 1 },
+          ],
+        }),
+      ),
       getMergeBase,
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
     });
 
     await runPrReview(makePlatform(provider));
 
-    expect(provider.getDiff).not.toHaveBeenCalled();
-    expect(reviewedPaths()).toEqual(["src/index.ts"]);
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
+    expect(provider.getDiff).toHaveBeenCalledTimes(1);
+    expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
+    expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+    expect(summary(provider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+    const postedPrior = provider.postSummaryComment.mock.calls[0][1].priorContext;
+    expect(postedPrior.incrementalRuns).toBe(0);
+    expect(postedPrior).not.toHaveProperty("unconfirmed");
+    expect(mocks.logWarn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("treating the delta as PR code"),
+    );
   });
 
-  it("stays incremental for a provider that cannot resolve merge bases", async () => {
+  it("logs a warning when merge-base lookup throws and runs the design pass on fallback", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
     const provider = makeProvider({
       getLastReviewedSha: vi.fn().mockResolvedValue("old"),
       getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getMergeBase: vi.fn().mockRejectedValue(new Error("api down")),
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
     });
 
     await runPrReview(makePlatform(provider));
 
+    expect(mocks.logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ lastReviewed: "old", current: HEAD, targetBranch: "main" }),
+      "failed to check for a target branch merge; falling back to full review",
+    );
+    expect(mocks.applyDesignPass).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not skip LLM review on an empty delta when merge base cannot be verified", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue("old"),
+      getDiffSinceSha: vi.fn().mockResolvedValue([]),
+      getMergeBase: mergeBases(null, "fork"),
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL]),
+    });
+
+    await runPrReview(makePlatform(provider));
+
+    expect(provider.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview).toHaveBeenCalledTimes(1);
+    expect(summary(provider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+  });
+
+  it("preserves the already-reviewed skip even when merge-base lookup is unavailable", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+      getMergeBase: undefined,
+    });
+
+    await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+
+    expect(provider.deleteExistingBotComments).not.toHaveBeenCalled();
     expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a full PR review when the incremental strategy has no merge-base check or no current revision", async () => {
+    const noCheckProvider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
+      getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 2 })),
+    });
+    await runPrReview(
+      makePlatform(noCheckProvider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+          getDiffSince: vi.fn().mockResolvedValue([PATCH]),
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+        },
+      }),
+    );
+    expect(noCheckProvider.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+    expect(noCheckProvider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+      lastReviewedIteration: "5",
+      priorContext: expect.objectContaining({ incrementalRuns: 0 }),
+    });
+
+    const missingCurrentProvider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL]),
+    });
+    await runPrReview(
+      makePlatform(missingCurrentProvider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: null }),
+          getDiffSince: vi.fn().mockResolvedValue([PATCH]),
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+          targetMergedSince: vi.fn().mockResolvedValue(false),
+        },
+      }),
+    );
+    expect(missingCurrentProvider.getDiff).toHaveBeenCalledTimes(1);
+    expect(summary(missingCurrentProvider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+  });
+
+  it.each([
+    ["returns null (missing prior or current base)", vi.fn().mockResolvedValue(null)],
+    ["throws an error", vi.fn().mockRejectedValue(new Error("ado api down"))],
+  ])(
+    "falls back to a full PR review on the iteration path when targetMergedSince %s",
+    async (_label, targetMergedSince) => {
+      const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
+        getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 2 })),
+      });
+      const getDiffSince = vi.fn().mockResolvedValue([PATCH]);
+
+      await runPrReview(
+        makePlatform(provider, {
+          incremental: {
+            readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+            getDiffSince,
+            marker: (current: string) => ({ lastReviewedIteration: current }),
+            targetMergedSince,
+          },
+        }),
+      );
+
+      expect(targetMergedSince).toHaveBeenCalledWith(
+        "3",
+        "5",
+        expect.objectContaining({ targetBranch: "main" }),
+      );
+      expect(getDiffSince).not.toHaveBeenCalled();
+      expect(provider.getDiff).toHaveBeenCalledTimes(1);
+      expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
+      expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+      expect(provider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+        lastReviewedIteration: "5",
+        priorContext: expect.objectContaining({ incrementalRuns: 0 }),
+      });
+      expect(summary(provider)).toContain(
+        "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+      );
+    },
+  );
+
+  it("stays incremental on the iteration path when targetMergedSince confirms false", async () => {
+    const provider = makeProvider({
+      getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 1 })),
+    });
+    const targetMergedSince = vi.fn().mockResolvedValue(false);
+    const getDiffSince = vi.fn().mockResolvedValue([PATCH]);
+
+    await runPrReview(
+      makePlatform(provider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+          getDiffSince,
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+          targetMergedSince,
+        },
+      }),
+    );
+
+    expect(targetMergedSince).toHaveBeenCalledWith(
+      "3",
+      "5",
+      expect.objectContaining({ targetBranch: "main" }),
+    );
+    expect(getDiffSince).toHaveBeenCalledWith(
+      "3",
+      "5",
+      expect.objectContaining({ targetBranch: "main", headSha: HEAD }),
+    );
+    expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(provider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+      lastReviewedIteration: "5",
+      priorContext: expect.objectContaining({ incrementalRuns: 2 }),
+    });
   });
 
   it("reviews the whole PR once the incremental run count reaches the interval", async () => {
@@ -3706,6 +3907,51 @@ describe("runPrReview design pass", () => {
   it("does not run when the flag is off", async () => {
     await runPrReview(makePlatform(makeProvider()));
     expect(mocks.applyDesignPass).not.toHaveBeenCalled();
+  });
+
+  it("passes the already-loaded target-branch convention file to applyDesignPass without duplicate reads", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+    const provider = makeProvider({
+      getFileContent: vi.fn(async (path: string, ref: string) =>
+        path === ".rusty-bot.md" && ref === "main" ? "target-branch rules" : null,
+      ),
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        description: "<!-- rusty-bot-description -->\n\n## Summary\nGenerated body",
+      }),
+    });
+
+    await runPrReview(makePlatform(provider));
+
+    const [, , metadata, , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toEqual({ conventionFile: "target-branch rules" });
+    // the design pass gets the sanitized review metadata, never the bot's own body
+    expect(metadata.description).toBe("");
+    const conventionReads = provider.getFileContent.mock.calls.filter(
+      ([path]) => path === ".rusty-bot.md",
+    );
+    expect(conventionReads).toEqual([[".rusty-bot.md", "main"]]);
+  });
+
+  it("passes no convention file to applyDesignPass when none exists on the target branch", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+
+    await runPrReview(makePlatform(makeProvider()));
+
+    const [, , , , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toBeUndefined();
   });
 });
 
@@ -4010,21 +4256,22 @@ describe("runPrReview description baseline and write guard", () => {
     },
   );
 
+  // the review's target-branch lookup keeps a stable merge base, so only the writer's ancestry fails
+  function writerAncestry(answer: () => Promise<string | null>) {
+    return {
+      getMergeBase: vi.fn((ref: string) => (ref === "main" ? Promise.resolve("base") : answer())),
+    };
+  }
+
   it.each([
-    [
-      "the earlier head is not an ancestor (a force push)",
-      { getMergeBase: vi.fn(async () => NEW) },
-    ],
-    ["the ancestry is unknown", { getMergeBase: vi.fn(async () => null) }],
+    ["the earlier head is not an ancestor (a force push)", writerAncestry(async () => NEW)],
+    ["the ancestry is unknown", writerAncestry(async () => null)],
     [
       "the ancestry check fails",
-      {
-        getMergeBase: vi.fn(async () => {
-          throw new Error("compare failed");
-        }),
-      },
+      writerAncestry(async () => {
+        throw new Error("compare failed");
+      }),
     ],
-    ["the platform cannot check ancestry", { getMergeBase: undefined }],
   ])("reads the whole PR when %s", async (_case, overrides) => {
     draft();
     const provider = incrementalProvider(generatedBody("Earlier briefing."), overrides);
@@ -4032,6 +4279,25 @@ describe("runPrReview description baseline and write guard", () => {
     await runPrReview(makePlatform(provider, { generateDescription: true }));
 
     expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+    const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("reviews and describes the whole PR when the platform cannot check merge bases", async () => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."), {
+      getMergeBase: undefined,
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(FULL_PATCHES);
+    expect(provider.postSummaryComment.mock.calls[0][0]).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
     const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
     expect(patches).toEqual(FULL_PATCHES);
     expect(prior).toBeUndefined();
@@ -4146,6 +4412,7 @@ describe("runPrReview description baseline and write guard", () => {
         readState: vi.fn(async () => ({ lastReviewed: "11", current: "12" })),
         getDiffSince: vi.fn(async () => DELTA),
         marker: (current: string) => ({ lastReviewedIteration: current }),
+        targetMergedSince: vi.fn(async () => false),
         getFullDiff: vi.fn(async (current: string | null) => ({
           patches: FULL_PATCHES,
           revision: current,

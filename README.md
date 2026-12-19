@@ -86,16 +86,16 @@ The `actions/checkout` step gives the reviewer read-only search over the PR's co
 
 **Action inputs** (secret-bearing only — everything else flows through `env:`):
 
-| Input                  | Notes                                                                                                            |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `github-token`         | Defaults to `${{ github.token }}`; the built-in token works when the `permissions:` block above is set           |
-| `anthropic-api-key`    | Required when `RUSTY_LLM_MODEL` targets an `anthropic/*` model                                                   |
-| `openai-api-key`       | Required when `RUSTY_LLM_MODEL` targets an `openai/*` model                                                      |
-| `google-api-key`       | Required when `RUSTY_LLM_MODEL` targets a `google/*` model                                                       |
-| `azure-openai-api-key` | Required when `RUSTY_LLM_MODEL` targets an `azure-openai/*` model                                                |
-| `llm-api-key`          | API key for an OpenAI-compatible endpoint (set together with `RUSTY_LLM_BASE_URL`, e.g. LiteLLM, Requesty, vLLM) |
-| `jira-api-token`       | Enable Jira ticket compliance (combine with `RUSTY_JIRA_BASE_URL` + `RUSTY_JIRA_EMAIL` env)                      |
-| `linear-api-key`       | Enable Linear ticket compliance                                                                                  |
+| Input | Notes |
+|---|---|
+| `github-token` | Defaults to `${{ github.token }}`; the built-in token works when the `permissions:` block above is set |
+| `anthropic-api-key` | Required when `RUSTY_LLM_MODEL` targets an `anthropic/*` model |
+| `openai-api-key` | Required when `RUSTY_LLM_MODEL` targets an `openai/*` model |
+| `google-api-key` | Required when `RUSTY_LLM_MODEL` targets a `google/*` model |
+| `azure-openai-api-key` | Required when `RUSTY_LLM_MODEL` targets an `azure-openai/*` model |
+| `llm-api-key` | API key for an OpenAI-compatible endpoint (set together with `RUSTY_LLM_BASE_URL`, e.g. LiteLLM, Requesty, vLLM) |
+| `jira-api-token` | Enable Jira ticket compliance (combine with `RUSTY_JIRA_BASE_URL` + `RUSTY_JIRA_EMAIL` env) |
+| `linear-api-key` | Enable Linear ticket compliance |
 
 Everything else — `RUSTY_REVIEW_STYLE`, `RUSTY_FOCUS_AREAS`, `RUSTY_LLM_MODEL`, `RUSTY_JUDGE_*`, `RUSTY_LLM_TRIAGE_MODEL`, temperatures, `RUSTY_OPENGREP_RULES`, `RUSTY_REVIEW_DRAFTS`, etc. — is set per-step via `env:`. See the env-var table below for the full list.
 
@@ -194,17 +194,17 @@ The CLI reuses the same review engine, prompts, triage, MCP wiring, convention-f
 
 **Flags:**
 
-| Flag                 | Description                                                                | Default    |
-| -------------------- | -------------------------------------------------------------------------- | ---------- |
-| `--repo <path>`      | path to the git repo                                                       | cwd        |
-| `--base <ref>`       | base ref to diff against                                                   | `main`     |
-| `--head <ref>`       | head ref to review                                                         | `HEAD`     |
-| `--style <style>`    | `strict` \| `balanced` \| `lenient` \| `roast` \| `thorough`               | `balanced` |
-| `--focus <list>`     | comma-separated focus areas (`security,performance,bugs,style,tests,docs`) | all        |
-| `--ignore <list>`    | comma-separated glob patterns to skip                                      | —          |
-| `--format <fmt>`     | `markdown` or `json`                                                       | `markdown` |
-| `--fail-on-critical` | exit non-zero when any critical finding is present                         | off        |
-| `-h`, `--help`       | show help text                                                             | —          |
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--repo <path>` | path to the git repo | cwd |
+| `--base <ref>` | base ref to diff against | `main` |
+| `--head <ref>` | head ref to review | `HEAD` |
+| `--style <style>` | `strict` \| `balanced` \| `lenient` \| `roast` \| `thorough` | `balanced` |
+| `--focus <list>` | comma-separated focus areas (`security,performance,bugs,style,tests,docs`) | all |
+| `--ignore <list>` | comma-separated glob patterns to skip | — |
+| `--format <fmt>` | `markdown` or `json` | `markdown` |
+| `--fail-on-critical` | exit non-zero when any critical finding is present | off |
+| `-h`, `--help` | show help text | — |
 
 **Environment:**
 
@@ -218,90 +218,89 @@ The CLI reads the same env vars as the other harnesses — `RUSTY_LLM_MODEL`, th
 
 ### Environment Variables
 
-| Variable                             | Description                                                                                                                                                                                                                                                                                                                                                                                                                                            | Default                                 |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- |
-| `RUSTY_LLM_MODEL`                    | LLM model in `provider/model` format. `openrouter/*` and `azure-openai/*` models accept an optional `:<effort>` suffix, see [Reasoning effort](#reasoning-effort)                                                                                                                                                                                                                                                                                      | `anthropic/claude-sonnet-4-20250514`    |
-| `OPENAI_API_KEY`                     | OpenAI API key                                                                                                                                                                                                                                                                                                                                                                                                                                         | —                                       |
-| `ANTHROPIC_API_KEY`                  | Anthropic API key                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                                       |
-| `GOOGLE_GENERATIVE_AI_API_KEY`       | Google AI API key                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                                       |
-| `RUSTY_REVIEW_STYLE`                 | default review style                                                                                                                                                                                                                                                                                                                                                                                                                                   | `balanced`                              |
-| `RUSTY_FOCUS_AREAS`                  | comma-separated focus areas                                                                                                                                                                                                                                                                                                                                                                                                                            | all enabled                             |
-| `RUSTY_IGNORE_PATTERNS`              | comma-separated glob patterns to skip                                                                                                                                                                                                                                                                                                                                                                                                                  | —                                       |
-| `RUSTY_FAIL_ON_CRITICAL`             | exit 1 on critical findings (pipeline/action mode)                                                                                                                                                                                                                                                                                                                                                                                                     | `true`                                  |
-| `RUSTY_REVIEW_DRAFTS`                | review draft PRs in GitHub Action mode                                                                                                                                                                                                                                                                                                                                                                                                                 | `false`                                 |
-| `RUSTY_INCREMENTAL_REVIEW`           | review only the diff since the last reviewed commit (GitHub, GitLab) or PR iteration (Azure DevOps); previous summary + findings are carried forward as context                                                                                                                                                                                                                                                                                        | `true`                                  |
-| `RUSTY_LLM_HEADERS_TIMEOUT_MS`       | undici headers timeout for outbound `fetch` (LLM router + provider APIs) — raised above the 300s default to accommodate slow upstream models on large prompts                                                                                                                                                                                                                                                                                          | `600000`                                |
-| `RUSTY_LLM_BODY_TIMEOUT_MS`          | undici body timeout for outbound `fetch`; resets per chunk so generations longer than this still complete as long as chunks keep arriving                                                                                                                                                                                                                                                                                                              | `600000`                                |
-| `RUSTY_OLLAMA_BASE_URL`              | base URL for the `ollama/*` provider — set to `https://ollama.com` for [Ollama Cloud](https://ollama.com), or a remote host for self-hosted Ollama                                                                                                                                                                                                                                                                                                     | `http://127.0.0.1:11434`                |
-| `RUSTY_OLLAMA_API_KEY`               | bearer token for the `ollama/*` provider (required for Ollama Cloud, ignored for unauthenticated local instances); falls back to `OLLAMA_API_KEY`                                                                                                                                                                                                                                                                                                      | —                                       |
-| `RUSTY_LOG_AGENT_STEPS`              | when `true`, log a line per agent step (`stepNumber`, `finishReason`, `toolCallCount`, `toolNames`, token usage); diagnostic for slow / tool-looping passes                                                                                                                                                                                                                                                                                            | `false`                                 |
-| `RUSTY_LOG_RAW_FINDINGS`             | when `true`, log each consensus pass's findings before clustering (file/line/severity/category/message); diagnostic for tuning Jaccard / line-proximity thresholds                                                                                                                                                                                                                                                                                     | `false`                                 |
-| `RUSTY_LOG_RAW_FINDINGS_FILE`        | with `RUSTY_LOG_RAW_FINDINGS=true`, also append the per-pass and cluster records (with each cluster's variants) to this path as NDJSON, regardless of `LOG_LEVEL`; write failures only warn                                                                                                                                                                                                                                                            | —                                       |
-| `RUSTY_CONSENSUS_PASSES`             | consensus pass count when the repo config does not set `consensusPasses` (integer 1-5; anything else warns and uses the default)                                                                                                                                                                                                                                                                                                                       | `3`                                     |
-| `RUSTY_CONSENSUS_THRESHOLD`          | votes needed for a finding to survive when the repo config does not set `consensusThreshold` (integer >= 1, clamped to the pass count)                                                                                                                                                                                                                                                                                                                 | majority                                |
-| `RUSTY_CLUSTER_LINE_WINDOW`          | max line distance for findings to join one cluster                                                                                                                                                                                                                                                                                                                                                                                                     | `5`                                     |
-| `RUSTY_CLUSTER_JACCARD`              | message Jaccard similarity needed to cluster findings of different categories (0-1; values outside use the default)                                                                                                                                                                                                                                                                                                                                    | `0.3`                                   |
-| `RUSTY_CLUSTER_CATEGORY_JACCARD`     | message Jaccard similarity needed to cluster findings of the same category (0-1; values outside use the default)                                                                                                                                                                                                                                                                                                                                       | `0.2`                                   |
-| `RUSTY_LOG_JUDGE_SCORES`             | when `true`, log every judge evaluation (not just rejections) at info level — file/line/severity/category/confidence/accepted/defaulted/reasoning; diagnostic for calibrating `RUSTY_JUDGE_THRESHOLD`                                                                                                                                                                                                                                                  | `false`                                 |
-| `RUSTY_JIRA_BASE_URL`                | Jira instance URL                                                                                                                                                                                                                                                                                                                                                                                                                                      | —                                       |
-| `RUSTY_JIRA_EMAIL`                   | Jira auth email                                                                                                                                                                                                                                                                                                                                                                                                                                        | —                                       |
-| `RUSTY_JIRA_API_TOKEN`               | Jira API token                                                                                                                                                                                                                                                                                                                                                                                                                                         | —                                       |
-| `RUSTY_LINEAR_API_KEY`               | Linear API key                                                                                                                                                                                                                                                                                                                                                                                                                                         | —                                       |
-| `RUSTY_GITLAB_TOKEN`                 | GitLab project/personal access token (`api` scope) used by the GitLab CI job                                                                                                                                                                                                                                                                                                                                                                           | falls back to `CI_JOB_TOKEN`            |
-| `RUSTY_GITLAB_API_URL`               | GitLab API v4 base URL (override for self-hosted; defaults to `CI_API_V4_URL`)                                                                                                                                                                                                                                                                                                                                                                         | —                                       |
-| `RUSTY_GITLAB_PROJECT_PATH`          | Override `CI_PROJECT_PATH` when invoking the GitLab CLI outside of GitLab CI                                                                                                                                                                                                                                                                                                                                                                           | —                                       |
-| `RUSTY_GITLAB_MR_IID`                | Override `CI_MERGE_REQUEST_IID` when invoking the GitLab CLI outside of GitLab CI                                                                                                                                                                                                                                                                                                                                                                      | —                                       |
-| `AZURE_OPENAI_API_KEY`               | Azure OpenAI API key (or `AZURE_API_KEY`)                                                                                                                                                                                                                                                                                                                                                                                                              | —                                       |
-| `AZURE_OPENAI_RESOURCE_NAME`         | Azure OpenAI resource name                                                                                                                                                                                                                                                                                                                                                                                                                             | —                                       |
-| `RUSTY_AZURE_RESOURCE_NAME`          | Azure OpenAI resource (managed identity mode)                                                                                                                                                                                                                                                                                                                                                                                                          | —                                       |
-| `RUSTY_AZURE_DEPLOYMENT`             | Azure OpenAI deployment (managed identity mode)                                                                                                                                                                                                                                                                                                                                                                                                        | —                                       |
-| `RUSTY_AZURE_FOUNDRY_RESOURCE_NAME`  | Azure AI Foundry resource for non-OpenAI models (managed identity mode)                                                                                                                                                                                                                                                                                                                                                                                | —                                       |
-| `RUSTY_AZURE_FOUNDRY_DEPLOYMENT`     | Azure AI Foundry deployment for non-OpenAI models (managed identity mode)                                                                                                                                                                                                                                                                                                                                                                              | —                                       |
-| `RUSTY_AZURE_ANTHROPIC_BASE_URL`     | Azure AI Foundry Anthropic endpoint (e.g. `https://<resource>.services.ai.azure.com/anthropic/v1`)                                                                                                                                                                                                                                                                                                                                                     | —                                       |
-| `RUSTY_AZURE_ANTHROPIC_API_KEY`      | Foundry API key for the Anthropic deployment (or `AZURE_ANTHROPIC_API_KEY`)                                                                                                                                                                                                                                                                                                                                                                            | —                                       |
-| `RUSTY_AZURE_ANTHROPIC_DEPLOYMENT`   | Foundry deployment name (managed identity / Entra ID mode)                                                                                                                                                                                                                                                                                                                                                                                             | —                                       |
-| `RUSTY_LLM_BASE_URL`                 | OpenAI-compatible endpoint URL (e.g. LiteLLM)                                                                                                                                                                                                                                                                                                                                                                                                          | —                                       |
-| `RUSTY_LLM_API_KEY`                  | API key for custom endpoint                                                                                                                                                                                                                                                                                                                                                                                                                            | —                                       |
-| `RUSTY_JUDGE_ENABLED`                | enable post-generation judge/filter pass                                                                                                                                                                                                                                                                                                                                                                                                               | `false`                                 |
-| `RUSTY_JUDGE_THRESHOLD`              | minimum confidence score (0–10) to keep a finding                                                                                                                                                                                                                                                                                                                                                                                                      | `6`                                     |
-| `RUSTY_JUDGE_MODEL`                  | model for the judge (can be cheaper than reviewer)                                                                                                                                                                                                                                                                                                                                                                                                     | same as `RUSTY_LLM_MODEL`               |
-| `RUSTY_DESIGN_PASS`                  | when `true`, whole-PR reviews add one call that looks only for cross-file design problems; needs the judge. See [Design consistency pass](#design-consistency-pass)                                                                                                                                                                                                                                                                                    | `false`                                 |
-| `RUSTY_LLM_TRIAGE_MODEL`             | LLM model for triage classification (enables cascading)                                                                                                                                                                                                                                                                                                                                                                                                | —                                       |
-| `RUSTY_CASCADE_ENABLED`              | explicitly enable/disable cascading (`true`/`false`)                                                                                                                                                                                                                                                                                                                                                                                                   | auto (enabled when triage model is set) |
-| `RUSTY_OPENGREP_RULES`               | OpenGrep config string (ruleset or path to rule file)                                                                                                                                                                                                                                                                                                                                                                                                  | `auto`                                  |
-| `RUSTY_CODEGRAPH`                    | experimental: when `true`, index the PR head with CodeGraph and give deep-review passes the `exploreCode` and `findSymbol` tools, see [CodeGraph Tools](#codegraph-tools-experimental)                                                                                                                                                                                                                                                                 | `false`                                 |
-| `RUSTY_SKILLS`                       | set to `false` to skip [repository skill](#repository-skills) discovery whatever `.rusty-bot.json` says                                                                                                                                                                                                                                                                                                                                                | on                                      |
-| `RUSTY_CODEGRAPH_INDEX_TIMEOUT_MS`   | how long indexing may take before the review continues without the CodeGraph tools                                                                                                                                                                                                                                                                                                                                                                     | `120000`                                |
-| `RUSTY_GENERATE_DESCRIPTION`         | generate PR description when empty/placeholder                                                                                                                                                                                                                                                                                                                                                                                                         | `false`                                 |
-| `RUSTY_DESCRIPTION_MAX_STEPS`        | lowers the description writer's adaptive cap on model rounds (whole numbers `1`–`12`; `1` turns its tools off; other values are ignored), see [PR Description Generation](#pr-description-generation)                                                                                                                                                                                                                                                  | adaptive                                |
-| `RUSTY_RENAME_TITLE_TO_CONVENTIONAL` | rewrite non-conventional PR titles into Conventional Commits format                                                                                                                                                                                                                                                                                                                                                                                    | `false`                                 |
-| `RUSTY_FLAG_SCOPE_CREEP`             | list changes that fall outside the PR's stated intent in a "Scope Creep" section of the summary comment                                                                                                                                                                                                                                                                                                                                                | `false`                                 |
-| `RUSTY_RISK_ASSESSMENT`              | ask the review to rate the PR's risk (who is affected, how a defect would be noticed, whether a redeploy undoes it) and compare it with the author's `risk:` label. The label comparison needs a provider with label support (Azure DevOps today); other platforms get the assessment in the summary. Fallback for repos without a `risk` section in `.rusty-bot.json`                                                                                 | `false`                                 |
-| `RUSTY_RISK_LABEL_PREFIX`            | PR label prefix the author's level is read from (`risk:low`, `risk:medium`, `risk:high`)                                                                                                                                                                                                                                                                                                                                                               | `risk:`                                 |
-| `RUSTY_RISK_REQUIRE_LABEL`           | with risk assessment on, exit 1 when the PR carries no (or more than one) risk label                                                                                                                                                                                                                                                                                                                                                                   | `true`                                  |
-| `RUSTY_LLM_MAX_RETRIES`              | application-level retries on transient LLM errors (max 2)                                                                                                                                                                                                                                                                                                                                                                                              | `2`                                     |
-| `RUSTY_LLM_MAX_STEPS`                | cap on multi-step tool-using trajectories per review pass. The final allowed step is forced to `toolChoice: "none"` so the model has to emit text (and therefore structured output), which avoids tool-happy models — Anthropic in particular — terminating with `finishReason: "tool-calls"` and zero text. Unset, empty or invalid = 20. The cap is the only bound on the tool loop, so there is always one.                                         | `20`                                    |
-| `RUSTY_REVIEW_PASS_TIMEOUT_MS`       | wall-clock budget in milliseconds for one review pass, including its retries. A pass that runs out of time is aborted and counts as failed, so consensus continues with the surviving passes. Unset, empty, non-numeric or below `1` = `480000` (8 minutes).                                                                                                                                                                                           | `480000`                                |
-| `RUSTY_REVIEW_DEADLINE_MS`           | optional review-wide budget in milliseconds, measured from the start of the review. Every pass gets at most the time remaining; skim files whose pass hit the deadline are reported as not reviewed instead of being promoted to the deep tier. Unset or invalid = no deadline.                                                                                                                                                                        | unset                                   |
-| `RUSTY_MODEL_CONCURRENCY`            | max concurrent in-flight LLM requests per review run (integers `1`–`32`; empty or invalid = `4`). When greater than `1`, one slot is reserved for review work so optional title and description generation never crowd out review calls; waiting review calls dispatch ahead of optional ones. At `1`, optional title and description model calls are deferred until required review model work finishes so they cannot eat into the review timeout.   | `4`                                     |
-| `RUSTY_LLM_STRUCTURING_MODEL`        | model id for a separate structuring pass (e.g. `azure-openai/gpt-5.4-mini`). When set, the review model writes freeform prose with tools available and no schema pressure, and a cheap structuring model translates the prose into the required JSON. Eliminates the entire class of "model terminates with tool-calls and zero text" failures since the review model is no longer on the schema-output path. Adds one cheap LLM call per review pass. | —                                       |
-| `RUSTY_LLM_JSON_PROMPT_INJECTION`    | comma-separated model IDs (or `prefix*` wildcards) to force-on prompt-injected JSON output, overriding the auto-detected default                                                                                                                                                                                                                                                                                                                       | —                                       |
-| `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT` | comma-separated model IDs (or `prefix*` wildcards) to force-on native `json_schema` structured output, overriding the auto-detected default                                                                                                                                                                                                                                                                                                            | —                                       |
-| `RUSTY_LLM_DISABLE_THINKING`         | comma-separated `azure-foundry/<deployment>` IDs (or `prefix*` wildcards) to send `thinking: { type: "disabled" }` on chat-completions requests. Useful for Moonshot Kimi K2 deployments whose thinking trace eats the output budget and causes JSON truncation. Only takes effect on `azure-foundry/*` configs.                                                                                                                                       | —                                       |
-| `RUSTY_LLM_TEMPERATURE`              | global LLM temperature                                                                                                                                                                                                                                                                                                                                                                                                                                 | provider default                        |
-| `RUSTY_LLM_TOP_P`                    | global LLM top-p                                                                                                                                                                                                                                                                                                                                                                                                                                       | provider default                        |
-| `RUSTY_REVIEW_TEMPERATURE`           | temperature override for the review agent                                                                                                                                                                                                                                                                                                                                                                                                              | `RUSTY_LLM_TEMPERATURE`                 |
-| `RUSTY_TRIAGE_TEMPERATURE`           | temperature override for the triage agent                                                                                                                                                                                                                                                                                                                                                                                                              | `RUSTY_LLM_TEMPERATURE`                 |
-| `RUSTY_JUDGE_TEMPERATURE`            | temperature override for the judge agent                                                                                                                                                                                                                                                                                                                                                                                                               | `RUSTY_LLM_TEMPERATURE`                 |
-| `RUSTY_DESCRIPTION_TEMPERATURE`      | temperature override for the description agent                                                                                                                                                                                                                                                                                                                                                                                                         | `RUSTY_LLM_TEMPERATURE`                 |
-| `RUSTY_TITLE_TEMPERATURE`            | temperature override for the title-rename agent                                                                                                                                                                                                                                                                                                                                                                                                        | `RUSTY_LLM_TEMPERATURE`                 |
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `RUSTY_LLM_MODEL` | LLM model in `provider/model` format. `openrouter/*` and `azure-openai/*` models accept an optional `:<effort>` suffix, see [Reasoning effort](#reasoning-effort) | `anthropic/claude-sonnet-4-20250514` |
+| `OPENAI_API_KEY` | OpenAI API key | — |
+| `ANTHROPIC_API_KEY` | Anthropic API key | — |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | Google AI API key | — |
+| `RUSTY_REVIEW_STYLE` | default review style | `balanced` |
+| `RUSTY_FOCUS_AREAS` | comma-separated focus areas | all enabled |
+| `RUSTY_IGNORE_PATTERNS` | comma-separated glob patterns to skip | — |
+| `RUSTY_FAIL_ON_CRITICAL` | exit 1 on critical findings (pipeline/action mode) | `true` |
+| `RUSTY_REVIEW_DRAFTS` | review draft PRs in GitHub Action mode | `false` |
+| `RUSTY_INCREMENTAL_REVIEW` | review only the diff since the last reviewed commit (GitHub, GitLab) or PR iteration (Azure DevOps); previous summary + findings are carried forward as context | `true` |
+| `RUSTY_LLM_HEADERS_TIMEOUT_MS` | undici headers timeout for outbound `fetch` (LLM router + provider APIs) — raised above the 300s default to accommodate slow upstream models on large prompts | `600000` |
+| `RUSTY_LLM_BODY_TIMEOUT_MS` | undici body timeout for outbound `fetch`; resets per chunk so generations longer than this still complete as long as chunks keep arriving | `600000` |
+| `RUSTY_OLLAMA_BASE_URL` | base URL for the `ollama/*` provider — set to `https://ollama.com` for [Ollama Cloud](https://ollama.com), or a remote host for self-hosted Ollama | `http://127.0.0.1:11434` |
+| `RUSTY_OLLAMA_API_KEY` | bearer token for the `ollama/*` provider (required for Ollama Cloud, ignored for unauthenticated local instances); falls back to `OLLAMA_API_KEY` | — |
+| `RUSTY_LOG_AGENT_STEPS` | when `true`, log a line per agent step (`stepNumber`, `finishReason`, `toolCallCount`, `toolNames`, token usage); diagnostic for slow / tool-looping passes | `false` |
+| `RUSTY_LOG_RAW_FINDINGS` | when `true`, log each consensus pass's findings before clustering (file/line/severity/category/message); diagnostic for tuning Jaccard / line-proximity thresholds | `false` |
+| `RUSTY_LOG_RAW_FINDINGS_FILE` | with `RUSTY_LOG_RAW_FINDINGS=true`, also append the per-pass and cluster records (with each cluster's variants) to this path as NDJSON, regardless of `LOG_LEVEL`; write failures only warn | — |
+| `RUSTY_CONSENSUS_PASSES` | consensus pass count when the repo config does not set `consensusPasses` (integer 1-5; anything else warns and uses the default) | `3` |
+| `RUSTY_CONSENSUS_THRESHOLD` | votes needed for a finding to survive when the repo config does not set `consensusThreshold` (integer >= 1, clamped to the pass count) | majority |
+| `RUSTY_CLUSTER_LINE_WINDOW` | max line distance for findings to join one cluster | `5` |
+| `RUSTY_CLUSTER_JACCARD` | message Jaccard similarity needed to cluster findings of different categories (0-1; values outside use the default) | `0.3` |
+| `RUSTY_CLUSTER_CATEGORY_JACCARD` | message Jaccard similarity needed to cluster findings of the same category (0-1; values outside use the default) | `0.2` |
+| `RUSTY_LOG_JUDGE_SCORES` | when `true`, log every judge evaluation (not just rejections) at info level — file/line/severity/category/confidence/accepted/defaulted/reasoning; diagnostic for calibrating `RUSTY_JUDGE_THRESHOLD` | `false` |
+| `RUSTY_JIRA_BASE_URL` | Jira instance URL | — |
+| `RUSTY_JIRA_EMAIL` | Jira auth email | — |
+| `RUSTY_JIRA_API_TOKEN` | Jira API token | — |
+| `RUSTY_LINEAR_API_KEY` | Linear API key | — |
+| `RUSTY_GITLAB_TOKEN` | GitLab project/personal access token (`api` scope) used by the GitLab CI job | falls back to `CI_JOB_TOKEN` |
+| `RUSTY_GITLAB_API_URL` | GitLab API v4 base URL (override for self-hosted; defaults to `CI_API_V4_URL`) | — |
+| `RUSTY_GITLAB_PROJECT_PATH` | Override `CI_PROJECT_PATH` when invoking the GitLab CLI outside of GitLab CI | — |
+| `RUSTY_GITLAB_MR_IID` | Override `CI_MERGE_REQUEST_IID` when invoking the GitLab CLI outside of GitLab CI | — |
+| `AZURE_OPENAI_API_KEY` | Azure OpenAI API key (or `AZURE_API_KEY`) | — |
+| `AZURE_OPENAI_RESOURCE_NAME` | Azure OpenAI resource name | — |
+| `RUSTY_AZURE_RESOURCE_NAME` | Azure OpenAI resource (managed identity mode) | — |
+| `RUSTY_AZURE_DEPLOYMENT` | Azure OpenAI deployment (managed identity mode) | — |
+| `RUSTY_AZURE_FOUNDRY_RESOURCE_NAME` | Azure AI Foundry resource for non-OpenAI models (managed identity mode) | — |
+| `RUSTY_AZURE_FOUNDRY_DEPLOYMENT` | Azure AI Foundry deployment for non-OpenAI models (managed identity mode) | — |
+| `RUSTY_AZURE_ANTHROPIC_BASE_URL` | Azure AI Foundry Anthropic endpoint (e.g. `https://<resource>.services.ai.azure.com/anthropic/v1`) | — |
+| `RUSTY_AZURE_ANTHROPIC_API_KEY` | Foundry API key for the Anthropic deployment (or `AZURE_ANTHROPIC_API_KEY`) | — |
+| `RUSTY_AZURE_ANTHROPIC_DEPLOYMENT` | Foundry deployment name (managed identity / Entra ID mode) | — |
+| `RUSTY_LLM_BASE_URL` | OpenAI-compatible endpoint URL (e.g. LiteLLM) | — |
+| `RUSTY_LLM_API_KEY` | API key for custom endpoint | — |
+| `RUSTY_JUDGE_ENABLED` | enable post-generation judge/filter pass | `false` |
+| `RUSTY_JUDGE_THRESHOLD` | minimum confidence score (0–10) to keep a finding | `6` |
+| `RUSTY_JUDGE_MODEL` | model for the judge (can be cheaper than reviewer) | same as `RUSTY_LLM_MODEL` |
+| `RUSTY_DESIGN_PASS` | when `true`, whole-PR reviews add one call that looks only for cross-file design problems; needs the judge. See [Design consistency pass](#design-consistency-pass) | `false` |
+| `RUSTY_LLM_TRIAGE_MODEL` | LLM model for triage classification (enables cascading) | — |
+| `RUSTY_CASCADE_ENABLED` | explicitly enable/disable cascading (`true`/`false`) | auto (enabled when triage model is set) |
+| `RUSTY_OPENGREP_RULES` | OpenGrep config string (ruleset or path to rule file) | `auto` |
+| `RUSTY_CODEGRAPH` | experimental: when `true`, index the PR head with CodeGraph and give deep-review passes the `exploreCode` and `findSymbol` tools, see [CodeGraph Tools](#codegraph-tools-experimental) | `false` |
+| `RUSTY_SKILLS` | set to `false` to skip [repository skill](#repository-skills) discovery whatever `.rusty-bot.json` says | on |
+| `RUSTY_CODEGRAPH_INDEX_TIMEOUT_MS` | how long indexing may take before the review continues without the CodeGraph tools | `120000` |
+| `RUSTY_GENERATE_DESCRIPTION` | generate PR description when empty/placeholder | `false` |
+| `RUSTY_DESCRIPTION_MAX_STEPS` | lowers the description writer's adaptive cap on model rounds (whole numbers `1`–`12`; `1` turns its tools off; other values are ignored), see [PR Description Generation](#pr-description-generation) | adaptive |
+| `RUSTY_RENAME_TITLE_TO_CONVENTIONAL` | rewrite non-conventional PR titles into Conventional Commits format | `false` |
+| `RUSTY_FLAG_SCOPE_CREEP` | list changes that fall outside the PR's stated intent in a "Scope Creep" section of the summary comment | `false` |
+| `RUSTY_RISK_ASSESSMENT` | ask the review to rate the PR's risk (who is affected, how a defect would be noticed, whether a redeploy undoes it) and compare it with the author's `risk:` label. The label comparison needs a provider with label support (Azure DevOps today); other platforms get the assessment in the summary. Fallback for repos without a `risk` section in `.rusty-bot.json` | `false` |
+| `RUSTY_RISK_LABEL_PREFIX` | PR label prefix the author's level is read from (`risk:low`, `risk:medium`, `risk:high`) | `risk:` |
+| `RUSTY_RISK_REQUIRE_LABEL` | with risk assessment on, exit 1 when the PR carries no (or more than one) risk label | `true` |
+| `RUSTY_LLM_MAX_RETRIES` | application-level retries on transient LLM errors (max 2) | `2` |
+| `RUSTY_LLM_MAX_STEPS` | cap on multi-step tool-using trajectories per review pass. The final allowed step is forced to `toolChoice: "none"` so the model has to emit text (and therefore structured output), which avoids tool-happy models — Anthropic in particular — terminating with `finishReason: "tool-calls"` and zero text. Unset, empty or invalid = 20. The cap is the only bound on the tool loop, so there is always one. | `20` |
+| `RUSTY_REVIEW_PASS_TIMEOUT_MS` | wall-clock budget in milliseconds for one review pass, including its retries. A pass that runs out of time is aborted and counts as failed, so consensus continues with the surviving passes. Unset, empty, non-numeric or below `1` = `480000` (8 minutes). | `480000` |
+| `RUSTY_REVIEW_DEADLINE_MS` | optional review-wide budget in milliseconds, measured from the start of the review. Every pass gets at most the time remaining; skim files whose pass hit the deadline are reported as not reviewed instead of being promoted to the deep tier. Unset or invalid = no deadline. | unset |
+| `RUSTY_MODEL_CONCURRENCY` | max concurrent in-flight LLM requests per review run (integers `1`–`32`; empty or invalid = `4`). When greater than `1`, one slot is reserved for review work so optional title and description generation never crowd out review calls; waiting review calls dispatch ahead of optional ones. At `1`, optional title and description model calls are deferred until required review model work finishes so they cannot eat into the review timeout. | `4` |
+| `RUSTY_LLM_STRUCTURING_MODEL` | model id for a separate structuring pass (e.g. `azure-openai/gpt-5.4-mini`). When set, the review model writes freeform prose with tools available and no schema pressure, and a cheap structuring model translates the prose into the required JSON. Eliminates the entire class of "model terminates with tool-calls and zero text" failures since the review model is no longer on the schema-output path. Adds one cheap LLM call per review pass. | — |
+| `RUSTY_LLM_JSON_PROMPT_INJECTION` | comma-separated model IDs (or `prefix*` wildcards) to force-on prompt-injected JSON output, overriding the auto-detected default | — |
+| `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT` | comma-separated model IDs (or `prefix*` wildcards) to force-on native `json_schema` structured output, overriding the auto-detected default | — |
+| `RUSTY_LLM_DISABLE_THINKING` | comma-separated `azure-foundry/<deployment>` IDs (or `prefix*` wildcards) to send `thinking: { type: "disabled" }` on chat-completions requests. Useful for Moonshot Kimi K2 deployments whose thinking trace eats the output budget and causes JSON truncation. Only takes effect on `azure-foundry/*` configs. | — |
+| `RUSTY_LLM_TEMPERATURE` | global LLM temperature | provider default |
+| `RUSTY_LLM_TOP_P` | global LLM top-p | provider default |
+| `RUSTY_REVIEW_TEMPERATURE` | temperature override for the review agent | `RUSTY_LLM_TEMPERATURE` |
+| `RUSTY_TRIAGE_TEMPERATURE` | temperature override for the triage agent | `RUSTY_LLM_TEMPERATURE` |
+| `RUSTY_JUDGE_TEMPERATURE` | temperature override for the judge agent | `RUSTY_LLM_TEMPERATURE` |
+| `RUSTY_DESCRIPTION_TEMPERATURE` | temperature override for the description agent | `RUSTY_LLM_TEMPERATURE` |
+| `RUSTY_TITLE_TEMPERATURE` | temperature override for the title-rename agent | `RUSTY_LLM_TEMPERATURE` |
 
 ### LLM Provider Configuration
 
 Rusty Bot supports eight ways to connect to an LLM, resolved in this order:
 
 **1. Azure OpenAI with API key** — for Azure AI Foundry GPT deployments:
-
 ```bash
 RUSTY_LLM_MODEL=azure-openai/gpt-5.3-codex
 AZURE_OPENAI_API_KEY=your-key
@@ -311,7 +310,6 @@ AZURE_OPENAI_RESOURCE_NAME=ai-code-review-foundry
 The resource name is the subdomain from your endpoint URL (e.g. `https://ai-code-review-foundry.cognitiveservices.azure.com` → `ai-code-review-foundry`). Uses `@ai-sdk/azure` directly with the Responses API (`/v1/responses`).
 
 **2. Azure OpenAI with Managed Identity** — no API keys needed when running on Azure:
-
 ```bash
 RUSTY_AZURE_RESOURCE_NAME=my-openai-resource
 RUSTY_AZURE_DEPLOYMENT=gpt-4o
@@ -320,7 +318,6 @@ RUSTY_AZURE_DEPLOYMENT=gpt-4o
 Uses `DefaultAzureCredential` from `@azure/identity`, which automatically picks up managed identity in Azure VMs, AKS, App Service, Azure Functions, and Azure Pipelines. Also works with `az login` locally.
 
 **3. Non-OpenAI models on Azure AI Foundry with API key** — Kimi, Llama, Mistral, etc. served from the Foundry endpoint but only reachable via Chat Completions:
-
 ```bash
 RUSTY_LLM_MODEL=azure-foundry/Kimi-K2.6
 AZURE_OPENAI_API_KEY=your-key
@@ -330,7 +327,6 @@ AZURE_OPENAI_RESOURCE_NAME=ai-code-review-foundry
 Identical config to `azure-openai/`, but routes through `/v1/chat/completions` instead of `/v1/responses` because non-OpenAI Foundry models don't support the Responses API. Use this prefix whenever the deployment isn't a first-party OpenAI model.
 
 **4. Non-OpenAI models on Azure AI Foundry with Managed Identity**:
-
 ```bash
 RUSTY_AZURE_FOUNDRY_RESOURCE_NAME=ai-code-review-foundry
 RUSTY_AZURE_FOUNDRY_DEPLOYMENT=Kimi-K2.6
@@ -339,7 +335,6 @@ RUSTY_AZURE_FOUNDRY_DEPLOYMENT=Kimi-K2.6
 Same `DefaultAzureCredential` path as the OpenAI MI mode, but kept on separate env vars so the two can coexist on the same machine.
 
 **5. Anthropic on Azure AI Foundry with API key** — for Claude deployments served from Foundry's Models-as-a-Service:
-
 ```bash
 RUSTY_LLM_MODEL=azure-anthropic/claude-sonnet-4-5
 RUSTY_AZURE_ANTHROPIC_BASE_URL=https://my-foundry.services.ai.azure.com/anthropic/v1
@@ -349,7 +344,6 @@ RUSTY_AZURE_ANTHROPIC_API_KEY=your-foundry-key
 The deployment after `azure-anthropic/` must match the deployment name in Foundry. The base URL is the resource's Anthropic endpoint up to and including `/v1` — `@ai-sdk/anthropic` appends `/messages` itself. Uses `@ai-sdk/anthropic` with a custom `baseURL`, so Anthropic features like prompt caching and tool use work unchanged.
 
 **6. Anthropic on Azure AI Foundry with Entra ID** — managed identity / `az login`, no API key:
-
 ```bash
 RUSTY_AZURE_ANTHROPIC_BASE_URL=https://my-foundry.services.ai.azure.com/anthropic/v1
 RUSTY_AZURE_ANTHROPIC_DEPLOYMENT=claude-sonnet-4-5
@@ -358,7 +352,6 @@ RUSTY_AZURE_ANTHROPIC_DEPLOYMENT=claude-sonnet-4-5
 Uses `DefaultAzureCredential` to fetch a fresh token (scope `https://cognitiveservices.azure.com/.default`) for every request, just like the Azure OpenAI managed identity path.
 
 **7. OpenAI-compatible endpoint** — for LiteLLM, vLLM, or any proxy:
-
 ```bash
 RUSTY_LLM_BASE_URL=http://localhost:4000/v1
 RUSTY_LLM_MODEL=gpt-4o
@@ -366,7 +359,6 @@ RUSTY_LLM_API_KEY=optional-key
 ```
 
 **8. Ollama (local or [Ollama Cloud](https://ollama.com))** — uses the native [`ai-sdk-ollama`](https://www.npmjs.com/package/ai-sdk-ollama) provider, so it supports tool calling and can be mixed per-pass with other providers in `RUSTY_REVIEW_MODELS`:
-
 ```bash
 # local Ollama (default)
 RUSTY_LLM_MODEL=ollama/llama3.2
@@ -388,7 +380,6 @@ RUSTY_REVIEW_MODELS=anthropic/claude-sonnet-4-5,ollama/gpt-oss:120b,requesty/goo
 Structured output: by default Ollama uses prompt-injected JSON via the structuring model (set `RUSTY_LLM_STRUCTURING_MODEL` to a known-good model like `requesty/google/gemini-3.1-flash-lite-preview`). Opt into native JSON schema for specific models with `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT=ollama/gpt-oss*`.
 
 **9. Direct provider API keys (default)**:
-
 ```bash
 RUSTY_LLM_MODEL=anthropic/claude-sonnet-4-20250514
 ANTHROPIC_API_KEY=sk-ant-...
@@ -396,13 +387,13 @@ ANTHROPIC_API_KEY=sk-ant-...
 
 Supported prefixes and the key each one reads:
 
-| Prefix        | Example                                | API key                        |
-| ------------- | -------------------------------------- | ------------------------------ |
-| `anthropic/`  | `anthropic/claude-sonnet-4-5`          | `ANTHROPIC_API_KEY`            |
-| `openai/`     | `openai/gpt-5-mini`                    | `OPENAI_API_KEY`               |
-| `google/`     | `google/gemini-3.1-pro`                | `GOOGLE_GENERATIVE_AI_API_KEY` |
-| `openrouter/` | `openrouter/x-ai/grok-4.3`             | `OPENROUTER_API_KEY`           |
-| `requesty/`   | `requesty/anthropic/claude-sonnet-4-6` | `REQUESTY_API_KEY`             |
+| Prefix | Example | API key |
+|---|---|---|
+| `anthropic/` | `anthropic/claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
+| `openai/` | `openai/gpt-5-mini` | `OPENAI_API_KEY` |
+| `google/` | `google/gemini-3.1-pro` | `GOOGLE_GENERATIVE_AI_API_KEY` |
+| `openrouter/` | `openrouter/x-ai/grok-4.3` | `OPENROUTER_API_KEY` |
+| `requesty/` | `requesty/anthropic/claude-sonnet-4-6` | `REQUESTY_API_KEY` |
 
 Any other prefix fails at startup with a config error that lists the supported ones. A missing key fails the same way and names the env var.
 
@@ -433,7 +424,6 @@ RUSTY_REVIEW_MODELS=openrouter/x-ai/grok-4.3,openrouter/moonshotai/kimi-k2.6,ope
 You can mix gateways in one ensemble — `requesty/...`, `openrouter/...`, `ollama/...`, and direct provider ids all resolve per-pass through their own routes.
 
 Caveats:
-
 - **Native structured output is off by default for OpenRouter.** `supportsNativeStructuredOutput` doesn't include `openrouter/` in its allow-list because OpenRouter's proxying of `response_format: json_schema` varies by underlying model. Route through the structuring model (`RUSTY_LLM_STRUCTURING_MODEL`) instead, or opt in per-pattern with `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT=openrouter/anthropic/*` if you've verified the upstream honors it.
 - **OpenRouter's load balancer picks an inference backend per request**, so the same `openrouter/deepseek/deepseek-v4-pro` request can land on Fireworks, DeepSeek's own API, Together, etc. — bringing the same provider-routing-matters lesson with it. Pin a specific backend with the `:nitro` suffix (fastest available) or the OpenRouter-native `provider` parameter if you need determinism.
 - **No bot-level prompt-cache integration**, the way `requesty/*` gets `auto_cache: true`. OpenRouter has its own caching for some models — handled upstream, no env var to flip on the bot side.
@@ -502,7 +492,7 @@ Some models — Kimi K2.x with thinking enabled, Anthropic models with tools —
 RUSTY_LLM_STRUCTURING_MODEL=azure-openai/gpt-5.4-mini
 ```
 
-When set, the review model runs with tools and writes freeform prose (no schema pressure), then a cheap structuring model translates the prose into the schema-conformant JSON. Tool-loop failures evaporate because the review model is no longer on the schema-output path. `RUSTY_LLM_JSON_PROMPT_INJECTION` / `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT` are evaluated against the _structuring_ model's capabilities when this is set.
+When set, the review model runs with tools and writes freeform prose (no schema pressure), then a cheap structuring model translates the prose into the schema-conformant JSON. Tool-loop failures evaporate because the review model is no longer on the schema-output path. `RUSTY_LLM_JSON_PROMPT_INJECTION` / `RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT` are evaluated against the *structuring* model's capabilities when this is set.
 
 Costs: one extra LLM call per review pass (small on a cheap model) and ~3–8s of extra latency. Trade-off: small risk of information loss in the prose-to-JSON translation if the structuring model misses a field.
 
@@ -520,26 +510,12 @@ Check in `.rusty-bot.json` to carry repository policy with the code. Like the co
     "enabled": true,
     "labelPrefix": "risk:",
     "requireLabel": true,
-    "reasons": [
-      "migration",
-      "authz",
-      "tenant-scope",
-      "financial-figures",
-      "external-contract",
-      "resource",
-      "prompt",
-      "infra",
-      "deps",
-      "ui-only"
-    ],
+    "reasons": ["migration", "authz", "tenant-scope", "financial-figures", "external-contract", "resource", "prompt", "infra", "deps", "ui-only"],
     "promptFile": ".rusty-bot/risk.md",
     "rules": [
       { "level": "high", "anyReason": ["authz", "tenant-scope"] },
       { "level": "high", "any": { "detectability": "silent", "reversibility": "repair" } },
-      {
-        "level": "low",
-        "all": { "scope": "one_user", "detectability": "immediate", "reversibility": "redeploy" }
-      },
+      { "level": "low",  "all": { "scope": "one_user", "detectability": "immediate", "reversibility": "redeploy" } },
       { "level": "medium" }
     ],
     "onLevel": {
@@ -561,17 +537,17 @@ Judge the PR as a whole by answering three questions about what happens if it is
 Intent does not lower risk: a refactor in a risky area is as risky as a feature there.
 ```
 
-| Key                 | Meaning                                                                                                                                                                                  | Default                            |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| `risk.enabled`      | ask the review for a risk assessment and compare it with the author's label (label support: Azure DevOps)                                                                                | `true`                             |
-| `risk.labelPrefix`  | PR label prefix the author's level is read from                                                                                                                                          | `risk:`                            |
-| `risk.requireLabel` | fail the run when the PR carries no (or more than one) risk label. Note that any `risk` section turns the policy on with this default, even one that only sets `reasons` or `promptFile` | `true`                             |
-| `risk.reasons`      | fixed vocabulary for reason tags; free-form when omitted                                                                                                                                 | unset                              |
-| `risk.promptFile`   | repo-relative markdown rubric replacing the bot's default prose; the answer contract is always appended                                                                                  | bot default                        |
-| `risk.rules`        | level policy: rules evaluated top to bottom, the first match sets the level. See [Risk level rules](#risk-level-rules)                                                                   | bot default rules                  |
-| `risk.onLevel`      | actions for the higher of the author's label level and the bot's level. See [Actions per level](#actions-per-level)                                                                      | none                               |
-| `skills.enabled`    | discover [repository skills](#repository-skills) on the target branch                                                                                                                    | `true`                             |
-| `skills.paths`      | repo-relative folders searched for skills, in order; setting it replaces the defaults. Entries must be relative, without `..` or backslashes                                             | `[".rusty-bot/skills", ".skills"]` |
+| Key | Meaning | Default |
+|-----|---------|---------|
+| `risk.enabled` | ask the review for a risk assessment and compare it with the author's label (label support: Azure DevOps) | `true` |
+| `risk.labelPrefix` | PR label prefix the author's level is read from | `risk:` |
+| `risk.requireLabel` | fail the run when the PR carries no (or more than one) risk label. Note that any `risk` section turns the policy on with this default, even one that only sets `reasons` or `promptFile` | `true` |
+| `risk.reasons` | fixed vocabulary for reason tags; free-form when omitted | unset |
+| `risk.promptFile` | repo-relative markdown rubric replacing the bot's default prose; the answer contract is always appended | bot default |
+| `risk.rules` | level policy: rules evaluated top to bottom, the first match sets the level. See [Risk level rules](#risk-level-rules) | bot default rules |
+| `risk.onLevel` | actions for the higher of the author's label level and the bot's level. See [Actions per level](#actions-per-level) | none |
+| `skills.enabled` | discover [repository skills](#repository-skills) on the target branch | `true` |
+| `skills.paths` | repo-relative folders searched for skills, in order; setting it replaces the defaults. Entries must be relative, without `..` or backslashes | `[".rusty-bot/skills", ".skills"]` |
 
 #### Risk level rules
 
@@ -587,14 +563,14 @@ The model only answers the three questions; the level is always computed in code
 
 That default makes any worst answer high. In a single-service product nearly every backend change reaches "everyone", so nearly every backend PR comes out high, even when a defect would be loud and a redeploy undoes it. The example in the config above instead keeps "everyone" alone at medium and reserves high for silent or unrepairable changes and for named reasons:
 
-| Answers (scope / detectability / reversibility) | Default rules          | Example rules |
-| ----------------------------------------------- | ---------------------- | ------------- |
-| everyone / immediate / redeploy                 | high                   | medium        |
-| everyone / monitored / rerun                    | high                   | medium        |
-| one_feature / monitored / redeploy              | medium                 | medium        |
-| one_user / immediate / redeploy                 | low                    | low           |
-| any answers, reason `authz`                     | depends on the answers | high          |
-| one_user / silent / redeploy                    | high                   | high          |
+| Answers (scope / detectability / reversibility) | Default rules | Example rules |
+|-----|-----|-----|
+| everyone / immediate / redeploy | high | medium |
+| everyone / monitored / rerun | high | medium |
+| one_feature / monitored / redeploy | medium | medium |
+| one_user / immediate / redeploy | low | low |
+| any answers, reason `authz` | depends on the answers | high |
+| one_user / silent / redeploy | high | high |
 
 Each rule has a `level` (`low`, `medium` or `high`) and zero or more conditions. When a rule has more than one condition, all of them must hold:
 
@@ -625,6 +601,7 @@ This is a gate, so it fails closed: when an address matches no active identity o
 
 Permissions: the pipeline's build identity (`<Project> Build Service (<org>)`, or `Project Collection Build Service (<org>)` when the job authorization scope is the collection) needs **Contribute to pull requests** on the repository to add reviewers. The bot already needs this permission to post comments. It also reads the organization's identities to turn each address into an identity id. If that lookup fails with 401 or 403, the error says so; check that the build identity is allowed to read the organization's users.
 
+
 ### Repository skills
 
 A convention file is injected whole into every pass. Skills cover the detailed, area-specific rules a team has ("how we write migrations", "our auth invariants") without paying for them on every review: the prompt lists only each skill's name and description, and the deep-review agent loads the full text with the `loadSkill` tool when the diff touches that area.
@@ -636,9 +613,7 @@ A skill is a folder holding a `SKILL.md` in the [Agent Skills](https://docs.clau
 name: database-migrations
 description: Rules for SQL migrations — reversibility, locking, backfills. Use when the diff touches migrations/ or schema files.
 ---
-
 # Migrations
-
 ...
 ```
 
@@ -661,11 +636,11 @@ description: Rules for SQL migrations — reversibility, locking, backfills. Use
 
 Check in a markdown file to your repo root to provide review instructions:
 
-| File            | Priority |
-| --------------- | -------- |
-| `.rusty-bot.md` | Highest  |
-| `REVIEW-BOT.md` | Medium   |
-| `AGENTS.md`     | Lowest   |
+| File | Priority |
+|------|----------|
+| `.rusty-bot.md` | Highest |
+| `REVIEW-BOT.md` | Medium |
+| `AGENTS.md` | Lowest |
 
 The bot picks up the first file found (winner-takes-all) and injects its content into the system prompt. The file is fetched from the **target branch** so PR authors cannot tamper with review rules.
 
@@ -681,12 +656,12 @@ Example `.rusty-bot.md`:
 
 ### Review Styles
 
-| Style        | Behavior                                                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| **Strict**   | Flags all potential issues, prioritizes quality and security                                                                    |
-| **Balanced** | Focuses on confidence, balances thoroughness with practicality                                                                  |
-| **Lenient**  | Only critical bugs and security issues, encouraging tone                                                                        |
-| **Roast**    | Technically accurate feedback wrapped in sharp, witty commentary                                                                |
+| Style | Behavior |
+|-------|----------|
+| **Strict** | Flags all potential issues, prioritizes quality and security |
+| **Balanced** | Focuses on confidence, balances thoroughness with practicality |
+| **Lenient** | Only critical bugs and security issues, encouraging tone |
+| **Roast** | Technically accurate feedback wrapped in sharp, witty commentary |
 | **Thorough** | Structured reasoning (intent → components → execution paths → invariants → edge cases → blast radius) before producing findings |
 
 ### Judge / Filter Pass
@@ -711,12 +686,12 @@ RUSTY_JUDGE_MODEL=anthropic/claude-3-5-haiku-20241022  # optional, cheaper model
 
 **Tuning the threshold:**
 
-| Threshold | Behavior                                                          |
-| --------- | ----------------------------------------------------------------- |
-| 3–4       | Permissive — only drops clearly hallucinated findings             |
-| 5–6       | Balanced — removes speculative and low-confidence noise           |
-| 7–8       | Strict — only high-confidence, evidence-backed findings survive   |
-| 9–10      | Very strict — likely over-filters, use for low-noise environments |
+| Threshold | Behavior |
+|-----------|----------|
+| 3–4 | Permissive — only drops clearly hallucinated findings |
+| 5–6 | Balanced — removes speculative and low-confidence noise |
+| 7–8 | Strict — only high-confidence, evidence-backed findings survive |
+| 9–10 | Very strict — likely over-filters, use for low-noise environments |
 
 **Cost:** The judge uses a single LLM call with structured output (no tools). Using a cheap model like Haiku adds ~1–3% to total cost. Using the same model as the reviewer adds ~30–50%.
 
@@ -841,27 +816,9 @@ Malformed lines are skipped with a warning count; the command exits non-zero onl
   "model": "anthropic/claude-3-5-haiku-20241022",
   "threshold": 6,
   "evaluations": [
-    {
-      "file": "src/auth.ts",
-      "line": 42,
-      "severity": "critical",
-      "category": "security",
-      "confidence": 9,
-      "accepted": true,
-      "defaulted": false,
-      "reasoning": "...",
-    },
-    {
-      "file": "src/utils.ts",
-      "line": 10,
-      "severity": "warning",
-      "category": "style",
-      "confidence": 3,
-      "accepted": false,
-      "defaulted": false,
-      "reasoning": "...",
-    },
-  ],
+    { "file": "src/auth.ts", "line": 42, "severity": "critical", "category": "security", "confidence": 9, "accepted": true, "defaulted": false, "reasoning": "..." },
+    { "file": "src/utils.ts", "line": 10, "severity": "warning", "category": "style", "confidence": 3, "accepted": false, "defaulted": false, "reasoning": "..." }
+  ]
 }
 ```
 
@@ -918,11 +875,11 @@ RUSTY_CONSENSUS_PASSES=5
 RUSTY_CONSENSUS_THRESHOLD=3
 ```
 
-| Variable                                  | Description                                                                                                                                                                                            | Default          |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
-| `RUSTY_CONSENSUS_PASSES`                  | Number of independent review passes (1 = disabled)                                                                                                                                                     | `3`              |
-| `RUSTY_CONSENSUS_THRESHOLD`               | Minimum votes to keep a finding (unset = simple majority)                                                                                                                                              | `ceil(passes/2)` |
-| `RUSTY_CONSENSUS_SINGLE_VOTE_ARBITRATION` | When `true`, the judge rules on findings below the threshold instead of them being dropped outright. Needs `RUSTY_JUDGE_ENABLED=true`. See [below-threshold arbitration](#below-threshold-arbitration) | `false`          |
+| Variable | Description | Default |
+|---------|-------------|---------|
+| `RUSTY_CONSENSUS_PASSES` | Number of independent review passes (1 = disabled) | `3` |
+| `RUSTY_CONSENSUS_THRESHOLD` | Minimum votes to keep a finding (unset = simple majority) | `ceil(passes/2)` |
+| `RUSTY_CONSENSUS_SINGLE_VOTE_ARBITRATION` | When `true`, the judge rules on findings below the threshold instead of them being dropped outright. Needs `RUSTY_JUDGE_ENABLED=true`. See [below-threshold arbitration](#below-threshold-arbitration) | `false` |
 
 **How it works:**
 
@@ -953,15 +910,17 @@ Strict consensus loses real bugs that only one model catches: with two passes, t
 
 Set `consensusPasses` to `1` to disable consensus voting and get the original single-pass behavior with zero overhead.
 
+
+
 ### Cascading Review (Triage)
 
 By default every file gets the same deep review treatment. When cascading is enabled, a cheap triage model first classifies each file as `skip`, `skim`, or `deep-review`. Each tier then gets an appropriate level of scrutiny:
 
-| Tier            | What happens                                                                                                                                                                                                                                                  |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **skip**        | File is excluded entirely (lock files, auto-generated code, vendored deps)                                                                                                                                                                                    |
-| **skim**        | Lightweight single-pass review — diff-only context, no tools, reduced output schema (no ticket compliance, no missing-tests list). The system prompt is tier-aware, so a skim pass is never told about tools it doesn't have or fields its schema can't hold. |
-| **deep-review** | Full review pipeline — tree-sitter context expansion, code search tools, consensus voting, ticket compliance                                                                                                                                                  |
+| Tier | What happens |
+|------|-------------|
+| **skip** | File is excluded entirely (lock files, auto-generated code, vendored deps) |
+| **skim** | Lightweight single-pass review — diff-only context, no tools, reduced output schema (no ticket compliance, no missing-tests list). The system prompt is tier-aware, so a skim pass is never told about tools it doesn't have or fields its schema can't hold. |
+| **deep-review** | Full review pipeline — tree-sitter context expansion, code search tools, consensus voting, ticket compliance |
 
 **Tier failures degrade instead of aborting.** A tier runs on a single model (skim always; deep when consensus is off), so a dead upstream there used to take the whole action down. Now:
 
@@ -969,7 +928,7 @@ By default every file gets the same deep review treatment. When cascading is ena
 - If the **deep-review** tier fails, the surviving skim results are still posted and the summary names how many files went unreviewed.
 - If every tier with files fails, the run throws. It never reports "No files required review after triage", which would read as an all-clear.
 
-A response with no text, no tool calls and _no token usage at all_ is treated as a dead upstream rather than a parse failure, so the pass fails immediately instead of paying for a full retry trajectory. The raw provider body is logged once on that path.
+A response with no text, no tool calls and *no token usage at all* is treated as a dead upstream rather than a parse failure, so the pass fails immediately instead of paying for a full retry trajectory. The raw provider body is logged once on that path.
 
 Enable by setting a triage model:
 
@@ -989,7 +948,7 @@ RUSTY_CASCADE_ENABLED=false  # force off even if triage model is set
 1. The triage agent receives a truncated version of each file's diff (≤200 tokens per file, 30k token budget total) and classifies it
 2. Files that overflow the triage budget default to `deep-review`
 3. Files the triage model misses also default to `deep-review`
-4. Safety net: if triage classifies _all_ files as `skip`, the top 20% by additions are force-promoted to `deep-review`
+4. Safety net: if triage classifies *all* files as `skip`, the top 20% by additions are force-promoted to `deep-review`
 5. Skim-tier and deep-tier files are reviewed in parallel via `runCascadeReview`
 6. Results from both tiers are merged, then passed through the judge (if enabled)
 7. If triage fails entirely, the bot falls back to the standard full-review pipeline
@@ -1014,24 +973,24 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 1. At the start of the run, the bot snapshots the original PR metadata
 2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
-3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown
+3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten commits reachable from the PR head but not from the checkout's copy of the target branch. Files excluded by ignore patterns are counted but never listed or shown; binary files are listed without a diff
 4. For larger changes the agent may investigate before writing, read-only and on a budget picked from the diff (see below). Trivial changes, and models that reject tools, keep a single call
 5. The description is updated on the PR via the platform API independently of review publication (after any title update)
 6. The review and description-based ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
 
 **Investigation budget:** the first matching rule sets how many model rounds the writer gets and one deadline that covers waiting for a model slot, reading evidence, and every round. A model round can make several lookups at once.
 
-| Change                                                            | Rounds       | Deadline |
-| ----------------------------------------------------------------- | ------------ | -------- |
-| touches a migration path, or more than 30 files                   | 12           | 180s     |
-| more than 10 files, or files in more than one top-level directory | 10           | 120s     |
-| one file with at most 5 changed lines                             | 1 (no tools) | 15s      |
-| at most 3 files and 60 changed lines                              | 3            | 30s      |
-| anything else                                                     | 6            | 60s      |
+| Change | Rounds | Deadline |
+|--------|--------|----------|
+| touches a migration path, or more than 30 files | 12 | 180s |
+| more than 10 files, or files in more than one top-level directory | 10 | 120s |
+| one file with at most 5 changed lines | 1 (no tools) | 15s |
+| at most 3 files and 60 changed lines | 3 | 30s |
+| anything else | 6 | 60s |
 
 `RUSTY_DESCRIPTION_MAX_STEPS` (a whole number from `1` to `12`) can only lower the round count; `1` turns the tools off. Other values are ignored. The last round offers no tools, so the writer has to finish with a description there. The writer can search code, read files, look up symbols in an already-built CodeGraph index (it never starts indexing), and search target-branch history; file reads and graph lookups are offered only when they come from the PR head commit itself. Across the whole run it may make at most 12 lookups, 3 at a time, and everything handed back to it, notices and refusals included, adds up to at most 48,000 characters; lookups past those limits are refused without running.
 
-**Limitations:** with a hosted-platform search (no checkout), `searchCode` sees the default branch, not the PR head, so code the PR adds will not be found; GitHub results from any other repository are dropped. Until the review is done, hosted searches only answer from what the review already searched, so the writer never spends search quota the review needs; anything else is reported as unavailable. A checkout that is only the merge commit is not searched at all. The commit subjects come from the checkout's copy of the target branch, which can lag, so they may include commits already merged. An answer that does not finish on its own (a pending tool call, or output cut off by length), a malformed answer, or the deadline leaves the description unchanged. A model that rejects tools outright gets one retry without them, inside the same deadline.
+**Limitations:** with a hosted-platform search (no checkout), `searchCode` sees the default branch, not the PR head, so code the PR adds will not be found; GitHub results from any other repository are dropped. Until the review is done, hosted searches only answer from what the review already searched, so the writer never spends search quota the review needs; anything else is reported as unavailable. When ignore patterns are set, the writer's lookups never read ignored paths or return them in search and history answers, and CodeGraph lookups are not offered, since their answers cannot be filtered by path. A checkout that is only the merge commit is not searched at all. The commit subjects come from the checkout's copy of the target branch, which can lag, so they may include commits already merged. An answer that does not finish on its own (a pending tool call, or output cut off by length), a malformed answer, or the deadline leaves the description unchanged. A model that rejects tools outright gets one retry without them, inside the same deadline. No other failed model call is retried, and a lookup the model asks for with arguments that do not fit the tool ends the draft rather than going back to the model.
 
 **Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched, including human descriptions that quote the bot HTML marker further down. Bot-generated descriptions are identified only when the HTML marker appears as its own first line, so they can be regenerated on subsequent runs and excluded from review intent.
 

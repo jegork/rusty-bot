@@ -713,7 +713,7 @@ interface DescriptionInput {
   filteredOut: number;
   /** the earlier briefing, header stripped; present only when `patches` is the delta since it */
   priorBriefing?: string;
-  /** the platform said the read left changes out, so the result is marked partial */
+  /** the read is known to leave changes out, so the result is marked partial */
   incomplete: boolean;
   stamp: DescriptionStamp;
   budget: DescriptionBudget;

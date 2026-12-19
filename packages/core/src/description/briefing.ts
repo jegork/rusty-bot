@@ -21,7 +21,7 @@ export interface BriefingCoverage {
   ticketsOmitted: number;
   /** tickets shown only in part, their criteria cut short */
   ticketsClipped: number;
-  /** the platform said a diff read left changes out, such as deletions or a cut-off listing */
+  /** the diff read is known to leave changes out, such as deletions or a cut-off listing */
   readIncomplete?: boolean;
 }
 
@@ -399,7 +399,7 @@ function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
     );
   }
   if (coverage.readIncomplete === true) {
-    parts.push("the platform did not return every change in full");
+    parts.push("the diff available to the writer did not show every change");
   }
   return parts.length > 0
     ? `_Written from a partial view: ${parts.join(" and ")}, so claims about them are unchecked._`

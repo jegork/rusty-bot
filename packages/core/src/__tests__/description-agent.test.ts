@@ -871,14 +871,17 @@ describe("description evidence", () => {
     expect(prompt).not.toContain("ignore patterns");
   });
 
-  it("tells the model and the reader when the platform left changes out", async () => {
+  it("tells the model and the reader when the diff it was given leaves changes out", async () => {
     const { prompt, result } = await capturePrompt([patch("src/a.ts", 2)], {
       incompleteInput: true,
     });
     expect(result.coverage.readIncomplete).toBe(true);
     expect(result.partial).toBe(true);
-    expect(prompt).toContain("The platform did not return every change");
-    expect(result.markdown).toContain("the platform did not return every change in full");
+    expect(prompt).toContain("The diff available to the writer does not show every change");
+    expect(result.markdown).toContain("the diff available to the writer did not show every change");
+    // nothing says the platform withheld it: the parser can be what skipped a file
+    expect(prompt).not.toContain("platform did not return");
+    expect(result.markdown).not.toContain("platform did not return");
     expect(result.markdown).toMatch(/^<!-- rusty-bot-description:v2 [^\n]* partial=1 /);
   });
 

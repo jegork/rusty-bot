@@ -72,7 +72,7 @@ export interface DescriptionCoverage {
   ticketsClipped: number;
   /** null when the PR's own commits could not be read */
   commitSubjects: number | null;
-  /** the platform said its diff read left changes out */
+  /** the diff read is known to leave changes out */
   readIncomplete: boolean;
   /** augment when a verified earlier briefing was sent as history; never an old body otherwise */
   priorBody: "none" | "augment";
@@ -202,7 +202,7 @@ export interface GeneratePRDescriptionOptions {
   maxSteps?: number;
   /** changed files withheld from the writer, by ignore patterns or an ambiguous name; counted as omitted, never named */
   filteredOut?: number;
-  /** the platform said the diff read left changes out; the result is then marked partial */
+  /** the diff read is known to leave changes out; the result is then marked partial */
   incompleteInput?: boolean;
   /** how the platform shows a diagram; defaults to readable text */
   diagramFormat?: DiagramFormat;
@@ -402,7 +402,7 @@ export async function generatePRDescription(
       (filtered > 0 ? ` (${filtered} withheld and not listed)` : "") +
       `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.` +
       (coverage.readIncomplete
-        ? " The platform did not return every change, so some, such as deleted files, are missing."
+        ? " The diff available to the writer does not show every change; some, such as deleted files, are missing."
         : "");
     const userMessage = buildDescriptionUserMessage(evidence.diff, prMetadata, priorBriefing, {
       context: {

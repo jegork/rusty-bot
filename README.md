@@ -273,6 +273,7 @@ The CLI reads the same env vars as the other harnesses — `RUSTY_LLM_MODEL`, th
 | `RUSTY_SKILLS` | set to `false` to skip [repository skill](#repository-skills) discovery whatever `.rusty-bot.json` says | on |
 | `RUSTY_CODEGRAPH_INDEX_TIMEOUT_MS` | how long indexing may take before the review continues without the CodeGraph tools | `120000` |
 | `RUSTY_GENERATE_DESCRIPTION` | generate PR description when empty/placeholder | `false` |
+| `RUSTY_DESCRIPTION_MAX_STEPS` | lowers the description writer's adaptive cap on model rounds (whole numbers `1`–`12`; `1` turns its tools off; other values are ignored), see [PR Description Generation](#pr-description-generation) | adaptive |
 | `RUSTY_RENAME_TITLE_TO_CONVENTIONAL` | rewrite non-conventional PR titles into Conventional Commits format | `false` |
 | `RUSTY_FLAG_SCOPE_CREEP` | list changes that fall outside the PR's stated intent in a "Scope Creep" section of the summary comment | `false` |
 | `RUSTY_RISK_ASSESSMENT` | ask the review to rate the PR's risk (who is affected, how a defect would be noticed, whether a redeploy undoes it) and compare it with the author's `risk:` label. The label comparison needs a provider with label support (Azure DevOps today); other platforms get the assessment in the summary. Fallback for repos without a `risk` section in `.rusty-bot.json` | `false` |
@@ -972,9 +973,24 @@ RUSTY_GENERATE_DESCRIPTION=true
 
 1. At the start of the run, the bot snapshots the original PR metadata
 2. If the description is empty, whitespace-only, a short placeholder (e.g. "TODO", "WIP"), or a previously bot-generated description (identified by the bot HTML marker on its own first line), it drafts an update once ticket resolution finishes (or after required model work finishes when `RUSTY_MODEL_CONCURRENCY=1`)
-3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable)
-4. The description is updated on the PR via the platform API independently of review publication (after any title update)
-5. The review and description-based ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
+3. A dedicated agent produces a structured description: summary, per-file change table, breaking changes, and migration notes (sections are omitted when not applicable). Besides the diff it sees a bounded list of every changed path (with which ones were cut short or left out of the diff), the changed tests in their own section, the linked tickets' titles and acceptance criteria, and, on an exact full-history checkout, the subjects of up to ten of the PR's own commits
+4. For larger changes the agent may investigate before writing, read-only and on a budget picked from the diff (see below). Trivial changes, and models that reject tools, keep a single call
+5. The description is updated on the PR via the platform API independently of review publication (after any title update)
+6. The review and description-based ticket extraction use only author-written text — generated descriptions and marked bot bodies on later runs (even with generation disabled) are excluded, while ordinary human descriptions and source branch matching remain intact. Independent provider-linked tickets are also retained as reported by the hosting platform API and may still reflect links the provider itself inferred (such as closing references).
+
+**Investigation budget:** the first matching rule sets how many model rounds the writer gets and one deadline that covers waiting for a model slot, reading evidence, and every round. A model round can make several lookups at once.
+
+| Change | Rounds | Deadline |
+|--------|--------|----------|
+| touches a migration path, or more than 30 files | 12 | 180s |
+| more than 10 files, or files in more than one top-level directory | 10 | 120s |
+| one file with at most 5 changed lines | 1 (no tools) | 15s |
+| at most 3 files and 60 changed lines | 3 | 30s |
+| anything else | 6 | 60s |
+
+`RUSTY_DESCRIPTION_MAX_STEPS` (a whole number from `1` to `12`) can only lower the round count; `1` turns the tools off. Other values are ignored. The last round offers no tools, so the writer has to finish with a description there. The writer can search code, read files, look up symbols in an already-built CodeGraph index (it never starts indexing), and search target-branch history; file reads and graph lookups are offered only when they come from the PR head commit itself. Across the whole run it may make at most 12 lookups, 3 at a time, returning at most 48,000 characters in total; lookups past those limits are refused without running.
+
+**Limitations:** with a hosted-platform search (no checkout), `searchCode` sees the default branch, not the PR head, so code the PR adds will not be found. A model that ignores the tool-free last round, a malformed answer, or the deadline leaves the description unchanged. A model that rejects tools outright gets one retry without them, inside the same deadline.
 
 **Safety:** The bot never overwrites a human-written description. The detection is conservative — any description with meaningful prose, issue references, or structured content is left untouched, including human descriptions that quote the bot HTML marker further down. Bot-generated descriptions are identified only when the HTML marker appears as its own first line, so they can be regenerated on subsequent runs and excluded from review intent.
 

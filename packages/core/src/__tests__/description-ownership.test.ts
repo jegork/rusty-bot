@@ -261,6 +261,25 @@ describe("fitting the final description", () => {
     expect(inventory.partial).toBe(true);
   });
 
+  it.each([
+    "Replaces the legacy `<!-- rusty-bot-description -->` header.",
+    "Replaces the `<!-- rusty-bot-description:v2 rev=1 head=1 partial=0 hash=0 -->` line.",
+    "Drops <!-- rusty-bot-description --> from old bodies.",
+  ])("writes a quoted marker in %j as inert text the classifier still accepts", (summary) => {
+    const rendered = renderDescription(briefing({ summary }), { stamp: STAMP });
+    const owned = classifyDescription(rendered.markdown);
+
+    expect(owned).toMatchObject({ kind: "unchanged-generated", stamp: STAMP });
+    expect(rendered.markdown.match(/<!-- rusty-bot-description/g)).toHaveLength(1);
+    expect(owned.kind === "unchanged-generated" && owned.body).toContain(
+      "&lt;!-- rusty-bot-description",
+    );
+    // the round trip holds: the accepted body stamps back to the same bytes
+    if (owned.kind === "unchanged-generated") {
+      expect(stampDescription(owned.stamp, owned.partial, owned.body)).toBe(rendered.markdown);
+    }
+  });
+
   it("never splits a surrogate pair when a field is clipped", () => {
     const summary = "a".repeat(597) + "😀😀😀";
     const rendered = renderDescription(briefing({ summary }), { stamp: STAMP });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compressDiff, countTokens } from "../diff/compress.js";
+import { compressDiff, compressDiffDetailed, countTokens } from "../diff/compress.js";
 import type { FilePatch } from "../types.js";
 
 /**
@@ -205,5 +205,29 @@ describe("compressDiff emission order", () => {
     expect(skippedFiles).toEqual([]);
     expect(compressed).not.toContain("small.ts 1");
     expect(compressed.indexOf("## small.ts")).toBeLessThan(compressed.indexOf("## large.ts"));
+  });
+
+  it("keeps compressDiff's return shape for existing consumers", () => {
+    const result = compressDiff([small, large], Infinity);
+    expect(Object.keys(result).sort()).toEqual(["compressed", "skippedFiles"]);
+  });
+
+  it("reports clipped files separately from skipped ones in the detailed view", () => {
+    const largeTokens = countTokens(compressDiff([large], Infinity).compressed);
+    const detailed = compressDiffDetailed([small, large], largeTokens + 9);
+    expect(detailed.skippedFiles).toEqual([]);
+    expect(detailed.clippedPaths).toEqual(["small.ts"]);
+    expect(detailed.compressed).toBe(compressDiff([small, large], largeTokens + 9).compressed);
+    expect(detailed.usedTokens).toBeLessThanOrEqual(largeTokens + 9);
+
+    const none = compressDiffDetailed([small, medium, large], largeTokens);
+    expect(none.clippedPaths).toEqual([]);
+    expect(none.skippedFiles.sort()).toEqual(["medium.ts", "small.ts"]);
+    expect(compressDiffDetailed([], 10)).toEqual({
+      compressed: "",
+      skippedFiles: [],
+      clippedPaths: [],
+      usedTokens: 0,
+    });
   });
 });

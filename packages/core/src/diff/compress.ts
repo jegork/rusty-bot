@@ -54,11 +54,28 @@ function formatHunks(patch: FilePatch): string {
   return parts.join("\n");
 }
 
+export interface DetailedCompression {
+  compressed: string;
+  /** files left out of the compressed diff entirely */
+  skippedFiles: string[];
+  /** files whose diff was cut short to fit the budget */
+  clippedPaths: string[];
+  /** estimated tokens of the compressed diff, see countTokens */
+  usedTokens: number;
+}
+
 export function compressDiff(
   patches: FilePatch[],
   maxTokens: number,
 ): { compressed: string; skippedFiles: string[] } {
-  if (patches.length === 0) return { compressed: "", skippedFiles: [] };
+  const { compressed, skippedFiles } = compressDiffDetailed(patches, maxTokens);
+  return { compressed, skippedFiles };
+}
+
+export function compressDiffDetailed(patches: FilePatch[], maxTokens: number): DetailedCompression {
+  if (patches.length === 0) {
+    return { compressed: "", skippedFiles: [], clippedPaths: [], usedTokens: 0 };
+  }
 
   const formatted = patches.map((p) => ({
     path: p.path,
@@ -76,6 +93,7 @@ export function compressDiff(
   const bySize = [...formatted].sort((a, b) => b.tokens - a.tokens);
 
   const skippedFiles: string[] = [];
+  const clippedPaths: string[] = [];
   let remaining = maxTokens;
 
   for (const f of bySize) {
@@ -98,6 +116,7 @@ export function compressDiff(
       if (clipped.length > 1) {
         f.emitted = clipped.join("\n");
         remaining -= usedTokens;
+        clippedPaths.push(f.path);
       } else {
         skippedFiles.push(f.path);
       }
@@ -108,5 +127,10 @@ export function compressDiff(
 
   const included = formatted.flatMap((f) => (f.emitted === undefined ? [] : [f.emitted]));
 
-  return { compressed: included.join("\n\n"), skippedFiles };
+  return {
+    compressed: included.join("\n\n"),
+    skippedFiles,
+    clippedPaths,
+    usedTokens: maxTokens - remaining,
+  };
 }

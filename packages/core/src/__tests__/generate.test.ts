@@ -680,14 +680,11 @@ describe("generatePRDescription tool loop call shape", () => {
     return {
       approximate: false,
       getFileContent: async () => null,
-      peekGraph: () => null,
       tools: {
         searchScope: "pr-head" as const,
         pinned: true,
         searchCode: () => createSearchCodeTool(cache),
         getFileContext: () => null,
-        exploreCode: () => null,
-        findSymbol: () => null,
         gitHistory: () => null,
       },
     };

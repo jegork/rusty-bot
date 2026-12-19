@@ -28,7 +28,6 @@ import {
 } from "./investigate.js";
 import { MAX_DESCRIPTION_STEPS } from "./budget.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
-import type { CodeGraphIndex } from "../repo/codegraph.js";
 
 const log = logger.child({ module: "description" });
 
@@ -180,8 +179,6 @@ export interface DescriptionInvestigationView {
   readonly approximate: boolean;
   /** reads a PR-head file through the run's shared cache */
   getFileContent(path: string): Promise<string | null>;
-  /** the run's CodeGraph index only if already built; never starts or waits for indexing */
-  peekGraph(): Pick<CodeGraphIndex, "explore" | "node"> | null;
   /** the tools the writer may build over the shared resources */
   readonly tools?: DescriptionToolFactories;
   /** present only for an exact full-history checkout */

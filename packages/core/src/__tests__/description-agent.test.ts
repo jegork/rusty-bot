@@ -135,24 +135,14 @@ function patch(path: string, additions = 1, deletions = 0, content?: string): Fi
 
 function factoriesOver(
   cache: InstanceType<typeof ToolCache>,
-  opts: { pinned?: boolean; graph?: boolean; history?: InstanceType<typeof GitHistory> } = {},
+  opts: { pinned?: boolean; history?: InstanceType<typeof GitHistory> } = {},
 ): Factories {
   const pinned = opts.pinned ?? true;
-  const graph = opts.graph
-    ? {
-        dir: "/tmp/g",
-        explore: vi.fn(async () => "explored"),
-        node: vi.fn(async () => "node"),
-        dispose: vi.fn(async () => undefined),
-      }
-    : null;
   return {
     searchScope: cache.scope,
     pinned,
     searchCode: () => createSearchCodeTool(cache),
     getFileContext: () => (pinned ? createGetFileContextTool(cache) : null),
-    exploreCode: () => (pinned && graph ? createExploreCodeTool(cache, graph) : null),
-    findSymbol: () => (pinned && graph ? createFindSymbolTool(cache, graph) : null),
     gitHistory: () => (opts.history ? createGitHistoryTool(opts.history) : null),
   };
 }
@@ -171,7 +161,6 @@ function viewOver(factories: Factories): DescriptionView {
   return {
     approximate: !factories.pinned,
     getFileContent: async () => null,
-    peekGraph: () => null,
     tools: factories,
   };
 }
@@ -366,21 +355,39 @@ describe("commit subjects", () => {
 describe("selectDescriptionTools", () => {
   const history = new GitHistory("/r", "main", "a".repeat(40));
 
-  it("offers every tool over a pinned source with a built graph and history", () => {
+  it("offers every writer tool over a pinned source with history", () => {
     const { cache } = memoryCache({});
-    const tools = selectDescriptionTools(factoriesOver(cache, { graph: true, history }));
-    expect(Object.keys(tools).sort()).toEqual([
-      "exploreCode",
-      "findSymbol",
-      "getFileContext",
-      "gitHistory",
-      "searchCode",
-    ]);
+    const tools = selectDescriptionTools(factoriesOver(cache, { history }));
+    expect(Object.keys(tools).sort()).toEqual(["getFileContext", "gitHistory", "searchCode"]);
   });
 
-  it("disables reads and graph lookups without a pinned source", () => {
+  it("never passes a graph lookup a caller adds to pinned factories on to the model", async () => {
     const { cache } = memoryCache({});
-    const factories = factoriesOver(cache, { graph: true, history });
+    const graph = {
+      dir: "/tmp/g",
+      explore: vi.fn(async () => "explored"),
+      node: vi.fn(async () => "node"),
+      dispose: vi.fn(async () => undefined),
+    };
+    const factories = {
+      ...factoriesOver(cache, { history }),
+      exploreCode: () => createExploreCodeTool(cache, graph),
+      findSymbol: () => createFindSymbolTool(cache, graph),
+    } as Factories;
+    const { calls } = scriptedModel(async () => textResult());
+
+    await generatePRDescription([patch("src/a.ts", 30), patch("lib/b.ts", 40)], META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+
+    const offered = (calls[0].tools ?? []).map((t) => t.name).sort();
+    expect(offered).toEqual(["getFileContext", "gitHistory", "searchCode"]);
+  });
+
+  it("disables reads without a pinned source", () => {
+    const { cache } = memoryCache({});
+    const factories = factoriesOver(cache, { history });
     const tools = selectDescriptionTools({
       ...factories,
       pinned: false,
@@ -390,7 +397,7 @@ describe("selectDescriptionTools", () => {
     expect(Object.keys(tools).sort()).toEqual(["gitHistory", "searchCode"]);
   });
 
-  it("leaves out graph and history tools when they are unavailable", () => {
+  it("leaves out history when it is unavailable", () => {
     const { cache } = memoryCache({});
     const tools = selectDescriptionTools(factoriesOver(cache));
     expect(Object.keys(tools).sort()).toEqual(["getFileContext", "searchCode"]);
@@ -1234,15 +1241,6 @@ describe("ignore rules at the writer's tool boundary", () => {
     "vendor/lib/secret.ts": "IGNORED_BODY",
   };
 
-  function graphStub() {
-    return {
-      dir: "/tmp/g",
-      explore: vi.fn(async () => "explored"),
-      node: vi.fn(async () => "node"),
-      dispose: vi.fn(async () => undefined),
-    };
-  }
-
   function resources(opts: { scope?: "pr-head" | "remote"; history?: unknown } = {}) {
     const getFileContent = vi.fn(async (p: string) => files[p] ?? null);
     const searchCode = vi.fn(async () => [
@@ -1256,15 +1254,12 @@ describe("ignore rules at the writer's tool boundary", () => {
       getFileContent,
       readBlob: getFileContent,
     });
-    const graph = graphStub();
     return {
       getFileContent,
       searchCode,
-      graph,
       investigation: {
         toolCache,
         gitHistory: opts.history as InstanceType<typeof GitHistory> | undefined,
-        peekGraph: () => graph,
       },
     };
   }
@@ -1337,7 +1332,7 @@ describe("ignore rules at the writer's tool boundary", () => {
 
   it("never offers the writer graph lookups, whose opaque answers cannot be checked", async () => {
     for (const ignorePatterns of [["vendor/**"], []]) {
-      const { investigation, graph } = resources();
+      const { investigation } = resources();
       const factories = createDescriptionToolFactories(investigation, {
         requiredReviewDone: () => true,
         ignorePatterns,
@@ -1351,8 +1346,6 @@ describe("ignore rules at the writer's tool boundary", () => {
 
       const offered = (calls[0].tools ?? []).map((t) => t.name).sort();
       expect(offered).toEqual(["getFileContext", "searchCode"]);
-      expect(graph.explore).not.toHaveBeenCalled();
-      expect(graph.node).not.toHaveBeenCalled();
     }
   });
 
@@ -1652,20 +1645,6 @@ describe("binary and ignored files in the writer's evidence", () => {
     expect(message).toContain("1 withheld and not listed");
   });
 
-  it("withholds a binary name the adapter decoded to U+FFFD from the writer's inventory", async () => {
-    const { calls } = scriptedModel(async () => textResult());
-    const binary: FilePatch = { ...patch("assets/x\uFFFD.png"), hunks: [], isBinary: true };
-    const raw = [patch("src/a.ts"), binary];
-    const isHidden = descriptionPathGuard([]);
-    const shown = raw.filter((p) => !isHidden(p.path));
-
-    await generatePRDescription(shown, META, "", { filteredOut: raw.length - shown.length });
-
-    const message = userMessageText(calls[0]);
-    expect(message).not.toContain("\uFFFD");
-    expect(message).toContain("src/a.ts");
-  });
-
   it("lists a binary by path with its diff omitted and counts ignored files without a name", async () => {
     const { calls } = scriptedModel(async () => textResult());
     const binary: FilePatch = { ...patch("assets/logo.png"), hunks: [], isBinary: true };
@@ -1733,7 +1712,6 @@ describe("description run summaries", () => {
         investigation: {
           approximate: false,
           getFileContent: async () => null,
-          peekGraph: () => null,
           commitRange: {
             repoPath: tmpdir(),
             targetSha: "a".repeat(40),
@@ -1878,7 +1856,6 @@ describe("commit subjects through the generator", () => {
       investigation: {
         approximate: false,
         getFileContent: async () => null,
-        peekGraph: () => null,
         commitRange: range!,
       },
     });

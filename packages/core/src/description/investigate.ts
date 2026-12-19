@@ -42,8 +42,6 @@ export interface DescriptionToolFactories {
   /** null when there is no search that reflects this PR, e.g. on an approximate checkout */
   searchCode(): Tool | null;
   getFileContext(): Tool | null;
-  exploreCode(): Tool | null;
-  findSymbol(): Tool | null;
   gitHistory(): Tool | null;
 }
 
@@ -153,8 +151,6 @@ export function createDescriptionToolFactories(
       pinned && toolCache.exactBlobs
         ? createGetFileContextTool(guardReads(toolCache, isIgnored))
         : null,
-    exploreCode: () => null,
-    findSymbol: () => null,
     gitHistory: () =>
       gitHistory
         ? createGitHistoryTool(guardHistory(gitHistory, isIgnored), { pathLookups: false })
@@ -218,7 +214,10 @@ export async function readPrCommitSubjects(
   }
 }
 
-/** the applicable tools only; reads need a pinned source, the graph must already exist */
+/**
+ * the applicable tools only; reads need a pinned source. only the named slots are read, so a graph
+ * lookup, whose opaque answer cannot be checked for withheld names, never reaches the writer
+ */
 export function selectDescriptionTools(
   factories: DescriptionToolFactories | undefined,
 ): Record<string, Tool> {
@@ -228,11 +227,7 @@ export function selectDescriptionTools(
     ["searchCode", factories.searchCode()],
     ["gitHistory", factories.gitHistory()],
     ...(factories.pinned
-      ? ([
-          ["getFileContext", factories.getFileContext()],
-          ["exploreCode", factories.exploreCode()],
-          ["findSymbol", factories.findSymbol()],
-        ] as [string, Tool | null][])
+      ? ([["getFileContext", factories.getFileContext()]] as [string, Tool | null][])
       : []),
   ];
   for (const [name, t] of optional) if (t) tools[name] = t;

@@ -1,4 +1,14 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,6 +52,7 @@ import {
   evaluateRun,
   openEvalOut,
   renderReport,
+  reportEvaluation,
   reserveEvalOut,
   writeRunArtifacts,
   type PairRecord,
@@ -94,6 +105,7 @@ function sample(
     toolCalls: 0,
     timeouts: 0,
     peakRequests: 1,
+    refusals: 0,
     ...overrides,
   };
 }
@@ -393,6 +405,9 @@ describe("latency", () => {
     expect(classifyPair(off, sample({ writer: "on", review: FAILED_REVIEW }))).toBe(
       "introduced-failure",
     );
+    // a refused or overrun request was cut short, even when the pipeline caught it and posted
+    expect(classifyPair(off, sample({ writer: "on", refusals: 1 }))).toBe("truncated");
+    expect(classifyPair(sample({ refusals: 2 }), on)).toBe("truncated");
   });
 
   it("measures delay over usable pairs only and counts the rest by kind", () => {
@@ -418,6 +433,7 @@ describe("latency", () => {
       "control-failed": 1,
       "writer-missing": 1,
       "unexpected-write": 0,
+      truncated: 0,
     });
     expect(l.pairedDeltaP95).toBe(80);
     expect(l.summaryP95).toEqual({ off: 1000, on: 1080 });
@@ -527,6 +543,17 @@ describe("verdict", () => {
     ]);
   });
 
+  it("never counts truncated work toward adoption", () => {
+    const samples = fullSamples(0);
+    samples[1] = { ...samples[1], refusals: 1 };
+    const verdict = decide(fullQuality(12), summarizeLatency(samples));
+    expect(verdict).toMatchObject({ status: "complete", decision: "revise" });
+    expect(verdict.status === "complete" && verdict.reasons).toEqual([
+      "1 pairs had a request refused or cut short by the spend gate",
+    ]);
+    expect(verdict.status === "complete" && verdict.latency.pairs.usable).toBe(35);
+  });
+
   it("names a failed control apart from a failure the writer introduced", () => {
     const samples = fullSamples(0);
     samples[0] = { ...samples[0], review: FAILED_REVIEW };
@@ -580,8 +607,10 @@ function runMetadata(overrides: Partial<RunMetadata> = {}): RunMetadata {
         outputTokens: 10,
         unknownAttempts: 0,
         retainedTokens: 0,
+        refusals: 0,
       },
     },
+    unscopedRefusals: 0,
     seed: SEED,
     budget: { maxTokens: 1000 },
     tokensCommitted: 110,
@@ -658,6 +687,17 @@ describe("run records", () => {
     expect(JSON.stringify(raw.pairs)).toContain("<!-- rusty-bot-description -->");
     expect(blindCopy("<!-- rusty-bot-description -->\r\nbody")).toBe("body");
     expect(blindCopy(stampDescription(STAMP, true, "body"))).toBe("body");
+  });
+
+  it("strips only the leading header and keeps the rest byte for byte", () => {
+    const quoted =
+      "\n## Summary  \n\n> <!-- rusty-bot-description -->\n`<!-- rusty-bot-description:v2 rev=x -->`\n\n";
+    expect(blindCopy(stampDescription(STAMP, false, quoted))).toBe(quoted);
+    expect(blindCopy(`<!-- rusty-bot-description -->\n${quoted}`)).toBe(quoted);
+    // a marker anywhere but the start is the body's own text
+    expect(blindCopy(`text\n<!-- rusty-bot-description -->\n`)).toBe(
+      "text\n<!-- rusty-bot-description -->\n",
+    );
   });
 
   it("rejects a duplicated pair standing in for a missing one", () => {
@@ -754,6 +794,42 @@ describe("run records", () => {
     const problems = problemsOf(raw);
     expect(problems.join("\n")).toMatch(/pairs\.json: invalid record at 0\.arm/);
     expect(problems.join("\n")).not.toMatch(/baseline|candidate|SECRET-TEXT/);
+  });
+
+  it("rejects a summary time that contradicts whether a summary was posted", () => {
+    const missing = records();
+    missing.samples[0].summaryMs = null;
+    expect(problemsOf(missing)).toContain(
+      "sample 0: the summary time does not match whether a summary was posted",
+    );
+    const phantom = records();
+    phantom.samples[1].review = { ...FAILED_REVIEW, summaryPosted: false };
+    phantom.samples[1].summaryMs = 10;
+    expect(problemsOf(phantom)).toContain(
+      "sample 1: the summary time does not match whether a summary was posted",
+    );
+  });
+
+  it("calls a whitespace seed or a key missing a case broken instead of throwing", () => {
+    for (const seed of [" ", "two words", "tab\tseed", ""]) {
+      const raw = records();
+      raw.run.seed = seed;
+      raw.key.seed = seed;
+      expect(() => check(raw), JSON.stringify(seed)).not.toThrow();
+      expect(check(raw).ok, JSON.stringify(seed)).toBe(false);
+    }
+    const short = records();
+    short.key.entries = short.key.entries.slice(1);
+    expect(() => check(short)).not.toThrow();
+    expect(problemsOf(short)).toContain(
+      "the blind key does not match the assignment its seed gives",
+    );
+  });
+
+  it("calls a request refused outside any dispatch scope broken", () => {
+    const raw = records();
+    raw.run.unscopedRefusals = 1;
+    expect(problemsOf(raw)).toContain("1 requests were refused outside any dispatch scope");
   });
 
   it("reveals nothing when deciding finds the harness wrote with the writer off", () => {
@@ -880,5 +956,74 @@ describe("output directory", () => {
     });
     expect((await stat(join(out, ARTIFACTS.key))).mode & 0o777).toBe(0o600);
     await expect(writeRunArtifacts(out, artifacts)).rejects.toThrow(/EEXIST/);
+  });
+
+  /** a reserved directory holding a two-case run's records, as the report step reads them */
+  async function runDir(raw = records()): Promise<string> {
+    const out = await reserveEvalOut(join(await tempDir(), "out"), REPO);
+    await writeRunArtifacts(out, {
+      run: raw.run,
+      key: raw.key,
+      pairs: raw.pairs,
+      samples: raw.samples,
+      outputs: raw.outputs.cases,
+    });
+    await writeFile(join(out, ARTIFACTS.ratings), JSON.stringify(raw.ratings));
+    return out;
+  }
+
+  async function expectNothingRevealed(out: string) {
+    for (const file of [ARTIFACTS.report, ARTIFACTS.verdict]) {
+      const text = await readFile(join(out, file), "utf8");
+      expect(text, file).toContain("broken");
+      expect(text, file).not.toMatch(/fixed\\?-seed|"seed"|Blind seed|Candidate label|"entries"/);
+    }
+  }
+
+  it("reports tampered seeds, keys and summary times as broken without revealing them", async () => {
+    const tampers: ((raw: ReturnType<typeof records>) => void)[] = [
+      (raw) => {
+        raw.run.seed = "fixed seed";
+        raw.key.seed = "fixed seed";
+      },
+      (raw) => {
+        raw.key.entries = raw.key.entries.slice(1);
+      },
+      (raw) => {
+        raw.samples[0].summaryMs = null;
+      },
+    ];
+    for (const tamper of tampers) {
+      const raw = records();
+      tamper(raw);
+      const out = await runDir(raw);
+      await expect(reportEvaluation(out, { cases: CASES })).resolves.toMatchObject({
+        status: "broken",
+      });
+      await expectNothingRevealed(out);
+    }
+  });
+
+  it("reruns a report in place and never writes through a linked report or verdict", async () => {
+    const out = await runDir();
+    await expect(reportEvaluation(out, { cases: CASES })).resolves.toMatchObject({
+      status: "complete",
+    });
+    await expect(reportEvaluation(out, { cases: CASES })).resolves.toMatchObject({
+      status: "complete",
+    });
+    expect((await stat(join(out, ARTIFACTS.report))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(out, ARTIFACTS.verdict))).mode & 0o777).toBe(0o600);
+
+    for (const file of [ARTIFACTS.report, ARTIFACTS.verdict]) {
+      const elsewhere = await tempDir();
+      const sentinel = join(elsewhere, "sentinel.txt");
+      await writeFile(sentinel, "SENTINEL-OUTSIDE");
+      const linked = await runDir();
+      await symlink(sentinel, join(linked, file));
+      await expect(reportEvaluation(linked, { cases: CASES })).rejects.toThrow(/link/);
+      expect(await readFile(sentinel, "utf8")).toBe("SENTINEL-OUTSIDE");
+      expect(await readlink(join(linked, file))).toBe(sentinel);
+    }
   });
 });

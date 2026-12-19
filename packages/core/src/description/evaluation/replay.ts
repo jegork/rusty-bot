@@ -32,6 +32,7 @@ import type {
 } from "../../types.js";
 import { BASELINE_SHA, type HistoricalCase, type SyntheticCase } from "./cases.js";
 import {
+  SeedSchema,
   assignBlind,
   planSamples,
   type PipelineSample,
@@ -54,7 +55,8 @@ const run = promisify(execFile);
 /**
  * git that reads nothing from the host: hooks export GIT_DIR and friends, and user or system
  * config, attributes and ignores change what diff prints, so all of them are left out. pathspecs
- * are literal so a path is only ever itself
+ * are literal so a path is only ever itself, and no transport is allowed, so a partial clone fails
+ * on a missing object instead of fetching it
  */
 export function isolatedGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -68,13 +70,17 @@ export function isolatedGitEnv(): NodeJS.ProcessEnv {
     GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_LITERAL_PATHSPECS: "1",
-    GIT_CONFIG_COUNT: "3",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_PROTOCOL_FROM_USER: "0",
+    GIT_CONFIG_COUNT: "4",
     GIT_CONFIG_KEY_0: "core.excludesFile",
     GIT_CONFIG_VALUE_0: "/dev/null",
     GIT_CONFIG_KEY_1: "core.attributesFile",
     GIT_CONFIG_VALUE_1: "/dev/null",
     GIT_CONFIG_KEY_2: "core.hooksPath",
     GIT_CONFIG_VALUE_2: "/dev/null",
+    GIT_CONFIG_KEY_3: "protocol.allow",
+    GIT_CONFIG_VALUE_3: "never",
   };
 }
 
@@ -173,6 +179,25 @@ export async function listDirectoryAt(
 
 const MAX_GREP_RESULTS = 20;
 
+const partialClones = new Map<string, Promise<boolean>>();
+
+/** whether objects may be missing locally; git grep skips a missing blob instead of failing */
+function isPartialClone(repo: string): Promise<boolean> {
+  let known = partialClones.get(repo);
+  if (!known) {
+    known = git(repo, [
+      "config",
+      "--get-regexp",
+      "^(extensions\\.partialclone|remote\\..*\\.promisor)$",
+    ]).then(
+      (v) => v.trim() !== "",
+      () => false,
+    );
+    partialClones.set(repo, known);
+  }
+  return known;
+}
+
 /** fixed-string search in one commit; output is NUL-delimited so a path is read exactly */
 export async function grepAt(
   repo: string,
@@ -180,6 +205,9 @@ export async function grepAt(
   query: string,
 ): Promise<{ file: string; line: number; content: string }[]> {
   if (query === "" || /[\0\n]/.test(query)) return [];
+  if (await isPartialClone(repo)) {
+    throw new Error("a partial clone can be missing objects; replay needs a full clone");
+  }
   let out: string;
   try {
     out = await git(repo, ["grep", "-z", "-n", "-I", "-F", "--no-color", "-e", query, sha, "--"]);
@@ -434,6 +462,8 @@ export class DispatchContext {
   closed = false;
   readonly attemptsLeft: Partial<Record<DispatchRole, number>>;
   readonly usage: Partial<Record<DispatchRole, TransportUsage>> = {};
+  /** requests refused, denied by a budget or billed past their bound; any one truncates the work */
+  refusals = 0;
   constructor(
     readonly kind: "baseline" | "candidate" | "sample",
     attempts: Partial<Record<DispatchRole, number>>,
@@ -643,7 +673,11 @@ function textOf(value: unknown): string {
   return typeof r.text === "string" ? r.text : textOf(r.content);
 }
 
-/** the system text and tool names actually sent, whatever the shape, as one comparable string */
+/**
+ * the static parts actually sent, whatever the shape: the system text, every tool definition and
+ * the native output schema. user and assistant messages carry the case's own data and are left out;
+ * only a hash of this is ever kept
+ */
 function promptVariant(shape: BodyShape, body: Record<string, unknown>): string {
   const messages = Array.isArray(body.messages)
     ? body.messages
@@ -658,15 +692,10 @@ function promptVariant(shape: BodyShape, body: Record<string, unknown>): string 
       .filter((m) => m?.role === "system" || m?.role === "developer")
       .map((m) => textOf(m?.content)),
   ].join("\n");
-  const tools = (Array.isArray(body.tools) ? body.tools : [])
-    .map((t) => {
-      const r = asRecord(t);
-      const fn = asRecord(r?.function);
-      const name = r?.name ?? fn?.name;
-      return typeof name === "string" ? name : "";
-    })
-    .sort();
-  return JSON.stringify({ shape, system, tools });
+  const tools = (Array.isArray(body.tools) ? body.tools : []).map(canonical).sort();
+  const text = asRecord(body.text);
+  const output = body.response_format ?? text?.format ?? body.output_format ?? null;
+  return canonical({ shape, system, tools, output, toolChoice: body.tool_choice ?? null });
 }
 
 function billedTokens(
@@ -693,7 +722,59 @@ function billedTokens(
 }
 
 function emptyUsage(): TransportUsage {
-  return { attempts: 0, inputTokens: 0, outputTokens: 0, unknownAttempts: 0, retainedTokens: 0 };
+  return {
+    attempts: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    unknownAttempts: 0,
+    retainedTokens: 0,
+    refusals: 0,
+  };
+}
+
+// fields that make the provider add state, tools, models or completions the body does not show,
+// so the attempt's worst case cannot be read from what is sent
+const EXPANDING_FIELDS: Record<BodyShape, readonly string[]> = {
+  messages: ["mcp_servers", "container"],
+  responses: ["previous_response_id", "conversation", "prompt", "background"],
+  chat: ["plugins", "models", "route", "web_search_options"],
+};
+
+/** why a body would let the provider expand it beyond its bound, or null when it cannot */
+function expandedState(shape: BodyShape, body: Record<string, unknown>): string | null {
+  const field = EXPANDING_FIELDS[shape].find((f) => body[f] !== undefined && body[f] !== null);
+  if (field !== undefined) return `a request with provider-side ${field}`;
+  if (body.n !== undefined && body.n !== 1) return "a request for more than one completion";
+  if (shape === "responses" && Array.isArray(body.input)) {
+    const items = body.input as unknown[];
+    if (items.some((i) => asRecord(i)?.type === "item_reference")) {
+      return "a request that references stored items";
+    }
+  }
+  const tools = body.tools === undefined ? [] : body.tools;
+  if (!Array.isArray(tools)) return "tools that are not a list";
+  for (const t of tools) {
+    const type = asRecord(t)?.type;
+    // only tools the client runs; a provider-run tool searches, fetches or executes unbounded
+    const client =
+      shape === "messages" ? type === undefined || type === "custom" : type === "function";
+    if (!client) return "a provider-run tool";
+  }
+  return null;
+}
+
+/** JSON with sorted keys, so equal definitions hash equally whatever order the sdk wrote */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const r = asRecord(value);
+  if (r) {
+    return `{${Object.keys(r)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(r[k])}`)
+      .join(",")}}`;
+  }
+  // undefined has no JSON form; it hashes as null, the way JSON.stringify writes it in an array
+  return value === undefined ? "null" : JSON.stringify(value);
 }
 
 /**
@@ -706,6 +787,8 @@ export class TransportGate {
   readonly byRole: Record<string, TransportUsage> = {};
   readonly promptVariants: Record<string, Record<string, number>> = {};
   refusals = 0;
+  /** refusals with no dispatch scope to charge them to: a request from outside the run's plan */
+  unscopedRefusals = 0;
   /** set when a provider billed more than an attempt reserved; nothing is sent after that */
   halted = false;
 
@@ -716,46 +799,58 @@ export class TransportGate {
     readonly limits: GateLimits = DEFAULT_GATE_LIMITS,
   ) {}
 
-  private refuse(reason: string): never {
+  /** every refusal is counted against its scope and role, even when the caller later catches it */
+  private record(ctx: DispatchContext | undefined, role?: DispatchRole): void {
     this.refusals++;
+    if (ctx) ctx.refusals++;
+    else this.unscopedRefusals++;
+    if (role) (this.byRole[role] ??= emptyUsage()).refusals++;
+  }
+
+  private refuse(reason: string, ctx?: DispatchContext, role?: DispatchRole): never {
+    this.record(ctx, role);
     throw new RefusedDispatchError(reason);
   }
 
   readonly fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const ctx = contextStorage.getStore();
-    if (this.halted) this.refuse("dispatch halted after a provider billed more than was reserved");
-    if (!ctx || ctx.closed) this.refuse("a request outside an open dispatch scope");
+    if (this.halted)
+      this.refuse("dispatch halted after a provider billed more than was reserved", ctx);
+    if (!ctx || ctx.closed) this.refuse("a request outside an open dispatch scope", ctx);
     const role: DispatchRole | undefined =
       ctx.kind === "sample" ? (roleStorage.getStore() as DispatchRole | undefined) : ctx.kind;
     if (role !== "baseline" && role !== "candidate" && role !== "review" && role !== "optional") {
-      this.refuse("a pipeline request with no known role");
+      this.refuse("a pipeline request with no known role", ctx);
     }
-    if (input instanceof Request) this.refuse("a Request object; the sdk sends a url and a body");
+    const refuse: (reason: string) => never = (reason) => this.refuse(reason, ctx, role);
+    if (input instanceof Request) refuse("a Request object; the sdk sends a url and a body");
     const url = new URL(String(input));
     if (url.origin !== this.approved.origin)
-      this.refuse("a request to a route other than the approved one");
+      refuse("a request to a route other than the approved one");
     if ((init?.method ?? "GET").toUpperCase() !== "POST" || typeof init?.body !== "string") {
-      this.refuse("a request that is not a JSON POST");
+      refuse("a request that is not a JSON POST");
     }
     const shape = bodyShape(this.approved.provider, url.pathname);
-    if (!shape) this.refuse("an endpoint whose body the gate cannot bound");
+    if (!shape) refuse("an endpoint whose body the gate cannot bound");
     let body: Record<string, unknown> | null;
     try {
       body = asRecord(JSON.parse(init.body) as unknown);
     } catch {
       body = null;
     }
-    if (!body) this.refuse("a body that is not a JSON object");
+    if (!body) refuse("a body that is not a JSON object");
     if (body.model !== this.approved.modelId)
-      this.refuse("a request naming a model other than the approved one");
-    if (body.stream === true) this.refuse("a streaming request");
+      refuse("a request naming a model other than the approved one");
+    if (body.stream === true) refuse("a streaming request");
+    const expanded = expandedState(shape, body);
+    if (expanded !== null) refuse(expanded);
     const cap = this.limits.outputCapTokens;
     const fields = OUTPUT_FIELD[shape];
     const present = fields.find((f) => body[f] !== undefined);
     if (present !== undefined) {
       const asked = body[present];
       if (typeof asked !== "number" || !Number.isSafeInteger(asked) || asked <= 0)
-        this.refuse("an invalid output limit");
+        refuse("an invalid output limit");
       if (asked > cap) body[present] = cap;
     } else {
       body[fields[fields.length - 1]] = cap;
@@ -763,22 +858,29 @@ export class TransportGate {
     const sent = JSON.stringify(body);
     const bytes = Buffer.byteLength(sent);
     if (role !== "review" && bytes > this.limits.maxDescriptionRequestBytes) {
-      this.refuse("a description request larger than its bound");
+      refuse("a description request larger than its bound");
     }
     if (role !== "review") {
       const left = ctx.attemptsLeft[role] ?? 0;
-      if (left <= 0) this.refuse("the scope has used all its attempts");
+      if (left <= 0) refuse("the scope has used all its attempts");
       ctx.attemptsLeft[role] = left - 1;
     }
     const bound = attemptBound(this.limits, bytes);
     const sub = role === "review" ? ctx.reviewLedger : undefined;
-    if (role === "review" && !sub) this.refuse("a review request outside a sample's budget");
-    const reservation = this.ledger.reserve(bound, `a ${role} attempt`);
+    if (role === "review" && !sub) refuse("a review request outside a sample's budget");
+    let reservation: Reservation;
     let subReservation: Reservation | undefined;
+    try {
+      reservation = this.ledger.reserve(bound, `a ${role} attempt`);
+    } catch (err) {
+      this.record(ctx, role);
+      throw err;
+    }
     try {
       subReservation = sub?.reserve(bound, "the sample's review budget");
     } catch (err) {
       this.ledger.settle(reservation, 0);
+      this.record(ctx, role);
       throw err;
     }
     const usage = (this.byRole[role] ??= emptyUsage());
@@ -793,7 +895,14 @@ export class TransportGate {
     try {
       const signals = [ctx.controller.signal, AbortSignal.timeout(this.limits.attemptTimeoutMs)];
       if (init.signal) signals.push(init.signal);
-      const res = await this.next(url, { ...init, body: sent, signal: AbortSignal.any(signals) });
+      // a redirect would send the same prompt to a route nobody approved
+      const res = await this.next(url, {
+        ...init,
+        body: sent,
+        redirect: "error",
+        signal: AbortSignal.any(signals),
+      });
+      if (res.status >= 300 && res.status < 400) refuse("a redirect answer");
       const text = await res.text();
       if (res.ok) {
         try {
@@ -808,7 +917,10 @@ export class TransportGate {
       return new Response(text, { status: res.status, statusText: res.statusText, headers });
     } finally {
       const total = billed ? safeAdd(billed.input, billed.output) : null;
-      if (total !== null && total > bound) this.halted = true;
+      if (total !== null && total > bound) {
+        this.halted = true;
+        this.record(ctx, role);
+      }
       for (const u of [usage, ctxUsage]) {
         if (billed) {
           u.inputTokens += billed.input;
@@ -850,6 +962,7 @@ function clone<T>(value: T): T {
 
 /** an arm's raw answer as a record; anything malformed stays a failure */
 async function armResult(
+  ctx: DispatchContext,
   draft: () => Promise<unknown>,
   usage: () => RoleUsage | null,
 ): Promise<ArmResult> {
@@ -858,6 +971,8 @@ async function armResult(
     const parsed = ArmOutputSchema.safeParse(await draft());
     const durationMs = Math.round(performance.now() - startedAt);
     if (!parsed.success) return { status: "failed", reason: "MalformedResult", durationMs };
+    // a draft that came back after a refused or overrun request was cut short somewhere
+    if (ctx.refusals > 0) return { status: "failed", reason: "TruncatedDispatch", durationMs };
     return {
       status: "ok",
       markdown: parsed.data.markdown,
@@ -912,6 +1027,7 @@ export function runCandidateArm(
       })()
     : undefined;
   return armResult(
+    ctx,
     () =>
       withDispatchContext(ctx, () =>
         withMeter(meter, () =>
@@ -961,6 +1077,7 @@ export function runBaselineArm(
 ): Promise<ArmResult> {
   const ctx = new DispatchContext("baseline", { baseline: BASELINE_ATTEMPTS });
   return armResult(
+    ctx,
     () =>
       withDispatchContext(ctx, () => {
         let timer: NodeJS.Timeout | undefined;
@@ -1161,6 +1278,7 @@ export async function runPipelineSample(
     toolCalls: meter.toolCalls,
     timeouts: meter.timeouts,
     peakRequests: meter.peak,
+    refusals: ctx.refusals,
   };
 }
 
@@ -1226,7 +1344,10 @@ export function readLiveApproval(env: NodeJS.ProcessEnv, resolvedModel: string):
   const out = env.EVAL_OUT?.trim() ?? "";
   if (base === "") throw new Error("EVAL_BASE must name the baseline worktree");
   if (out === "") throw new Error("EVAL_OUT must name the private output directory");
-  const seed = env.EVAL_SEED?.trim() ?? "";
+  const seed = env.EVAL_SEED ?? "";
+  if (seed !== "" && !SeedSchema.safeParse(seed).success) {
+    throw new Error("EVAL_SEED must be 1 to 200 printable characters with no whitespace");
+  }
   return {
     model: resolvedModel,
     maxTokens: safePositiveInt(env.EVAL_MAX_TOKENS, "EVAL_MAX_TOKENS"),
@@ -1372,6 +1493,7 @@ export async function runEvaluation(deps: EvaluationDeps): Promise<EvaluationSum
         toolCalls: 0,
         timeouts: 0,
         peakRequests: 0,
+        refusals: 0,
       };
     }
     samples.push(sample);
@@ -1386,6 +1508,7 @@ export async function runEvaluation(deps: EvaluationDeps): Promise<EvaluationSum
     settings: shared.settings,
     promptVariants: gate.promptVariants,
     transport: gate.byRole,
+    unscopedRefusals: gate.unscopedRefusals,
     seed: approval.seed,
     budget: {
       maxTokens: approval.maxTokens,

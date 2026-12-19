@@ -92,6 +92,7 @@ const { HISTORICAL_CASES, SYNTHETIC_CASES, BASELINE_SHA } =
 const replay = await import("../description/evaluation/replay.js");
 hooks.wrap = (model, role) =>
   replay.meteredModel(model as Parameters<typeof replay.meteredModel>[0], role);
+const { classifyPair } = await import("../description/evaluation/score.js");
 const { ARTIFACTS, openEvalOut, reportEvaluation, reserveEvalOut } =
   await import("../description/evaluation/report.js");
 
@@ -184,6 +185,72 @@ async function fixtureRepo(
 
 function fixtureCase(id: string, parent: string, sha: string): HistoricalCase {
   return { ...HISTORICAL_CASES[0], id, sha, parent };
+}
+
+interface JsonSchema {
+  type?: string | string[];
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  enum?: unknown[];
+  const?: unknown;
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  allOf?: JsonSchema[];
+  $ref?: string;
+  minItems?: number;
+  minLength?: number;
+  minimum?: number;
+  exclusiveMinimum?: number;
+  $defs?: Record<string, JsonSchema>;
+  definitions?: Record<string, JsonSchema>;
+}
+
+/** the smallest value a native output schema accepts, so a scripted upstream answers every stage */
+function minimalInstance(schema: JsonSchema, root: JsonSchema): unknown {
+  if (schema.$ref) {
+    const name = schema.$ref.split("/").pop() ?? "";
+    const target = root.$defs?.[name] ?? root.definitions?.[name];
+    return target ? minimalInstance(target, root) : null;
+  }
+  if ("const" in schema) return schema.const;
+  if (schema.enum) return schema.enum[0];
+  const variants = schema.anyOf ?? schema.oneOf;
+  if (variants) {
+    const none = variants.find((v) => v.type === "null");
+    return none ? null : minimalInstance(variants[0], root);
+  }
+  if (schema.allOf) return minimalInstance(schema.allOf[0], root);
+  const type = Array.isArray(schema.type)
+    ? schema.type.includes("null")
+      ? "null"
+      : schema.type[0]
+    : schema.type;
+  switch (type) {
+    case "object":
+      return Object.fromEntries(
+        (schema.required ?? []).map((k) => [
+          k,
+          minimalInstance(schema.properties?.[k] ?? {}, root),
+        ]),
+      );
+    case "array":
+      return Array.from({ length: schema.minItems ?? 0 }, () =>
+        minimalInstance(schema.items ?? {}, root),
+      );
+    case "string":
+      return "x".repeat(Math.max(1, schema.minLength ?? 1));
+    case "integer":
+    case "number":
+      return (
+        schema.minimum ?? (schema.exclusiveMinimum !== undefined ? schema.exclusiveMinimum + 1 : 0)
+      );
+    case "boolean":
+      return false;
+    case undefined:
+    default:
+      return null;
+  }
 }
 
 const LEGACY_BODY = "<!-- rusty-bot-description -->\n## Summary\n\nOld style.";
@@ -554,6 +621,35 @@ if (OFFLINE) {
       await writeFile(join(dir, "a.ts"), "2\n");
       await expect(replay.verifyBaselineCheckout(dir, shas[0])).rejects.toThrow(/modified tracked/);
     });
+
+    it("never fetches from a remote, a partial clone's promisor included", async () => {
+      const { dir: origin, shas } = await fixtureRepo([{ "a.txt": "needle\n" }]);
+      const plain: NodeJS.ProcessEnv = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+      for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("GIT_")) plain[k] = v;
+      const clone = join(await tempDir(), "clone");
+      execFileSync("git", ["-C", origin, "config", "uploadpack.allowFilter", "true"], {
+        env: plain,
+      });
+      execFileSync(
+        "git",
+        ["clone", "-q", "--no-checkout", "--filter=blob:none", `file://${origin}`, clone],
+        { env: plain },
+      );
+      const env = replay.isolatedGitEnv();
+      expect(env.GIT_NO_LAZY_FETCH).toBe("1");
+      await expect(replay.readBlobAt(clone, shas[0], "a.txt")).rejects.toThrow();
+      await expect(replay.grepAt(clone, shas[0], "needle")).rejects.toThrow(/partial clone/);
+      await expect(replay.git(clone, ["ls-remote", `file://${origin}`])).rejects.toThrow(
+        /not allowed/,
+      );
+      // the blob is still missing: nothing was fetched on the reads' behalf
+      expect(() =>
+        execFileSync("git", ["-C", clone, "cat-file", "-e", `${shas[0]}:a.txt`], {
+          env: { ...plain, GIT_NO_LAZY_FETCH: "1" },
+          stdio: "ignore",
+        }),
+      ).toThrow();
+    });
   });
 
   describe("spend bounds", () => {
@@ -690,6 +786,7 @@ if (OFFLINE) {
           outputTokens: 8,
           unknownAttempts: 0,
           retainedTokens: 0,
+          refusals: 0,
         },
       });
       expect(gate.ledger.spent).toBe(48);
@@ -805,7 +902,10 @@ if (OFFLINE) {
         usage = { prompt_tokens: 10, completion_tokens: 10 ** 9 };
         await gate.fetch(ROUTE, init);
         expect(gate.halted).toBe(true);
+        // the overrun is recorded against the scope, so its work cannot count
+        expect(ctx.refusals).toBe(1);
         await expect(gate.fetch(ROUTE, init)).rejects.toThrow(/halted/);
+        expect(ctx.refusals).toBe(2);
       });
       expect(t.spy).toHaveBeenCalledTimes(2);
     });
@@ -946,6 +1046,260 @@ if (OFFLINE) {
       expect(t.spy).not.toHaveBeenCalled();
       expect(runReview).not.toHaveBeenCalled();
       expect(await readdir(join(dir, "link"))).toEqual([]);
+    });
+
+    it("sends with redirects refused and treats a redirect answer as a refusal", async () => {
+      const t = fakeTransport(
+        () =>
+          new Response(null, { status: 307, headers: { location: "https://elsewhere.invalid/" } }),
+      );
+      const gate = installGate(t.next);
+      const ctx = new replay.DispatchContext("candidate", { candidate: 5 });
+      await replay.withDispatchContext(ctx, () =>
+        expect(gate.fetch(ROUTE, POST({ model: "acme/m1", messages: [] }))).rejects.toThrow(
+          /redirect/,
+        ),
+      );
+      expect(t.spy.mock.calls[0][1]?.redirect).toBe("error");
+      expect(ctx.refusals).toBe(1);
+    });
+
+    it("refuses provider-side state and server tools on every route before dispatch", async () => {
+      const routes: {
+        model: string;
+        url: string;
+        base: Record<string, unknown>;
+        expanded: Record<string, unknown>[];
+      }[] = [
+        {
+          model: "openai/gpt-x",
+          url: "https://api.openai.com/v1/responses",
+          base: { model: "gpt-x", input: [{ role: "user", content: "x" }] },
+          expanded: [
+            { previous_response_id: "resp_1" },
+            { conversation: "conv_1" },
+            { prompt: { id: "pmpt_1" } },
+            { background: true },
+            { input: [{ type: "item_reference", id: "rs_1" }] },
+            { tools: [{ type: "web_search" }] },
+            { tools: [{ type: "mcp", server_url: "https://example.invalid" }] },
+          ],
+        },
+        {
+          model: APPROVED,
+          url: ROUTE,
+          base: { model: "acme/m1", messages: [{ role: "user", content: "x" }] },
+          expanded: [
+            { plugins: [{ id: "web" }] },
+            { models: ["acme/m1", "acme/other"] },
+            { n: 2 },
+            { tools: [{ type: "web_search" }] },
+          ],
+        },
+        {
+          model: "anthropic/claude-x",
+          url: "https://api.anthropic.com/v1/messages",
+          base: { model: "claude-x", messages: [{ role: "user", content: "x" }] },
+          expanded: [
+            { mcp_servers: [{ type: "url", url: "https://example.invalid" }] },
+            { container: "c_1" },
+            { tools: [{ type: "web_search_20250305", name: "web_search" }] },
+          ],
+        },
+      ];
+      for (const route of routes) {
+        const t = fakeTransport(() => json({}));
+        const gate = new replay.TransportGate(
+          t.next,
+          replay.approvedTransport(route.model),
+          new replay.TokenLedger(1e12),
+        );
+        const ctx = new replay.DispatchContext("candidate", { candidate: 50 });
+        await replay.withDispatchContext(ctx, async () => {
+          for (const extra of route.expanded) {
+            await expect(
+              gate.fetch(route.url, POST({ ...route.base, ...extra })),
+              `${route.model} ${JSON.stringify(extra)}`,
+            ).rejects.toThrow(replay.RefusedDispatchError);
+          }
+          expect(t.spy, route.model).not.toHaveBeenCalled();
+          await gate.fetch(route.url, POST(route.base));
+        });
+        expect(t.spy, route.model).toHaveBeenCalledTimes(1);
+        expect(ctx.refusals, route.model).toBe(route.expanded.length);
+      }
+    });
+
+    it("fingerprints static tool definitions and the output schema, never the prompt", async () => {
+      const t = fakeTransport(() => json(chatCompletion("x")));
+      const gate = installGate(t.next);
+      const tool = (description: string, type = "string") => ({
+        type: "function",
+        function: {
+          name: "searchCode",
+          description,
+          parameters: { type: "object", properties: { q: { type } } },
+        },
+      });
+      const schema = (key: string) => ({
+        type: "json_schema",
+        json_schema: {
+          name: "out",
+          schema: { type: "object", properties: { [key]: { type: "string" } } },
+        },
+      });
+      const body = (user: string, extra: Record<string, unknown>) =>
+        POST({
+          model: "acme/m1",
+          messages: [
+            { role: "system", content: "static system" },
+            { role: "user", content: user },
+          ],
+          ...extra,
+        });
+      const ctx = new replay.DispatchContext("candidate", { candidate: 10 });
+      await replay.withDispatchContext(ctx, async () => {
+        await gate.fetch(
+          ROUTE,
+          body("diff one", { tools: [tool("search")], response_format: schema("a") }),
+        );
+        await gate.fetch(
+          ROUTE,
+          body("diff two", { tools: [tool("search")], response_format: schema("a") }),
+        );
+        await gate.fetch(
+          ROUTE,
+          body("diff one", { tools: [tool("search the repo")], response_format: schema("a") }),
+        );
+        await gate.fetch(
+          ROUTE,
+          body("diff one", { tools: [tool("search", "number")], response_format: schema("a") }),
+        );
+        await gate.fetch(
+          ROUTE,
+          body("diff one", { tools: [tool("search")], response_format: schema("b") }),
+        );
+      });
+      const variants = gate.promptVariants.candidate ?? {};
+      // the user message differs between the first two; only the static parts tell variants apart
+      expect(Object.values(variants).sort()).toEqual([1, 1, 1, 2]);
+      expect(JSON.stringify(gate.promptVariants)).not.toMatch(
+        /diff one|diff two|static system|search/,
+      );
+    });
+
+    it("records a refusal the pipeline caught, so a successful summary still cannot count", async () => {
+      useRealProvider();
+      const t = fakeTransport(() => json(chatCompletion("a review")));
+      const gate = installGate(t.next);
+      const review = async (platform: ReviewPlatform) => {
+        try {
+          await generateProse({
+            modelConfig: resolveModelConfig(),
+            system: "review",
+            prompt: "the diff",
+            settings: resolveModelSettings("review"),
+            maxRetries: 0,
+          });
+        } catch {
+          // a stage that fails soft, as the pipeline's optional stages do
+        }
+        if (platform.generateDescription) await platform.provider.updatePRDescription("described");
+        await platform.provider.postSummaryComment("summary");
+        return 0;
+      };
+      const snapshot = synthetic();
+      const off = await replay.runPipelineSample(
+        snapshot,
+        { caseId: snapshot.caseId, repeat: 0, writer: "off", order: 0 },
+        { runReview: review, reviewRunTokens: 100 },
+      );
+      const on = await replay.runPipelineSample(
+        snapshot,
+        { caseId: snapshot.caseId, repeat: 0, writer: "on", order: 1 },
+        { runReview: review, reviewRunTokens: 100_000 },
+      );
+      expect(off.review).toMatchObject({ status: "ok", summaryPosted: true });
+      expect(off.refusals).toBe(1);
+      expect(on.refusals).toBe(0);
+      expect(classifyPair(off, on)).toBe("truncated");
+      expect(t.spy).toHaveBeenCalledTimes(1);
+      expect(gate.refusals).toBe(1);
+    });
+
+    it("fails an arm whose draft came back after one of its requests was refused", async () => {
+      const t = fakeTransport(() => json(chatCompletion("x")));
+      installGate(t.next);
+      const caught = {
+        generatePRDescription: async () => {
+          await fetch(ROUTE, POST({ model: "acme/other", messages: [] })).catch(() => undefined);
+          return { markdown: "## Summary\n\nlooks complete", tokenCount: 1 };
+        },
+      };
+      await expect(replay.runBaselineArm(caught, synthetic())).resolves.toMatchObject({
+        status: "failed",
+        reason: "TruncatedDispatch",
+      });
+    });
+
+    it("runs a real writer-off and writer-on review pair through the sdk and the gate", async () => {
+      const { dir, shas } = await fixtureRepo([
+        { "src/a.ts": "export const a = 1;\n" },
+        { "src/a.ts": "export function a(x: number) {\n  return x + 1;\n}\n" },
+      ]);
+      const snapshot = await replay.buildHistoricalSnapshot(
+        dir,
+        fixtureCase("fx", shas[0], shas[1]),
+      );
+      useRealProvider();
+      // openrouter models get their output schema in the system message, as in production
+      const t = fakeTransport((body) => {
+        const system = (body.messages as { role: string; content: unknown }[])
+          .filter((m) => m.role === "system")
+          .map((m) =>
+            typeof m.content === "string"
+              ? m.content
+              : (m.content as { text?: string }[]).map((c) => c.text ?? "").join(""),
+          )
+          .join("\n");
+        const at = system.lastIndexOf('{"$schema"');
+        if (at === -1) return json(chatCompletion("A review with no findings."));
+        const schema = JSON.parse(system.slice(at)) as JsonSchema;
+        const answer = schema.properties?.migrationNotes
+          ? BRIEFING
+          : minimalInstance(schema, schema);
+        return json(chatCompletion(JSON.stringify(answer)));
+      });
+      const gate = installGate(t.next);
+
+      const off = await replay.runPipelineSample(
+        snapshot,
+        { caseId: "fx", repeat: 0, writer: "off", order: 0 },
+        { repo: dir, reviewRunTokens: 5_000_000 },
+      );
+      const on = await replay.runPipelineSample(
+        snapshot,
+        { caseId: "fx", repeat: 0, writer: "on", order: 1 },
+        { repo: dir, reviewRunTokens: 5_000_000 },
+      );
+
+      expect(off).toMatchObject({
+        review: { status: "ok", exitCode: 0, summaryPosted: true },
+        description: { expected: false, written: false },
+        refusals: 0,
+      });
+      expect(on).toMatchObject({
+        review: { status: "ok", exitCode: 0, summaryPosted: true },
+        description: { expected: true, written: true },
+        refusals: 0,
+      });
+      expect(classifyPair(off, on)).toBe("usable");
+      expect(gate.byRole.review?.attempts).toBeGreaterThan(0);
+      expect(gate.byRole.optional?.attempts).toBeGreaterThan(0);
+      expect(gate.refusals).toBe(0);
+      for (const call of t.spy.mock.calls) expect(call[1]?.redirect).toBe("error");
+      expect(t.sent.every((s) => s.body.model === "acme/m1")).toBe(true);
+      expect(remoteAttempts).toEqual([]);
     });
   });
 

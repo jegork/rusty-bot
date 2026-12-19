@@ -17,9 +17,12 @@ export interface BlindKey {
   entries: BlindKeyEntry[];
 }
 
+/** a seed a person can copy exactly: printable, with no whitespace to lose or add */
+export const SeedSchema = z.string().regex(/^[\x21-\x7e]{1,200}$/);
+
 export const BlindKeySchema = z
   .object({
-    seed: z.string().min(1),
+    seed: SeedSchema,
     entries: z.array(
       z
         .object({
@@ -38,7 +41,9 @@ export const BlindKeySchema = z
  * over the list, so adding, removing or reordering cases leaves every other case's order unchanged
  */
 export function assignBlind(caseIds: readonly string[], seed: string): BlindKey {
-  if (seed.trim() === "") throw new Error("a blind assignment needs a recorded seed");
+  if (!SeedSchema.safeParse(seed).success) {
+    throw new Error("a blind assignment needs a recorded seed with no whitespace");
+  }
   if (new Set(caseIds).size !== caseIds.length) throw new Error("case ids must be distinct");
   return {
     seed,
@@ -306,6 +311,8 @@ export const PipelineSampleSchema = z
     toolCalls: Count,
     timeouts: Count,
     peakRequests: Count,
+    /** requests the spend gate refused or saw overrun, caught or not; any one truncates the run */
+    refusals: Count,
   })
   .strict();
 export type PipelineSample = z.infer<typeof PipelineSampleSchema>;
@@ -329,12 +336,15 @@ export type PairClass =
   | "control-failed"
   /** the control succeeded and the same case failed with the writer on */
   | "introduced-failure"
+  /** the spend gate refused or saw an overrun in either run, so its work was cut short */
+  | "truncated"
   /** both reviews succeeded but the writer wrote nothing */
   | "writer-missing"
   | "usable";
 
 export function classifyPair(off: PipelineSample, on: PipelineSample): PairClass {
   if (off.description.written) return "unexpected-write";
+  if (off.refusals > 0 || on.refusals > 0) return "truncated";
   if (off.review.status !== "ok") return "control-failed";
   if (on.review.status !== "ok") return "introduced-failure";
   if (!on.description.written) return "writer-missing";
@@ -358,6 +368,7 @@ export function classifyPairs(samples: readonly PipelineSample[]): {
 } {
   const counts: PairCounts = {
     "unexpected-write": 0,
+    truncated: 0,
     "control-failed": 0,
     "introduced-failure": 0,
     "writer-missing": 0,
@@ -559,6 +570,9 @@ export function decide(quality: QualitySummary, latency: LatencySummary): Verdic
     reasons.push(
       `${pairs["control-failed"]} comparisons lost to a failed writer-off review, not attributed to the writer`,
     );
+  }
+  if (pairs.truncated > 0) {
+    reasons.push(`${pairs.truncated} pairs had a request refused or cut short by the spend gate`);
   }
   const offP95 = latency.summaryP95.off;
   const deltaP95 = latency.pairedDeltaP95;

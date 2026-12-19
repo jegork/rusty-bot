@@ -1,4 +1,5 @@
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { lstat, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -10,6 +11,7 @@ import {
   RatingsSheetSchema,
   RateCardSchema,
   RoleUsageSchema,
+  SeedSchema,
   assignBlind,
   decide,
   labelOf,
@@ -78,6 +80,8 @@ export const TransportUsageSchema = z
     /** attempts whose billed usage is unknown, so their whole reservation was kept */
     unknownAttempts: Count,
     retainedTokens: Count,
+    /** requests refused, denied by a budget or billed past their bound */
+    refusals: Count,
   })
   .strict();
 export type TransportUsage = z.infer<typeof TransportUsageSchema>;
@@ -94,7 +98,9 @@ export const RunMetadataSchema = z
     /** hashes of the system prompt and tool names actually sent, counted per role */
     promptVariants: z.partialRecord(DispatchRoleSchema, z.record(PromptHash, Count)),
     transport: z.partialRecord(DispatchRoleSchema, TransportUsageSchema),
-    seed: z.string().min(1),
+    /** refusals no arm or sample could be charged with; any is a harness fault */
+    unscopedRefusals: Count,
+    seed: SeedSchema,
     budget: z.record(z.string(), Count),
     tokensCommitted: Count,
     /** true when dispatch stopped before the plan was done; such a run decides nothing */
@@ -141,12 +147,13 @@ export const ARTIFACTS = {
   verdict: "verdict.json",
 } as const;
 
-// the transport markers that tell the legacy body from a v2 one; a rater must see neither
-const TRANSPORT_MARKER = /<!--\s*rusty-bot-description[^>]*-->[ \t]*\r?\n?/g;
+// the ownership header a draft starts with, legacy or v2; it would name the arm to a rater
+const LEADING_HEADER =
+  /^(?:<!-- rusty-bot-description:v\d+ [^\n]*? -->\n|<!-- rusty-bot-description -->[ \t]*(?:\r?\n)?)/;
 
-/** the text a rater sees: the draft without the markers that would name its arm */
+/** the text a rater sees: the draft without its leading header, the rest byte for byte */
 export function blindCopy(markdown: string): string {
-  return markdown.replace(TRANSPORT_MARKER, "").trim();
+  return markdown.replace(LEADING_HEADER, "");
 }
 
 function isInside(root: string, path: string): boolean {
@@ -208,15 +215,29 @@ export async function openEvalOut(raw: string | undefined, checkoutRoot: string)
   return out;
 }
 
-// records are write-once so nothing overwrites a run's results or a rater's work; the report and
-// verdict are derived from them and may be redone after the sheet is fixed
-async function writeJson(
-  out: string,
-  file: string,
-  value: unknown,
-  flag: "wx" | "w" = "wx",
-): Promise<void> {
-  await writeFile(join(out, file), JSON.stringify(value, null, 2) + "\n", { flag, mode: 0o600 });
+// records are write-once so nothing overwrites a run's results or a rater's work; an exclusive
+// create also refuses an existing link rather than following it
+async function writeJson(out: string, file: string, value: unknown): Promise<void> {
+  await writeFile(join(out, file), JSON.stringify(value, null, 2) + "\n", {
+    flag: "wx",
+    mode: 0o600,
+  });
+}
+
+/**
+ * the report and verdict are derived and may be redone after the sheet is fixed. each is written
+ * to a fresh private file and renamed into place, so a rerun replaces it whole and a link put in
+ * its place is refused, never written through
+ */
+async function writeDerived(out: string, file: string, text: string): Promise<void> {
+  const target = join(out, file);
+  const existing = await lstat(target).catch(() => null);
+  if (existing && !existing.isFile()) {
+    throw new Error(`${file} is a link or not a regular file; refusing to write through it`);
+  }
+  const fresh = join(out, `.${file}.${randomBytes(8).toString("hex")}.tmp`);
+  await writeFile(fresh, text, { flag: "wx", mode: 0o600 });
+  await rename(fresh, target);
 }
 
 export interface RunArtifacts {
@@ -338,12 +359,21 @@ export function checkRun(
     problems.push("the run's planned cases are not the manifest's cases in order");
   }
   if (run.stoppedEarly) problems.push("the run stopped before its plan was done");
-  if (
-    key.seed !== run.seed ||
-    !isDeepStrictEqual(key.entries, assignBlind(ids, run.seed).entries)
-  ) {
-    problems.push("the blind key does not match the assignment its seed gives");
+  if (run.unscopedRefusals > 0) {
+    problems.push(`${run.unscopedRefusals} requests were refused outside any dispatch scope`);
   }
+  let expectedKey: BlindKey | null;
+  try {
+    expectedKey = assignBlind(ids, run.seed);
+  } catch {
+    expectedKey = null;
+  }
+  // only a key that covers every planned case is used to rebuild the blind sheet below
+  const keyMatches =
+    expectedKey !== null &&
+    key.seed === run.seed &&
+    isDeepStrictEqual(key.entries, expectedKey.entries);
+  if (!keyMatches) problems.push("the blind key does not match the assignment its seed gives");
 
   const pairCount = new Map<string, number>();
   for (const p of pairs) pairCount.set(p.caseId, (pairCount.get(p.caseId) ?? 0) + 1);
@@ -368,6 +398,11 @@ export function checkRun(
       s.review.exitCode === 0 && s.review.summaryPosted && s.review.failure === undefined;
     if ((s.review.status === "ok") !== succeeded) {
       problems.push(`sample ${s.order}: the review status does not match its outcome`);
+    }
+    if (s.review.summaryPosted !== (s.summaryMs !== null)) {
+      problems.push(
+        `sample ${s.order}: the summary time does not match whether a summary was posted`,
+      );
     }
   }
   const missing = [...planned].filter((k) => !seen.has(k)).length;
@@ -397,7 +432,7 @@ export function checkRun(
     const blind = outputById.get(c.id) ?? [];
     if (blind.length !== 1) {
       problems.push(`${c.id}: expected one blind case, found ${blind.length}`);
-    } else if (pair && !isDeepStrictEqual(blind[0], blindCase(c, pair, key))) {
+    } else if (pair && keyMatches && !isDeepStrictEqual(blind[0], blindCase(c, pair, key))) {
       problems.push(`${c.id}: the blind sheet does not match the private records`);
     }
   }
@@ -511,7 +546,7 @@ export function renderReport(
     "",
     "## Latency",
     "",
-    `Pairs: ${l.pairs.usable} usable, ${l.pairs["introduced-failure"]} with a failure introduced by the writer, ${l.pairs["control-failed"]} lost to a failed control, ${l.pairs["writer-missing"]} with no description written.`,
+    `Pairs: ${l.pairs.usable} usable, ${l.pairs["introduced-failure"]} with a failure introduced by the writer, ${l.pairs["control-failed"]} lost to a failed control, ${l.pairs["writer-missing"]} with no description written, ${l.pairs.truncated} cut short by the spend gate.`,
     "",
     "| Measure | Writer off | Writer on |",
     "| --- | --- | --- |",
@@ -589,26 +624,16 @@ export async function reportEvaluation(out: string, options: ReportOptions = {})
     model: run.model,
     plannedCases: run.plannedCaseIds.length,
   };
-  await writeJson(
-    out,
-    ARTIFACTS.verdict,
-    valid
-      ? {
-          ...header,
-          seed: valid.run.seed,
-          tokensCommitted: valid.run.tokensCommitted,
-          verdict: result.verdict,
-          costs: result.costs,
-        }
-      : { ...header, verdict: result.verdict },
-    "w",
-  );
-  await writeFile(
-    join(out, ARTIFACTS.report),
-    renderReport(run, result, valid ? valid.key : null),
-    {
-      mode: 0o600,
-    },
-  );
+  const verdict = valid
+    ? {
+        ...header,
+        seed: valid.run.seed,
+        tokensCommitted: valid.run.tokensCommitted,
+        verdict: result.verdict,
+        costs: result.costs,
+      }
+    : { ...header, verdict: result.verdict };
+  await writeDerived(out, ARTIFACTS.verdict, JSON.stringify(verdict, null, 2) + "\n");
+  await writeDerived(out, ARTIFACTS.report, renderReport(run, result, valid ? valid.key : null));
   return result.verdict;
 }

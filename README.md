@@ -1151,6 +1151,42 @@ pnpm -r build
 pnpm test
 ```
 
+### Description evaluation
+
+`packages/core/src/description/evaluation/` compares generated PR descriptions with the last release before the evidence-backed briefing, `d0f200ff6e9658f3071b519abb754da8f0b60ff1`, on 12 frozen historical commits. It also measures whether the description writer delays reviews. A plain `pnpm test` runs it offline only: a scripted model, git objects read from this repository, and every fetch or socket refused. It needs no baseline checkout and spends nothing.
+
+The live run calls a real model and costs money. Run it only with an operator's approval:
+
+1. Make a separate worktree at `d0f200ff6e9658f3071b519abb754da8f0b60ff1` with no local changes. In it, run `pnpm install --frozen-lockfile` and `pnpm --filter @rusty-bot/core build`. The run checks the revision and the build before it imports anything from that worktree.
+2. In the candidate checkout, set the model variables as for a review. Also set these:
+
+   | Variable | Meaning |
+   | --- | --- |
+   | `EVAL_BASE` | absolute path of the baseline worktree |
+   | `EVAL_OUT` | absolute, private directory outside the checkout for outputs and ratings |
+   | `EVAL_APPROVED_MODEL` | the approved model, exactly as the run resolves it (for example `openrouter/vendor/model`) |
+   | `EVAL_INPUTS_SANITIZED=yes` | a person confirmed the 12 commits contain no secrets |
+   | `EVAL_MAX_TOKENS` | hard token bound for the whole run |
+   | `EVAL_REVIEW_RUN_TOKENS` | worst-case tokens for one review run |
+   | `EVAL_SEED` | optional; fixes the blind A/B order |
+   | `EVAL_TIMEOUT_MS` | optional; test timeout, 4 hours by default |
+
+   The run estimates its worst-case token use before the first model call. If that exceeds `EVAL_MAX_TOKENS`, it stops; it never drops cases to fit.
+3. `EVAL_MODE=live pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` produces 12 paired drafts and 72 review runs: writer off and on, 3 repeats, alternating order. Writes go to an in-memory provider; nothing is posted.
+4. A person fills in `$EVAL_OUT/blind/ratings.json` from `$EVAL_OUT/blind/outputs.json`, scoring each output 0 to 2 for accuracy, usefulness, concision and, where it applies, the diagram. The arm behind each label stays in `$EVAL_OUT/private/`.
+5. `EVAL_MODE=report pnpm exec vitest run --no-cache packages/core/src/__tests__/description-replay.test.ts` writes `$EVAL_OUT/report.md` and `$EVAL_OUT/verdict.json`. To report USD, set `EVAL_RATE_CARD` to a versioned rate card. Without one, the report gives tokens and marks the price unknown.
+
+The verdict is `adopt` only when all of these hold:
+
+- the new description wins at least 8 of 12 cases;
+- it makes no unsupported safety claims;
+- its mean accuracy is not lower;
+- it emits no broken diagrams;
+- no draft or review run fails;
+- the p95 paired delay to the summary is at most 10% of the p95 with the writer off.
+
+Any other complete result is `revise`. Missing samples or ratings make the evaluation `broken`, not negative. Keep everything under `EVAL_OUT` out of the repository.
+
 ## Claude Code skills
 
 This repo publishes agent skills under `skills/`. They're indexed by [skills.sh](https://skills.sh) and installable with the `skills` CLI:

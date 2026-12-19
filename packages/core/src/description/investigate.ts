@@ -20,6 +20,8 @@ import { createIgnoreMatcher } from "../diff/filter.js";
 import { runGit } from "../repo/checkout.js";
 import type { RepoCheckout } from "../repo/checkout.js";
 import type { GitHistory } from "../repo/history.js";
+import type { EmittedHunk } from "../diff/compress.js";
+import type { FilePatch } from "../types.js";
 
 export const MAX_DESCRIPTION_TOOL_CALLS = 12;
 export const MAX_CONCURRENT_DESCRIPTION_TOOLS = 3;
@@ -283,7 +285,10 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefine
  * wrappers, notices, failures and refusals included, adds up to at most the shared limit.
  * a call that gets a slot only after the room is gone or its run was aborted does not run.
  */
-export function limitDescriptionTools(tools: Record<string, Tool>): {
+export function limitDescriptionTools(
+  tools: Record<string, Tool>,
+  evidence?: DescriptionEvidenceMap,
+): {
   tools: ToolSet;
   stats: DescriptionToolStats;
 } {
@@ -307,9 +312,18 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
     return text;
   };
   // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
-  const emitWrapped = (body: string): string => {
-    const whole = wrapUntrusted("tool-output", body);
-    if (whole.length <= room()) return emit(whole);
+  // a result that found something is labelled with the evidence id it can cite
+  const emitWrapped = (pointer: string | null, body: string): string => {
+    const wrapped = wrapUntrusted("tool-output", body);
+    // only an answer handed back whole can back a claim; a cut-off one stays unlabelled context
+    if (evidence && pointer) {
+      const labelled = `[${evidence.nextLookupId()}]\n${wrapped}`;
+      if (labelled.length <= room()) {
+        evidence.addLookup(pointer);
+        return emit(labelled);
+      }
+    }
+    if (wrapped.length <= room()) return emit(wrapped);
     const keep = room() - WRAP_OVERHEAD - OUTPUT_CUT.length;
     if (keep <= 0) return "";
     return emit(wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
@@ -390,7 +404,10 @@ export function limitDescriptionTools(tools: Record<string, Tool>): {
             stats.failed++;
             return emit(LOOKUP_FAILED);
           }
-          return emitWrapped(JSON.stringify(output ?? null));
+          return emitWrapped(
+            evidence ? lookupPointer(name, input, output) : null,
+            JSON.stringify(output ?? null),
+          );
         } finally {
           release();
         }
@@ -431,4 +448,147 @@ export function isUnsupportedToolError(err: unknown): boolean {
   const ollama = ollamaRejection(cause);
   if (ollama) return ollama.status === 400 && UNSUPPORTED_TOOLS_TEXT.test(ollama.text);
   return false;
+}
+
+export type EvidenceKind = "hunk" | "test-hunk" | "ticket" | "lookup";
+
+export interface EvidenceSource {
+  kind: EvidenceKind;
+  /** where a reviewer can look: a path and line range, a ticket id, or a lookup target */
+  pointer: string;
+}
+
+// a pointer is shown to reviewers, so only plain repository paths make it through
+const SAFE_PATH = /^[\w@+-][\w./@+-]{0,159}$/;
+const FULL_OR_SHORT_SHA = /^[0-9a-f]{7,64}$/;
+
+function hunkPointer(path: string, hunk: FilePatch["hunks"][number]): string {
+  if (hunk.newLines > 0) {
+    const end = hunk.newStart + hunk.newLines - 1;
+    return end > hunk.newStart ? `${path}:${hunk.newStart}-${end}` : `${path}:${hunk.newStart}`;
+  }
+  return `${path}:${hunk.oldStart} (removed)`;
+}
+
+function safePath(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_PATH.test(value) && normalizeLookupPath(value) === value
+    ? value
+    : undefined;
+}
+
+function nonEmpty(value: unknown): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * where a lookup's answer came from, or null when it found nothing a claim could rest on: an
+ * error, an unavailable or empty search, a missing file or an empty history. a search or history
+ * with several hits is context only, since no one of them is the location a claim rests on. the
+ * pointer is taken from the answer itself; free-text queries the model wrote are never shown
+ */
+export function lookupPointer(tool: string, input: unknown, output: unknown): string | null {
+  if (typeof output !== "object" || output === null) return null;
+  const o = output as Record<string, unknown>;
+  if (o.error !== undefined || o.unavailable === true) return null;
+  switch (tool) {
+    case "searchCode": {
+      const results = Array.isArray(o.results) ? (o.results as Record<string, unknown>[]) : [];
+      // several hits are context: citing one of them would claim a location the model never chose
+      if (results.length !== 1) return null;
+      const file = safePath(results[0].file);
+      if (!file) return "code search result";
+      const line = results[0].line;
+      return typeof line === "number" && Number.isInteger(line) && line > 0
+        ? `${file}:${line}`
+        : file;
+    }
+    case "getFileContext":
+      if (!nonEmpty(o.content)) return null;
+      // a read returns the exact path asked for or nothing, so a hit names a real file
+      return safePath((input as { path?: unknown } | null)?.path) ?? "file read";
+    case "gitHistory": {
+      const commits = Array.isArray(o.commits) ? (o.commits as Record<string, unknown>[]) : [];
+      if (commits.length !== 1) return null;
+      const sha = commits[0].sha;
+      return typeof sha === "string" && FULL_OR_SHORT_SHA.test(sha)
+        ? `commit ${sha.slice(0, 12)}`
+        : "history result";
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * the ids a writer may cite, each naming something this run actually put in front of it: a diff
+ * hunk that made it into the prompt, a linked ticket that fit, or a lookup result it was handed.
+ * claims are checked against this map after the answer is parsed, so an id the model invents,
+ * or one carried over from an earlier description, supports nothing.
+ */
+export class DescriptionEvidenceMap {
+  private readonly sources = new Map<string, EvidenceSource>();
+  private hunks = 0;
+  private tickets = 0;
+  private lookups = 0;
+
+  get(id: string): EvidenceSource | undefined {
+    return this.sources.get(id);
+  }
+
+  get size(): number {
+    return this.sources.size;
+  }
+
+  private readonly hunkIds = new WeakMap<FilePatch, Map<number, string>>();
+
+  /**
+   * the compressor's label for a hunk: one id per hunk however often it is compressed. an id
+   * means nothing until addEmittedHunks confirms the hunk was actually shown
+   */
+  readonly hunkLabel = (patch: FilePatch, hunkIndex: number): string => {
+    let ids = this.hunkIds.get(patch);
+    if (!ids) {
+      ids = new Map();
+      this.hunkIds.set(patch, ids);
+    }
+    let id = ids.get(hunkIndex);
+    if (!id) {
+      id = `H${++this.hunks}`;
+      ids.set(hunkIndex, id);
+    }
+    return id;
+  };
+
+  addEmittedHunks(emitted: EmittedHunk[], kind: "hunk" | "test-hunk"): void {
+    for (const { patch, hunkIndex } of emitted) {
+      this.sources.set(this.hunkLabel(patch, hunkIndex), {
+        kind,
+        pointer: hunkPointer(patch.path, patch.hunks[hunkIndex]),
+      });
+    }
+  }
+
+  addTicket(ticketId: string): string {
+    const id = `T${++this.tickets}`;
+    this.sources.set(id, { kind: "ticket", pointer: ticketId });
+    return id;
+  }
+
+  /** the id the next lookup will get; nothing is recorded until addLookup */
+  nextLookupId(): string {
+    return `R${this.lookups + 1}`;
+  }
+
+  addLookup(pointer: string): string {
+    const id = `R${++this.lookups}`;
+    this.sources.set(id, { kind: "lookup", pointer });
+    return id;
+  }
+
+  /** forgets every lookup: an answer from a request that never saw them cannot cite them */
+  dropLookups(): void {
+    for (const id of [...this.sources.keys()]) {
+      if (id.startsWith("R")) this.sources.delete(id);
+    }
+  }
 }

@@ -27,7 +27,18 @@ const {
 } = await import("../agent/generate.js");
 const { withRequestBudget } = await import("../agent/request-budget.js");
 const { generateConventionalTitle } = await import("../title/generate.js");
-const { generatePRDescription } = await import("../description/generate.js");
+const { generatePRDescription: generateDescription } = await import("../description/generate.js");
+
+// every call records the same revision; the ownership tests cover the header itself
+const STAMP = { revision: "0123456789abcdef", headSha: "0123456789abcdef" };
+function generatePRDescription(
+  patches: Parameters<typeof generateDescription>[0],
+  metadata: Parameters<typeof generateDescription>[1],
+  prior?: string,
+  options: Partial<Parameters<typeof generateDescription>[3]> = {},
+) {
+  return generateDescription(patches, metadata, prior, { stamp: STAMP, ...options });
+}
 
 const schema = z.object({ verdict: z.enum(["keep", "drop"]), score: z.number() });
 
@@ -602,7 +613,13 @@ describe("request budget gating in baseCall", () => {
           return fakeResult({
             output: {
               summary: "Adds x.",
-              fileChanges: [],
+              beforeAfter: null,
+              impacts: [],
+              safety: null,
+              risks: [],
+              cleared: [],
+              verification: [],
+              diagram: null,
               breakingChanges: [],
               migrationNotes: null,
             },
@@ -690,7 +707,18 @@ describe("generatePRDescription tool loop call shape", () => {
     };
   }
 
-  const answer = { summary: "s", fileChanges: [], breakingChanges: [], migrationNotes: null };
+  const answer = {
+    summary: "s",
+    beforeAfter: null,
+    impacts: [],
+    safety: null,
+    risks: [],
+    cleared: [],
+    verification: [],
+    diagram: null,
+    breakingChanges: [],
+    migrationNotes: null,
+  };
 
   it.each([
     ["native", "openai/gpt-x", true],

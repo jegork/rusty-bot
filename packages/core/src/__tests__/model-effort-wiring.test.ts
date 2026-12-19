@@ -25,7 +25,18 @@ const { runReview } = await import("../agent/review.js");
 const { judgeFindings } = await import("../agent/judge.js");
 const { runTriage } = await import("../triage/triage.js");
 const { generateConventionalTitle } = await import("../title/generate.js");
-const { generatePRDescription } = await import("../description/generate.js");
+const { generatePRDescription: generateDescription } = await import("../description/generate.js");
+
+// every call records the same revision; the ownership tests cover the header itself
+const STAMP = { revision: "0123456789abcdef", headSha: "0123456789abcdef" };
+function generatePRDescription(
+  patches: Parameters<typeof generateDescription>[0],
+  metadata: Parameters<typeof generateDescription>[1],
+  prior?: string,
+  options: Partial<Parameters<typeof generateDescription>[3]> = {},
+) {
+  return generateDescription(patches, metadata, prior, { stamp: STAMP, ...options });
+}
 
 const patches: FilePatch[] = [
   {

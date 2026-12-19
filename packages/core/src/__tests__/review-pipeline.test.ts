@@ -77,9 +77,22 @@ vi.mock("../logger.js", () => {
 });
 
 const { runPrReview, headShaIncremental, runTriagedReview } = await import("../review-pipeline.js");
+const { stampDescription, classifyDescription } = await import("../description/ownership.js");
 const { getActiveRequestBudget } = await import("../agent/request-budget.js");
+const { markDiffIncomplete } = await import("../description/generate.js");
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
+// the revision an earlier review and description covered
+const OLD = "fedcba9876543210fedcba9876543210fedcba98";
+
+/** a v2 body as an earlier run would have posted it */
+function generatedBody(
+  body: string,
+  stamp: { revision: string; headSha: string } = { revision: OLD, headSha: OLD },
+  partial = false,
+): string {
+  return stampDescription(stamp, partial, body);
+}
 
 const METADATA: PRMetadata = {
   id: "7",
@@ -147,8 +160,23 @@ function makeProvider(overrides: Partial<Record<keyof GitProvider, unknown>> = {
     getLastReviewedSha: vi.fn().mockResolvedValue(null),
     getDiffSinceSha: vi.fn().mockResolvedValue(null),
     getPriorReviewContext: vi.fn().mockResolvedValue(null),
+    readDescriptionSnapshot: vi.fn(),
   };
-  return { ...base, ...overrides } as typeof base & { getMergeBase?: ReturnType<typeof vi.fn> };
+  const provider = { ...base, ...overrides } as typeof base & {
+    getMergeBase?: ReturnType<typeof vi.fn>;
+    readFullDiff?: ReturnType<typeof vi.fn>;
+  };
+  // by default nothing changes between capture and the write: the snapshot echoes the metadata
+  // mock without calling it, so call counts on getPRMetadata stay as the tests expect
+  if (!("readDescriptionSnapshot" in overrides)) {
+    provider.readDescriptionSnapshot = vi.fn(async () => {
+      const read = provider.getPRMetadata.getMockImplementation() as
+        (() => Promise<PRMetadata>) | undefined;
+      const metadata = (await read?.()) ?? METADATA;
+      return { description: metadata.description, headSha: metadata.headSha ?? null };
+    });
+  }
+  return provider;
 }
 
 function makePlatform(
@@ -477,19 +505,42 @@ describe("runPrReview title and description", () => {
       expect(refs[0].map((r) => r.id).sort()).toEqual(["789", "999"]);
       expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe("");
 
+      // a legacy body carries no checksum, so it stays protected: cleared by hand to opt back in
+      expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
       if (generateDescription) {
-        expect(mocks.generatePRDescription).toHaveBeenCalledWith(
-          [PATCH],
-          expect.objectContaining({ description: botBody }),
-          botBody,
-          expect.objectContaining({ incremental: false }),
+        expect(mocks.logInfo).toHaveBeenCalledWith(
+          { reason: "protected", ownership: "legacy" },
+          "skipped the description update",
         );
-        expect(provider.updatePRDescription).toHaveBeenCalled();
-      } else {
-        expect(mocks.generatePRDescription).not.toHaveBeenCalled();
       }
     },
   );
+
+  it("regenerates an untouched v2 body on a full run without sending the old text", async () => {
+    const prior = generatedBody("Diagram #123", { revision: HEAD, headSha: HEAD });
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "regenerated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const buildTicketProviders = vi.fn(() => new Map());
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: prior }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true, buildTicketProviders }));
+
+    const [patches, metadata, priorBriefing, options] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual([PATCH]);
+    // the writer sees the raw metadata, the review and ticket extraction do not
+    expect(metadata.description).toBe(prior);
+    expect(priorBriefing).toBeUndefined();
+    expect(options.stamp).toEqual({ revision: HEAD, headSha: HEAD });
+    expect(mocks.runMultiCallReview.mock.calls[0][2].description).toBe("");
+    expect(buildTicketProviders).toHaveBeenCalledWith([]);
+    expect(provider.updatePRDescription).toHaveBeenCalledWith("regenerated");
+  });
 
   it("preserves ordinary human descriptions for review prompts and ticket extraction", async () => {
     const humanBody = "Fixes #42 — real author intent";
@@ -557,7 +608,8 @@ describe("runPrReview title and description", () => {
       title: "rough title",
       description: "WIP",
     });
-    expect(mocks.generatePRDescription.mock.calls[0][2]).toBe("WIP");
+    // a placeholder is replaced, never sent to the writer as author input
+    expect(mocks.generatePRDescription.mock.calls[0][2]).toBeUndefined();
     expect(mocks.runMultiCallReview.mock.calls[0][2]).toMatchObject({
       title: "rough title",
       description: "WIP",
@@ -1007,7 +1059,13 @@ describe("runPrReview title and description", () => {
     vi.stubEnv("RUSTY_LLM_MODEL", modelId);
     const answer = JSON.stringify({
       summary: "PUBLISHED_ANSWER",
-      fileChanges: [],
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
       breakingChanges: [],
       migrationNotes: null,
     });
@@ -1063,6 +1121,162 @@ describe("runPrReview title and description", () => {
     );
     expect(draftWarnings).toHaveLength(1);
   });
+
+  it.each([
+    "Check passed.",
+    "Test passed.",
+    "I ran the tests.",
+    "We ran the tests.",
+    "Ran pnpm test.",
+    "Tests passed when run locally.",
+    "The tests that cover migrations passed locally.",
+    "Tests and compilation passed locally.",
+    "Before the refactor we ran the tests.",
+    "Whether CI ran the tests or not, we ran the suite locally.",
+    "The runner records whether CI ran the tests; we ran the suite.",
+  ])("never publishes an incremental draft whose only summary is %j", async (summary) => {
+    const { MockLanguageModelV3 } = await import("ai/test");
+    const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+    mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const answer = JSON.stringify({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
+      breakingChanges: [],
+      migrationNotes: null,
+    });
+    mocks.resolveModel.mockReturnValue(
+      new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text" as const, text: answer }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: 1, text: 1, reasoning: undefined },
+          },
+          warnings: [],
+        }),
+      }),
+    );
+    const prior = generatedBody("Old briefing.");
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(OLD),
+      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: prior }),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(provider.getDiffSinceSha).toHaveBeenCalledWith(OLD, HEAD);
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    const [patches, , priorBriefing] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual([PATCH]);
+    // the header is stripped: only the verified briefing goes to the writer, as history
+    expect(priorBriefing).toBe("Old briefing.");
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("publishes a summary that only says whether a check ran", async () => {
+    const { MockLanguageModelV3 } = await import("ai/test");
+    const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+    mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const summary = "The runner records whether CI ran the tests.";
+    const answer = JSON.stringify({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
+      breakingChanges: [],
+      migrationNotes: null,
+    });
+    mocks.resolveModel.mockReturnValue(
+      new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text" as const, text: answer }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: 1, text: 1, reasoning: undefined },
+          },
+          warnings: [],
+        }),
+      }),
+    );
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(provider.updatePRDescription).mock.calls[0][0])).toContain(summary);
+  });
+
+  it.each([
+    ["an empty", ""],
+    ["a previously generated", generatedBody("Old briefing.", { revision: HEAD, headSha: HEAD })],
+  ])(
+    "never publishes a draft whose only summary claims a check ran, over %s description",
+    async (_case, prior) => {
+      const { MockLanguageModelV3 } = await import("ai/test");
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      const answer = JSON.stringify({
+        summary: "Tests failed.",
+        beforeAfter: null,
+        impacts: [],
+        safety: null,
+        risks: [],
+        cleared: [],
+        verification: ["Run the suite."],
+        diagram: null,
+        breakingChanges: [],
+        migrationNotes: null,
+      });
+      mocks.resolveModel.mockReturnValue(
+        new MockLanguageModelV3({
+          doGenerate: async () => ({
+            content: [{ type: "text" as const, text: answer }],
+            finishReason: { unified: "stop" as const, raw: "stop" },
+            usage: {
+              inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+              outputTokens: { total: 1, text: 1, reasoning: undefined },
+            },
+            warnings: [],
+          }),
+        }),
+      );
+      const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: prior }),
+      });
+
+      await expect(
+        runPrReview(makePlatform(provider, { generateDescription: true })),
+      ).resolves.toBe(0);
+
+      expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    },
+  );
 
   it("defers optional drafting until required model calls finish when RUSTY_MODEL_CONCURRENCY=1, and overlaps above 1", async () => {
     // concurrency = 1: wait until both review and design pass finish before starting optional model calls
@@ -2165,15 +2379,20 @@ describe("runPrReview shared investigation context", () => {
     expect(view.approximate).toBe(false);
   });
 
-  it("marks branch-only reads as approximate in the writer view", async () => {
+  it("spends no tokens on a branch-only run, whose body could not record its head", async () => {
     const { headSha: _omitted, ...withoutHead } = METADATA;
     const provider = makeProvider({
       getPRMetadata: vi.fn().mockResolvedValue({ ...withoutHead, description: "" }),
     });
 
-    const view = await captureView(emptyDescriptionPlatform(provider));
+    await runPrReview(emptyDescriptionPlatform(provider));
 
-    expect(view.approximate).toBe(true);
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.logInfo).toHaveBeenCalledWith(
+      { reason: "unknown-revision" },
+      "skipped the description update",
+    );
   });
 
   it("marks an approximate checkout as approximate in the writer view", async () => {
@@ -2203,22 +2422,6 @@ describe("runPrReview shared investigation context", () => {
     );
 
     expect(view.approximate).toBe(false);
-  });
-
-  it("offers branch-only runs search but no reads and no commit range", async () => {
-    const { headSha: _omitted, ...withoutHead } = METADATA;
-    const provider = makeProvider({
-      getPRMetadata: vi.fn().mockResolvedValue({ ...withoutHead, description: "" }),
-    });
-
-    const view = await captureView(emptyDescriptionPlatform(provider));
-
-    expect(view.tools.pinned).toBe(false);
-    expect(view.tools.searchScope).toBe("remote");
-    expect(view.tools.getFileContext()).toBeNull();
-    expect(view.tools.searchCode()).toBeDefined();
-    expect(view.tools.gitHistory()).toBeNull();
-    expect(view.commitRange).toBeUndefined();
   });
 
   it("treats a head-pinned remote read as pinned but withholds its link-resolving file reads", async () => {
@@ -2344,6 +2547,33 @@ describe("runPrReview shared investigation context", () => {
     expect(mocks.resolveDescriptionBudget).not.toHaveBeenCalled();
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [undefined, "text"],
+    ["text", "text"],
+    ["mermaid", "mermaid"],
+  ] as const)(
+    "passes the platform's diagram format %s to the writer as %s",
+    async (format, expected) => {
+      mocks.generatePRDescription.mockResolvedValueOnce({
+        markdown: "generated",
+        modelUsed: "m",
+        tokenCount: 1,
+      });
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+
+      await runPrReview(
+        makePlatform(provider, {
+          generateDescription: true,
+          ...(format && { descriptionDiagramFormat: format }),
+        }),
+      );
+
+      expect(mocks.generatePRDescription.mock.calls[0][3].diagramFormat).toBe(expected);
+    },
+  );
 
   it("sizes the budget on every selected patch but never shows ignored files to the writer", async () => {
     mocks.generatePRDescription.mockResolvedValueOnce({
@@ -3458,5 +3688,954 @@ describe("runPrReview design pass", () => {
   it("does not run when the flag is off", async () => {
     await runPrReview(makePlatform(makeProvider()));
     expect(mocks.applyDesignPass).not.toHaveBeenCalled();
+  });
+});
+
+describe("runPrReview description baseline and write guard", () => {
+  const NEW = "abababababababababababababababababababab";
+  const FULL_PATCHES: FilePatch[] = [
+    PATCH,
+    { ...PATCH, path: "src/earlier.ts" },
+    { ...PATCH, path: "dist/bundle.js" },
+  ];
+  const DELTA: FilePatch[] = [{ ...PATCH, path: "src/new.ts" }];
+
+  function draft(markdown = "generated") {
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown,
+      partial: false,
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+  }
+
+  function deferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  /** an incremental sha run from OLD to HEAD whose current body is `description` */
+  function incrementalProvider(description: string, overrides: Record<string, unknown> = {}) {
+    return makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(OLD),
+      getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+      getDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      // OLD is an ancestor of HEAD unless a test says otherwise
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description }),
+      ...overrides,
+    });
+  }
+
+  function skipped(reason: string) {
+    return mocks.logInfo.mock.calls.some(
+      ([fields, message]) =>
+        message === "skipped the description update" &&
+        (fields as { reason?: string }).reason === reason,
+    );
+  }
+
+  it("extends an untouched, complete body written for the last reviewed revision", async () => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."));
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(provider.readFullDiff).not.toHaveBeenCalled();
+    expect(provider.getMergeBase).toHaveBeenCalledWith(OLD, HEAD, expect.any(AbortSignal));
+    const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(DELTA);
+    expect(prior).toBe("Earlier briefing.");
+    expect(options.stamp).toEqual({ revision: HEAD, headSha: HEAD });
+    expect(provider.updatePRDescription).toHaveBeenCalledWith("generated");
+  });
+
+  it.each([
+    ["a partial body", generatedBody("Earlier.", { revision: OLD, headSha: OLD }, true)],
+    [
+      "a body written for another revision",
+      generatedBody("Earlier.", { revision: NEW, headSha: NEW }),
+    ],
+    [
+      "a sha body whose head is not its revision",
+      generatedBody("Earlier.", { revision: OLD, headSha: NEW }),
+    ],
+    ["a placeholder", "WIP"],
+    ["an empty body", ""],
+  ])("reads the whole PR once for %s instead of trusting the delta", async (_case, body) => {
+    draft();
+    const provider = incrementalProvider(body);
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    // the review still reviews only the delta
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+    expect(provider.readFullDiff).toHaveBeenCalledTimes(1);
+    expect(provider.getDiff).not.toHaveBeenCalled();
+    const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the writer's path guard to the baseline, not the review's filter", async () => {
+    draft();
+    const provider = incrementalProvider("", {
+      readFullDiff: vi
+        .fn()
+        .mockResolvedValue([
+          ...FULL_PATCHES,
+          { ...PATCH, path: "logo.png", isBinary: true, hunks: [] },
+        ]),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        config: { style: "balanced" as const, focusAreas: [], ignorePatterns: ["dist/**"] },
+      }),
+    );
+
+    const [patches, , , options] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches.map((p: FilePatch) => p.path)).toEqual([
+      "src/index.ts",
+      "src/earlier.ts",
+      "logo.png",
+    ]);
+    expect(options.filteredOut).toBe(1);
+    // the budget is chosen once, from the whole baseline rather than the review delta
+    expect(mocks.resolveDescriptionBudget).toHaveBeenCalledTimes(1);
+    expect(mocks.resolveDescriptionBudget.mock.calls[0][0]).toHaveLength(4);
+  });
+
+  it("after a rejected draft at B advanced the review marker, writes C from the whole PR", async () => {
+    const A = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const B = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const C = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    const atA = generatedBody("Written at A.", { revision: A, headSha: A });
+    // run at B: the body from A extends with A→B, but the draft is rejected
+    mocks.generatePRDescription.mockRejectedValueOnce(new Error("no usable summary"));
+    const atB = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(A),
+      getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: B, description: atA }),
+    });
+    await runPrReview(makePlatform(atB, { generateDescription: true }));
+    expect(atB.updatePRDescription).not.toHaveBeenCalled();
+    expect(atB.postSummaryComment.mock.calls[0][1]).toMatchObject({ lastReviewedSha: B });
+
+    // run at C: the marker says B, the body still says A, so B→C alone would lose A→B
+    draft();
+    const atC = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(B),
+      getDiffSinceSha: vi.fn().mockResolvedValue([{ ...PATCH, path: "src/c.ts" }]),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: C, description: atA }),
+    });
+    await runPrReview(makePlatform(atC, { generateDescription: true }));
+
+    const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[1];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(options.stamp).toEqual({ revision: C, headSha: C });
+    expect(atC.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("after a drafted B whose write failed advanced the review marker, writes C from the whole PR", async () => {
+    const A = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const B = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const C = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    const atA = generatedBody("Written at A.", { revision: A, headSha: A });
+    // run at B: the body from A extends with A→B, the draft passes the reread, the write fails once
+    draft("written at B");
+    const atB = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(A),
+      getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: B, description: atA }),
+      updatePRDescription: vi.fn().mockRejectedValueOnce(new Error("502 bad gateway")),
+    });
+    await runPrReview(makePlatform(atB, { generateDescription: true }));
+    expect(mocks.generatePRDescription.mock.calls[0][2]).toBe("Written at A.");
+    expect(atB.readDescriptionSnapshot).toHaveBeenCalledTimes(1);
+    expect(atB.updatePRDescription).toHaveBeenCalledTimes(1);
+    expect(atB.postSummaryComment.mock.calls[0][1]).toMatchObject({ lastReviewedSha: B });
+
+    // run at C: the marker says B, the body still says A, so B→C alone would lose A→B
+    draft();
+    const deltaC = [{ ...PATCH, path: "src/c.ts" }];
+    const atC = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(B),
+      getDiffSinceSha: vi.fn().mockResolvedValue(deltaC),
+      readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+      getMergeBase: vi.fn(async (earlier: string) => earlier),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: C, description: atA }),
+    });
+    await runPrReview(makePlatform(atC, { generateDescription: true }));
+
+    expect(atC.getDiffSinceSha).toHaveBeenCalledWith(B, C);
+    expect(mocks.runMultiCallReview.mock.calls[1][0]).toEqual(deltaC);
+    expect(atC.readFullDiff).toHaveBeenCalledTimes(1);
+    const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[1];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(options.stamp).toEqual({ revision: C, headSha: C });
+    expect(atC.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses the review's own read on a forced full run", async () => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."), {
+      getPriorReviewContext: vi.fn().mockResolvedValue({
+        summary: "s",
+        recommendation: "looks_good",
+        findings: [],
+        incrementalRuns: 5,
+      }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
+    expect(provider.getDiff).toHaveBeenCalledTimes(1);
+    const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+  });
+
+  it.each([
+    ["the head moved after the baseline read", "baseline-mismatch", { headSha: NEW }],
+    ["the baseline is empty", "baseline-empty", null],
+  ])("skips the update when %s, leaving the review alone", async (_case, reason, drift) => {
+    const getPRMetadata = vi.fn().mockResolvedValue({ ...METADATA, description: "" });
+    if (drift) getPRMetadata.mockResolvedValueOnce({ ...METADATA, description: "" });
+    if (drift) getPRMetadata.mockResolvedValue({ ...METADATA, ...drift, description: "" });
+    const provider = incrementalProvider("", {
+      getPRMetadata,
+      readFullDiff: vi.fn().mockResolvedValue(drift ? FULL_PATCHES : []),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    expect(skipped(reason)).toBe(true);
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+  });
+
+  it("checks a live baseline read with the side-effect-free recheck when there is one", async () => {
+    draft();
+    const checkRevisionUnchanged = vi.fn(async () => null);
+    const provider = incrementalProvider("", { checkRevisionUnchanged });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(checkRevisionUnchanged).toHaveBeenCalledWith(
+      { headSha: HEAD, targetBranch: "main" },
+      expect.any(AbortSignal),
+    );
+    expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives the metadata reread the baseline signal when there is no side-effect-free recheck", async () => {
+    draft();
+    const provider = incrementalProvider("");
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    // the run's own metadata read is unchanged; only the writer's reread carries the signal
+    expect(provider.getPRMetadata.mock.calls).toEqual([[], [expect.any(AbortSignal)]]);
+    expect(provider.readFullDiff).toHaveBeenCalledWith(expect.any(AbortSignal));
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the metadata reread", {}],
+    ["the side-effect-free recheck", { checkRevisionUnchanged: vi.fn(async () => null) }],
+  ])(
+    "gives up on a baseline read after 15 seconds and skips %s after its late result",
+    async (_case, extra) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const late = deferred<FilePatch[]>();
+        const checkRevisionUnchanged = vi.fn(async () => null);
+        const provider = incrementalProvider("", {
+          readFullDiff: vi.fn(() => late.promise),
+          ...("checkRevisionUnchanged" in extra && { checkRevisionUnchanged }),
+        });
+
+        const run = runPrReview(makePlatform(provider, { generateDescription: true }));
+        await vi.advanceTimersByTimeAsync(15_000);
+        await expect(run).resolves.toBe(0);
+        late.resolve(FULL_PATCHES);
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(checkRevisionUnchanged).not.toHaveBeenCalled();
+        expect(provider.getPRMetadata).toHaveBeenCalledTimes(1);
+        expect(skipped("baseline-timeout")).toBe(true);
+        expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+        expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    [
+      "the earlier head is not an ancestor (a force push)",
+      { getMergeBase: vi.fn(async () => NEW) },
+    ],
+    ["the ancestry is unknown", { getMergeBase: vi.fn(async () => null) }],
+    [
+      "the ancestry check fails",
+      {
+        getMergeBase: vi.fn(async () => {
+          throw new Error("compare failed");
+        }),
+      },
+    ],
+    ["the platform cannot check ancestry", { getMergeBase: undefined }],
+  ])("reads the whole PR when %s", async (_case, overrides) => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."), overrides);
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+    const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the whole PR when the platform left changes out of the delta", async () => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."), {
+      getDiffSinceSha: vi.fn().mockResolvedValue(markDiffIncomplete([...DELTA])),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    // the review keeps its delta; only the writer refuses to build on it
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+    const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(options.incompleteInput).toBeUndefined();
+  });
+
+  it("reads the whole PR when the earlier briefing has sections the delta cannot back", async () => {
+    draft();
+    const prior = "Earlier briefing.\n\n## Impact\n\n- the cache layer changed";
+    const provider = incrementalProvider(generatedBody(prior));
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(provider.getMergeBase?.mock.calls.some(([ref]) => ref === OLD)).toBe(false);
+    const [patches, , priorBriefing] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(priorBriefing).toBeUndefined();
+  });
+
+  it("marks the draft partial when the whole-PR read is known to be incomplete", async () => {
+    draft();
+    const provider = incrementalProvider("", {
+      readFullDiff: vi.fn().mockResolvedValue(markDiffIncomplete([...FULL_PATCHES])),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(mocks.generatePRDescription.mock.calls[0][3].incompleteInput).toBe(true);
+  });
+
+  it("marks the draft partial when a full run's own read is known to be incomplete", async () => {
+    draft();
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue(markDiffIncomplete([PATCH])),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(mocks.generatePRDescription.mock.calls[0][3].incompleteInput).toBe(true);
+  });
+
+  it.each([
+    ["a placeholder", "WIP"],
+    ["an empty body", ""],
+  ])("skips %s before any model call when the full run has nothing to show", async (_c, body) => {
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([{ ...PATCH, path: "dist/bundle.js" }]),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: body }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        config: { style: "balanced" as const, focusAreas: [], ignorePatterns: ["dist/**"] },
+      }),
+    );
+
+    expect(skipped("baseline-empty")).toBe(true);
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(mocks.resolveModel).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it("gives up on a stalled ancestry check at the baseline deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stalled = deferred<string | null>();
+      // only the writer's ancestry check stalls; the review's target-merge check answers
+      const provider = incrementalProvider(generatedBody("Earlier briefing."), {
+        getMergeBase: vi.fn((ref: string) =>
+          ref === "main" ? Promise.resolve("base") : stalled.promise,
+        ),
+      });
+
+      const run = runPrReview(makePlatform(provider, { generateDescription: true }));
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(run).resolves.toBe(0);
+      const ancestry = provider.getMergeBase?.mock.calls.find(([ref]) => ref === OLD);
+      expect(ancestry?.slice(0, 2)).toEqual([OLD, HEAD]);
+      expect((ancestry?.[2] as AbortSignal | undefined)?.aborted).toBe(true);
+      stalled.resolve(OLD);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(skipped("baseline-timeout")).toBe(true);
+      expect(provider.readFullDiff).not.toHaveBeenCalled();
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("on iteration revisions", () => {
+    function iterations(overrides: Record<string, unknown> = {}) {
+      return {
+        readState: vi.fn(async () => ({ lastReviewed: "11", current: "12" })),
+        getDiffSince: vi.fn(async () => DELTA),
+        marker: (current: string) => ({ lastReviewedIteration: current }),
+        getFullDiff: vi.fn(async (current: string | null) => ({
+          patches: FULL_PATCHES,
+          revision: current,
+        })),
+        readWriterBaseline: vi.fn(async (current: string) => ({
+          patches: FULL_PATCHES,
+          revision: current,
+        })),
+        isStillCurrent: vi.fn(async () => true),
+        ...overrides,
+      };
+    }
+
+    it("extends a body by its iteration id, not by comparing commit shas", async () => {
+      draft();
+      const body = generatedBody("Earlier.", { revision: "11", headSha: OLD });
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: body }),
+      });
+      const incremental = iterations();
+
+      await runPrReview(makePlatform(provider, { generateDescription: true, incremental }));
+
+      const [patches, , prior, options] = mocks.generatePRDescription.mock.calls[0];
+      expect(patches).toEqual(DELTA);
+      expect(prior).toBe("Earlier.");
+      expect(options.stamp).toEqual({ revision: "12", headSha: HEAD });
+      expect(incremental.isStillCurrent).toHaveBeenLastCalledWith("12", expect.any(AbortSignal));
+      expect(incremental.readWriterBaseline).not.toHaveBeenCalled();
+      expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads the whole PR at the pinned iteration for an older body", async () => {
+      draft();
+      const body = generatedBody("Earlier.", { revision: "9", headSha: OLD });
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: body }),
+      });
+      const incremental = iterations();
+
+      await runPrReview(makePlatform(provider, { generateDescription: true, incremental }));
+
+      expect(incremental.readWriterBaseline).toHaveBeenCalledWith(
+        "12",
+        expect.objectContaining({ headSha: HEAD }),
+        expect.any(AbortSignal),
+      );
+      expect(incremental.getFullDiff).not.toHaveBeenCalled();
+      expect(mocks.generatePRDescription.mock.calls[0][0]).toEqual(FULL_PATCHES);
+    });
+
+    it("skips when the full read lands on another iteration", async () => {
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+      const incremental = iterations({
+        readWriterBaseline: vi.fn(async () => ({ patches: FULL_PATCHES, revision: "13" })),
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true, incremental }));
+
+      expect(skipped("baseline-mismatch")).toBe(true);
+      expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    });
+
+    it("stamps and rechecks the iteration a full read recovered when none was captured", async () => {
+      draft();
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+      const incremental = iterations({
+        readState: vi.fn(async () => ({ lastReviewed: null, current: null })),
+        getFullDiff: vi.fn(async () => ({ patches: FULL_PATCHES, revision: "7" })),
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true, incremental }));
+
+      expect(mocks.generatePRDescription.mock.calls[0][3].stamp).toEqual({
+        revision: "7",
+        headSha: HEAD,
+      });
+      expect(incremental.isStillCurrent).toHaveBeenLastCalledWith("7", expect.any(AbortSignal));
+      expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+      // the review's own marker is unchanged: with no captured iteration it embeds none
+      expect(provider.postSummaryComment.mock.calls[0][1]).toBeUndefined();
+    });
+
+    it("gives the iteration recheck only what is left of the shared 15 seconds", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        draft();
+        const provider = makeProvider({
+          getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+          readDescriptionSnapshot: vi.fn(
+            () =>
+              new Promise((resolve) => {
+                setTimeout(() => resolve({ description: "", headSha: HEAD }), 10_000);
+              }),
+          ),
+        });
+        const stalled = deferred<boolean>();
+        let recheckSignal: AbortSignal | undefined;
+        const isStillCurrent = vi
+          .fn()
+          .mockResolvedValueOnce(true)
+          .mockImplementation((_current: string, signal: AbortSignal) => {
+            recheckSignal = signal;
+            return stalled.promise;
+          });
+        const incremental = iterations({
+          readState: vi.fn(async () => ({ lastReviewed: null, current: "12" })),
+          isStillCurrent,
+        });
+
+        let settled = false;
+        const run = runPrReview(
+          makePlatform(provider, { generateDescription: true, incremental }),
+        ).finally(() => {
+          settled = true;
+        });
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(recheckSignal?.aborted).toBe(false);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(run).resolves.toBe(0);
+        expect(recheckSignal?.aborted).toBe(true);
+        stalled.resolve(true);
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(skipped("preflight-timeout")).toBe(true);
+        expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("skips the write when a newer iteration landed while drafting", async () => {
+      draft();
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+      const isStillCurrent = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+      const incremental = iterations({
+        readState: vi.fn(async () => ({ lastReviewed: null, current: "12" })),
+        isStillCurrent,
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true, incremental }));
+
+      expect(skipped("revision-moved")).toBe(true);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("right before the write", () => {
+    const emptyBody = () =>
+      makeProvider({ getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }) });
+
+    it.each([
+      [
+        "someone edited the body",
+        "body-changed",
+        { description: "Rollout: flag first.", headSha: HEAD },
+      ],
+      ["the head moved", "head-moved", { description: "", headSha: NEW }],
+      ["the head is no longer reported", "head-moved", { description: "", headSha: null }],
+    ])("skips when %s", async (_case, reason, snapshot) => {
+      draft();
+      const provider = emptyBody();
+      provider.readDescriptionSnapshot = vi.fn(async () => snapshot);
+
+      await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+      expect(provider.readDescriptionSnapshot).toHaveBeenCalledTimes(1);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      expect(skipped(reason)).toBe(true);
+    });
+
+    it("skips when the reread fails or the platform cannot reread", async () => {
+      draft();
+      const failing = emptyBody();
+      failing.readDescriptionSnapshot = vi.fn(async () => {
+        throw new Error("private body");
+      });
+      await runPrReview(makePlatform(failing, { generateDescription: true }));
+      expect(failing.updatePRDescription).not.toHaveBeenCalled();
+      expect(skipped("snapshot-failed")).toBe(true);
+
+      draft();
+      const unsupported = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+        readDescriptionSnapshot: undefined,
+      });
+      await runPrReview(makePlatform(unsupported, { generateDescription: true }));
+      expect(unsupported.updatePRDescription).not.toHaveBeenCalled();
+      expect(skipped("no-snapshot-capability")).toBe(true);
+    });
+
+    it("rereads after the title is written and catches an edit that raced the draft", async () => {
+      const order: string[] = [];
+      mocks.generateConventionalTitle.mockResolvedValueOnce({
+        title: "feat: x",
+        modelUsed: "m",
+        tokenCount: 1,
+      });
+      const drafted = deferred();
+      const release = deferred<{
+        markdown: string;
+        partial: boolean;
+        modelUsed: string;
+        tokenCount: number;
+      }>();
+      mocks.generatePRDescription.mockImplementationOnce(() => {
+        drafted.resolve();
+        return release.promise;
+      });
+      let current = "";
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, title: "rough", description: "" }),
+        updatePRTitle: vi.fn(async () => {
+          order.push("title");
+        }),
+        readDescriptionSnapshot: vi.fn(async () => {
+          order.push("reread");
+          return { description: current, headSha: HEAD };
+        }),
+      });
+
+      const run = runPrReview(
+        makePlatform(provider, { generateDescription: true, renameTitleToConventional: true }),
+      );
+      await drafted.promise;
+      // a person writes the description while the draft is still running
+      current = "Written by hand.";
+      release.resolve({ markdown: "generated", partial: false, modelUsed: "m", tokenCount: 1 });
+      await run;
+
+      expect(order).toEqual(["title", "reread"]);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      expect(skipped("body-changed")).toBe(true);
+    });
+
+    it("gives up on a stalled reread after 15 seconds and ignores its late answer", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        draft();
+        const stalled = deferred<{ description: string; headSha: string | null }>();
+        let rereadSignal: AbortSignal | undefined;
+        const provider = emptyBody();
+        provider.readDescriptionSnapshot = vi.fn((signal: AbortSignal) => {
+          rereadSignal = signal;
+          return stalled.promise;
+        });
+
+        const run = runPrReview(makePlatform(provider, { generateDescription: true }));
+        await vi.advanceTimersByTimeAsync(15_000);
+        await expect(run).resolves.toBe(0);
+        expect(rereadSignal?.aborted).toBe(true);
+        stalled.resolve({ description: "", headSha: HEAD });
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(skipped("preflight-timeout")).toBe(true);
+        expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("drops a reread that fails after the deadline without an unhandled rejection", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        draft();
+        let fail!: (err: Error) => void;
+        const provider = emptyBody();
+        provider.readDescriptionSnapshot = vi.fn(
+          () =>
+            new Promise((_resolve, reject) => {
+              fail = reject;
+            }),
+        );
+
+        const run = runPrReview(makePlatform(provider, { generateDescription: true }));
+        await vi.advanceTimersByTimeAsync(15_000);
+        await expect(run).resolves.toBe(0);
+        fail(new Error("late failure"));
+        await vi.advanceTimersByTimeAsync(1);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(unhandled).toEqual([]);
+        expect(skipped("preflight-timeout")).toBe(true);
+        expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        vi.useRealTimers();
+      }
+    });
+
+    it("stops a pending reread when the run fails, without writing or waiting for it", async () => {
+      draft();
+      const reread = deferred();
+      let rereadSignal: AbortSignal | undefined;
+      const provider = emptyBody();
+      provider.readDescriptionSnapshot = vi.fn((signal: AbortSignal) => {
+        rereadSignal = signal;
+        reread.resolve();
+        // never settles: only the run's abort can end it
+        return new Promise(() => undefined);
+      });
+      provider.postSummaryComment = vi.fn(async () => {
+        await reread.promise;
+        throw new Error("summary rejected");
+      });
+
+      await expect(
+        runPrReview(makePlatform(provider, { generateDescription: true })),
+      ).rejects.toThrow("summary rejected");
+
+      expect(rereadSignal?.aborted).toBe(true);
+      expect(skipped("cancelled")).toBe(true);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    });
+
+    it("tries a failed write once and does not report it as generated", async () => {
+      draft();
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+        updatePRDescription: vi
+          .fn()
+          .mockRejectedValue(Object.assign(new Error("x"), { status: 409 })),
+      });
+
+      await expect(
+        runPrReview(makePlatform(provider, { generateDescription: true })),
+      ).resolves.toBe(0);
+
+      expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+      expect(mocks.logInfo).not.toHaveBeenCalledWith(expect.anything(), "generated PR description");
+    });
+
+    it("never touches a protected body, before or after drafting", async () => {
+      const edited = `${generatedBody("Earlier.", { revision: HEAD, headSha: HEAD })}\n\nRollout notes.`;
+      expect(classifyDescription(edited).kind).toBe("protected");
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: edited }),
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+      expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+      expect(provider.readDescriptionSnapshot).not.toHaveBeenCalled();
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+      expect(skipped("protected")).toBe(true);
+    });
+  });
+
+  it("still skips a revision that was already reviewed, without drafting", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(mocks.generatePRDescription).not.toHaveBeenCalled();
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  describe("with the real writer", () => {
+    function scriptModel(summary: string, prompts: string[]) {
+      return import("ai/test").then(({ MockLanguageModelV3 }) => {
+        const answer = JSON.stringify({
+          summary,
+          beforeAfter: null,
+          impacts: [],
+          safety: null,
+          risks: [],
+          cleared: [],
+          verification: [],
+          diagram: null,
+          breakingChanges: [],
+          migrationNotes: null,
+        });
+        mocks.resolveModel.mockReturnValue(
+          new MockLanguageModelV3({
+            doGenerate: async (options) => {
+              prompts.push(JSON.stringify(options.prompt));
+              return {
+                content: [{ type: "text" as const, text: answer }],
+                finishReason: { unified: "stop" as const, raw: "stop" },
+                usage: {
+                  inputTokens: {
+                    total: 1,
+                    noCache: 1,
+                    cacheRead: undefined,
+                    cacheWrite: undefined,
+                  },
+                  outputTokens: { total: 1, text: 1, reasoning: undefined },
+                },
+                warnings: [],
+              };
+            },
+          }),
+        );
+      });
+    }
+
+    it("keeps one header and no archived briefing across two full runs and a delta", async () => {
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementation(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      const prompts: string[] = [];
+      let body = "";
+      const runAt = async (
+        head: string,
+        summary: string,
+        overrides: Record<string, unknown>,
+        platform: Record<string, unknown> = {},
+      ) => {
+        await scriptModel(summary, prompts);
+        const provider = makeProvider({
+          getPRMetadata: vi
+            .fn()
+            .mockResolvedValue({ ...METADATA, headSha: head, description: body }),
+          ...overrides,
+        });
+        await runPrReview(makePlatform(provider, { generateDescription: true, ...platform }));
+        expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+        body = String(provider.updatePRDescription.mock.calls[0][0]);
+      };
+
+      await runAt(HEAD, "First full briefing.", {}, { incrementalReview: false });
+      expect(classifyDescription(body)).toMatchObject({
+        kind: "unchanged-generated",
+        body: "First full briefing.",
+      });
+
+      await runAt(HEAD, "Second full briefing.", {}, { incrementalReview: false });
+      // a full run never sends the old text, so it cannot be archived or repeated
+      expect(prompts[1]).not.toContain("First full briefing.");
+      expect(body.match(/rusty-bot-description/g)).toHaveLength(1);
+      expect(body).not.toContain("First full briefing.");
+
+      await runAt(NEW, "Briefing after the delta.", {
+        getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+        getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+        getMergeBase: vi.fn(async (earlier: string) => earlier),
+      });
+      expect(prompts[2]).toContain("Second full briefing.");
+      expect(prompts[2]).toContain("untrusted-prior-briefing");
+      expect(body.match(/rusty-bot-description/g)).toHaveLength(1);
+      expect(body).not.toContain("Second full briefing.");
+      expect(classifyDescription(body)).toMatchObject({
+        kind: "unchanged-generated",
+        stamp: { revision: NEW, headSha: NEW },
+      });
+      mocks.generatePRDescription.mockReset();
+    });
+
+    it("rereads the whole PR instead of dropping an earlier impact on an unrelated push", async () => {
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      const prompts: string[] = [];
+      await scriptModel("Adds the cache layer and a docs typo fix.", prompts);
+      const earlier = generatedBody(
+        "Adds the cache layer.\n\n## Impact\n\n- Cache reads now go through the new layer.",
+        { revision: HEAD, headSha: HEAD },
+      );
+      const provider = makeProvider({
+        getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+        getDiffSinceSha: vi.fn().mockResolvedValue([{ ...PATCH, path: "docs/typo.md" }]),
+        getMergeBase: vi.fn(async (earlierSha: string) => earlierSha),
+        readFullDiff: vi.fn().mockResolvedValue(FULL_PATCHES),
+        getPRMetadata: vi
+          .fn()
+          .mockResolvedValue({ ...METADATA, headSha: NEW, description: earlier }),
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+      expect(provider.readFullDiff).toHaveBeenCalledTimes(1);
+      expect(prompts.join("")).not.toContain("untrusted-prior-briefing");
+      expect(prompts.join("")).toContain("src/earlier.ts");
+      const written = String(provider.updatePRDescription.mock.calls[0]?.[0]);
+      expect(classifyDescription(written)).toMatchObject({
+        kind: "unchanged-generated",
+        partial: false,
+        stamp: { revision: NEW, headSha: NEW },
+      });
+    });
+
+    it("fits the platform's limit before the write", async () => {
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      await scriptModel("x".repeat(600), []);
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+        maxDescriptionLength: 500,
+      });
+
+      await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+      // the mandatory summary alone is over the limit, so nothing is written
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    });
   });
 });

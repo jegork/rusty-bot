@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { extractTicketRefs } from "../tickets/extract.js";
+import {
+  authorIntentText,
+  classifyDescription,
+  stampDescription,
+} from "../description/ownership.js";
 import { resolveTickets, resolveTicketsWithStatus } from "../tickets/resolve.js";
 import { logger } from "../logger.js";
 import { GitHubTicketProvider } from "../tickets/providers/github.js";
@@ -181,6 +186,29 @@ describe("extractTicketRefs", () => {
 
     it("returns empty for empty inputs", () => {
       expect(extractTicketRefs("", "")).toEqual([]);
+    });
+  });
+
+  describe("description ownership", () => {
+    const stamp = { revision: "abcdef1", headSha: "abcdef1" };
+    const refsOf = (raw: string) =>
+      extractTicketRefs(authorIntentText(classifyDescription(raw)), "main").map((r) => r.id);
+
+    it("reads no refs from an untouched generated body", () => {
+      expect(refsOf(stampDescription(stamp, false, "Touches #123 and PROJ-9."))).toEqual([]);
+    });
+
+    it("reads no refs from marked content a person edited, without changing it", () => {
+      const edited = `${stampDescription(stamp, false, "Touches #123.")}\n\nCloses #77`;
+      expect(refsOf(edited)).toEqual([]);
+      expect(classifyDescription(edited).raw).toBe(edited);
+      expect(refsOf("<!-- rusty-bot-description -->\n\nLegacy #5")).toEqual([]);
+    });
+
+    it("keeps refs from a plain human body, even one quoting the marker later", () => {
+      expect(refsOf("Fixes #42\n\nExample marker:\n<!-- rusty-bot-description -->")).toEqual([
+        "42",
+      ]);
     });
   });
 

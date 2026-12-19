@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { compressDiff, compressDiffDetailed, countTokens } from "../diff/compress.js";
+import {
+  compressDiff,
+  compressDiffDetailed,
+  compressDiffLabelled,
+  countTokens,
+} from "../diff/compress.js";
 import type { FilePatch } from "../types.js";
 
 /**
@@ -229,5 +234,204 @@ describe("compressDiff emission order", () => {
       clippedPaths: [],
       usedTokens: 0,
     });
+  });
+});
+
+function hunks(path: string, list: [number, number, number, number, string][]): FilePatch {
+  return {
+    path,
+    additions: 0,
+    deletions: 0,
+    isBinary: false,
+    hunks: list.map(([oldStart, oldLines, newStart, newLines, content]) => ({
+      oldStart,
+      oldLines,
+      newStart,
+      newLines,
+      content,
+    })),
+  };
+}
+
+describe("compressDiffLabelled", () => {
+  const mixed = hunks("src/a.ts", [
+    [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
+    [20, 2, 21, 0, "-gone\n-also"],
+    [30, 0, 30, 0, "\\ No newline at end of file"],
+    [40, 0, 40, 1, "+tail"],
+  ]);
+  const label = (_p: FilePatch, i: number) => `H${i + 1}`;
+
+  it("leaves the unlabelled output exactly as before", () => {
+    const expected = [
+      "## src/a.ts",
+      "__new hunk__",
+      "1  keep",
+      "2 +new",
+      "3 +more",
+      "__old hunk__",
+      "2 -old",
+      "__old hunk__",
+      "20 -gone",
+      "21 -also",
+      "__new hunk__",
+      "40 +tail",
+    ].join("\n");
+    expect(compressDiffDetailed([mixed], 10_000).compressed).toBe(expected);
+    expect(compressDiff([mixed], 10_000).compressed).toBe(expected);
+  });
+
+  it("labels the first marker of each emitted hunk and reports which hunks it emitted", () => {
+    const result = compressDiffLabelled([mixed], 10_000, label);
+    expect(result.compressed.split("\n").filter((l) => l.startsWith("__"))).toEqual([
+      "__new hunk__ [H1]",
+      "__old hunk__",
+      "__old hunk__ [H2]",
+      "__new hunk__ [H4]",
+    ]);
+    // a hunk with nothing but a no-newline note prints nothing, so it is not evidence
+    expect(result.emittedHunks.map((h) => h.hunkIndex)).toEqual([0, 1, 3]);
+    expect(result.emittedHunks.every((h) => h.patch === mixed)).toBe(true);
+  });
+
+  it("counts labels against the budget at every size", () => {
+    const big = hunks(
+      "src/big.ts",
+      Array.from({ length: 6 }, (_, i): [number, number, number, number, string] => [
+        i * 10 + 1,
+        0,
+        i * 10 + 1,
+        3,
+        `+a${i}\n+b${i}\n+c${i}`,
+      ]),
+    );
+    for (let budget = 1; budget <= 80; budget++) {
+      const result = compressDiffLabelled([big, mixed], budget, label);
+      expect(result.usedTokens).toBeLessThanOrEqual(budget);
+      expect(countTokens(result.compressed)).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it("never prints a labelled marker whose first line does not fit", () => {
+    const two = hunks("src/two.ts", [
+      [1, 0, 1, 4, "+one\n+two\n+three\n+four"],
+      [50, 0, 50, 2, "+late\n+later"],
+    ]);
+    let sawFirstOnly = false;
+    for (let budget = 1; budget <= 40; budget++) {
+      const result = compressDiffLabelled([two], budget, label);
+      const last = result.compressed.split("\n").at(-1) ?? "";
+      expect(last.startsWith("__")).toBe(false);
+      expect(last.startsWith("## ")).toBe(false);
+      if (result.compressed.includes("[H1]") && !result.compressed.includes("[H2]")) {
+        expect(result.emittedHunks.map((h) => h.hunkIndex)).toEqual([0]);
+        sawFirstOnly = true;
+      }
+      if (!result.compressed.includes("[H1]")) expect(result.emittedHunks).toEqual([]);
+    }
+    expect(sawFirstOnly).toBe(true);
+  });
+
+  it("charges the characters actually printed, separators between files included", () => {
+    const a = hunks("a", [[1, 0, 1, 1, "+ab"]]);
+    const b = hunks("b", [[1, 0, 1, 1, "+ab"]]);
+    const one = "## a\n__new hunk__ [H1]\n1 +ab";
+    expect(countTokens(one)).toBe(7);
+    const single = compressDiffLabelled([a], 7, label);
+    expect(single.compressed).toBe(one);
+    expect(single.usedTokens).toBe(7);
+    expect(single.emittedHunks).toEqual([{ patch: a, hunkIndex: 0 }]);
+
+    const both = compressDiffLabelled([a, b], 15, label);
+    expect(countTokens(both.compressed)).toBe(15);
+    expect(both.emittedHunks.map((h) => h.patch)).toEqual([a, b]);
+    expect(both.usedTokens).toBe(15);
+
+    const tight = compressDiffLabelled([a, b], 14, label);
+    expect(tight.emittedHunks).toHaveLength(1);
+    expect(countTokens(tight.compressed)).toBeLessThanOrEqual(14);
+  });
+
+  it.each([
+    ["one small file", () => [hunks("a", [[1, 0, 1, 1, "+ab"]])]],
+    [
+      "two small files",
+      () => [hunks("a", [[1, 0, 1, 1, "+ab"]]), hunks("b", [[1, 0, 1, 1, "+ab"]])],
+    ],
+    [
+      "three two-line files",
+      () => ["a", "b", "c"].map((p) => hunks(p, [[1, 0, 1, 2, `+${p}1\n+${p}2`]])),
+    ],
+    ["a long single line", () => [hunks("long.ts", [[1, 0, 1, 1, `+${"x".repeat(97)}`]])]],
+    [
+      "mixed hunks",
+      () => [
+        hunks("src/a.ts", [
+          [1, 1, 1, 2, " keep\n-old\n+new\n+more"],
+          [20, 2, 21, 0, "-gone\n-also"],
+          [40, 0, 40, 1, "+tail"],
+        ]),
+        hunks("src/b.ts", [[5, 0, 5, 3, "+x\n+y\n+z"]]),
+      ],
+    ],
+  ])("fits %s exactly at the independent token count of its full output", (_name, make) => {
+    const files = make();
+    const full = compressDiffLabelled(files, Infinity, label);
+    const fullIds = full.compressed.match(/\[[^\]]+\]/g) ?? [];
+    // counted straight from the printed text, not from the compressor's own accounting
+    const exact = countTokens(full.compressed);
+    const at = compressDiffLabelled(files, exact, label);
+    expect(at.compressed).toBe(full.compressed);
+    expect(at.usedTokens).toBe(exact);
+    expect(at.emittedHunks).toEqual(full.emittedHunks);
+    expect(fullIds).toHaveLength(full.emittedHunks.length);
+    for (let budget = 0; budget < exact; budget++) {
+      const cut = compressDiffLabelled(files, budget, label);
+      expect(cut.compressed).not.toBe(full.compressed);
+      expect(countTokens(cut.compressed)).toBeLessThanOrEqual(budget);
+      expect(cut.usedTokens).toBe(countTokens(cut.compressed));
+      // no bare id: every printed label belongs to a hunk with a shown line
+      const ids = cut.compressed.match(/\[[^\]]+\]/g) ?? [];
+      expect(ids).toHaveLength(cut.emittedHunks.length);
+      for (const block of cut.compressed.split("\n\n").filter(Boolean)) {
+        expect(block.split("\n").at(-1)?.startsWith("__")).toBe(false);
+      }
+    }
+  });
+
+  it("keeps legacy clipping of a newline-containing path line by line", () => {
+    const odd = hunks("odd\nname.ts", [
+      [1, 0, 1, 8, Array.from({ length: 8 }, (_, i) => `+line ${i}`).join("\n")],
+    ]);
+    const lines = compressDiffDetailed([odd], Infinity).compressed.split("\n");
+    expect(lines.slice(0, 2)).toEqual(["## odd", "name.ts"]);
+    for (let budget = 1; budget <= 30; budget++) {
+      // the rule before labels existed: the longest prefix of lines whose per-line cost fits
+      const kept: string[] = [];
+      let used = 0;
+      for (const line of lines) {
+        const cost = countTokens(line + "\n");
+        if (used + cost > budget) break;
+        kept.push(line);
+        used += cost;
+      }
+      const full = countTokens(lines.join("\n")) <= budget;
+      const expected = full ? lines.join("\n") : kept.length > 1 ? kept.join("\n") : "";
+      expect(compressDiffDetailed([odd], budget).compressed).toBe(expected);
+    }
+  });
+
+  it("follows the patch, not the text, for a path containing a newline", () => {
+    const odd = hunks("odd\n## fake.ts", [[1, 0, 1, 1, "+x"]]);
+    const result = compressDiffLabelled([odd, mixed], 10_000, (p, i) =>
+      p === odd ? "ODD" : `H${i + 1}`,
+    );
+    expect(result.compressed).toContain("__new hunk__ [ODD]");
+    expect(result.emittedHunks.filter((h) => h.patch === odd).map((h) => h.hunkIndex)).toEqual([0]);
+  });
+
+  it("matches the unlabelled selection when no label is given", () => {
+    const result = compressDiffLabelled([mixed], 10_000, () => undefined);
+    expect(result.compressed).toBe(compressDiffDetailed([mixed], 10_000).compressed);
   });
 });

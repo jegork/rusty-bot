@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { AzureDevOpsProvider, identitiesBaseUrl, truncatePRDescription } from "../provider.js";
 import type { Finding } from "@rusty-bot/core";
+import { classifyDescription, isDiffIncomplete, renderDescription } from "@rusty-bot/core";
 
 const ORG_URL = "https://dev.azure.com/test-org";
 const PROJECT = "test-project";
@@ -1150,6 +1151,132 @@ describe("AzureDevOpsProvider", () => {
       expect(itemUrls().some((u) => u.includes("version=main"))).toBe(false);
     });
 
+    it("leaves the review's inline anchors alone during and after a writer read", async () => {
+      const target = "    const value = compute();";
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const typedFetch = fetchSpy as Mock<(url: string, init?: RequestInit) => Promise<Response>>;
+      typedFetch.mockImplementation(async (url, init) => {
+        if (init?.method === "POST") return mockFetchResponse({});
+        if (/\/iterations\/\d+\/changes/.test(url)) {
+          return mockFetchResponse({
+            changeEntries: [
+              { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
+            ],
+          });
+        }
+        if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+        if (url.includes("/items?")) {
+          if (url.includes("base")) return mockFileContentResponse("a\nb\nc\n");
+          if (url.includes("version=c1")) {
+            return mockFileContentResponse(["a", "b", target, "d"].join("\n"));
+          }
+          // the writer's read of a newer iteration, slow like a whole-PR baseline
+          await held;
+          return mockFileContentResponse(["x", "y", "z", "w"].join("\n"));
+        }
+        return mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        });
+      });
+      const finding: Finding = {
+        file: "src/a.ts",
+        line: 3,
+        endLine: null,
+        severity: "warning",
+        category: "bugs",
+        message: "m",
+        suggestedFix: "    const value = computeSafely();",
+      };
+      const anchor = () => {
+        const post = fetchSpy.mock.calls.filter(
+          (c) => (c[1] as RequestInit | undefined)?.method === "POST",
+        );
+        return JSON.parse((post.at(-1)![1] as { body: string }).body).threadContext.rightFileEnd;
+      };
+
+      await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      const writer = provider.getDiffAtIteration({
+        iterationId: "2",
+        headSha: "c2",
+        recordAnchors: false,
+      });
+      await provider.postInlineComments([finding]);
+      expect(anchor()).toEqual({ line: 3, offset: target.length });
+
+      release();
+      await writer;
+      await provider.postInlineComments([finding]);
+      expect(anchor()).toEqual({ line: 3, offset: target.length });
+    });
+
+    it("marks a read with more pages or a deleted file as incomplete", async () => {
+      const cases = [
+        { nextSkip: 100, nextTop: 100, changeEntries: [] },
+        {
+          changeEntries: [
+            { changeType: "delete", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+          ],
+        },
+      ];
+      for (const changes of cases) {
+        fetchSpy.mockImplementation((url: string) => {
+          if (/\/iterations\/\d+\/changes/.test(url)) {
+            return mockFetchResponse({
+              ...changes,
+              changeEntries: [
+                ...changes.changeEntries,
+                { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
+              ],
+            });
+          }
+          if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+          if (url.includes("/items?")) return mockFileContentResponse("x\n");
+          return mockFetchResponse({
+            pullRequestId: 42,
+            title: "t",
+            sourceRefName: "refs/heads/feature",
+            targetRefName: "refs/heads/main",
+          });
+        });
+        const patches = await provider.getDiffAtIteration({
+          iterationId: "1",
+          headSha: "c1",
+          recordAnchors: false,
+        });
+        expect(
+          patches.map((p) => p.path),
+          JSON.stringify(changes),
+        ).toEqual(["src/a.ts"]);
+        expect(isDiffIncomplete(patches), JSON.stringify(changes)).toBe(true);
+      }
+
+      routeFetch(ITERATIONS);
+      const complete = await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+      expect(isDiffIncomplete(complete)).toBe(false);
+    });
+
+    it("passes the caller's signal to every request of a writer read", async () => {
+      routeFetch(ITERATIONS);
+      const signal = new AbortController().signal;
+
+      await provider.getDiffAtIteration({
+        iterationId: "1",
+        headSha: "c1",
+        recordAnchors: false,
+        signal,
+      });
+
+      const inits = fetchSpy.mock.calls.map((c) => c[1] as RequestInit | undefined);
+      expect(inits.length).toBeGreaterThan(0);
+      for (const init of inits) expect(init?.signal).toBe(signal);
+    });
+
     it("keeps the branch read when no head sha was ever available", async () => {
       routeFetch([{ id: 1, commonRefCommit: { commitId: "base1" } }]);
 
@@ -1393,6 +1520,117 @@ describe("AzureDevOpsProvider", () => {
       const oldContentUrl = decodeURIComponent(fetchSpy.mock.calls[4][0] as string);
       expect(oldContentUrl).toContain("src/original.ts");
       expect(oldContentUrl).not.toContain("src/renamed.ts");
+    });
+  });
+
+  describe("readDescriptionSnapshot", () => {
+    it("passes the caller's signal to the snapshot and latest-iteration requests", async () => {
+      const signal = new AbortController().signal;
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        }),
+      );
+      fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value: [{ id: 3 }] }));
+
+      await provider.readDescriptionSnapshot(signal);
+      await expect(provider.getLatestIterationId(signal)).resolves.toBe("3");
+
+      for (const [, init] of fetchSpy.mock.calls as [string, RequestInit][]) {
+        expect(init.signal).toBe(signal);
+      }
+    });
+
+    it("rereads the raw body and the last merge source commit", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          description: "<!-- header -->\r\nBody",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+          lastMergeSourceCommit: { commitId: "c".repeat(40) },
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "c".repeat(40),
+      });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        `${BASE_URL}/pullRequests/${PULL_REQUEST_ID}?${API_VERSION}`,
+        expect.anything(),
+      );
+    });
+
+    it("reads a missing body as empty and a missing commit as unknown", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        mockFetchResponse({
+          pullRequestId: 42,
+          title: "t",
+          sourceRefName: "refs/heads/feature",
+          targetRefName: "refs/heads/main",
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "",
+        headSha: null,
+      });
+    });
+  });
+
+  describe("generated descriptions at the 4000-char limit", () => {
+    const stamp = { revision: "12", headSha: "c".repeat(40) };
+    const output = (summary: string) => ({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: ["Run the migration twice and compare the schema."],
+      breakingChanges: Array.from({ length: 12 }, (_, i) => `Change ${i} 😀 `.padEnd(280, "x")),
+      migrationNotes: null,
+      diagram: null,
+    });
+
+    it("declares the limit generated descriptions are fitted to", () => {
+      expect(provider.maxDescriptionLength).toBe(4000);
+    });
+
+    it.each([3999, 4000, 4001])(
+      "posts a fitted %i-character draft verbatim, so its checksum still verifies",
+      async (total) => {
+        const base = renderDescription(output("s"), { stamp }).markdown.length;
+        const summary = "s".repeat(total - base + 1);
+        expect(renderDescription(output(summary), { stamp }).markdown).toHaveLength(total);
+        const fitted = renderDescription(output(summary), {
+          stamp,
+          maxLength: provider.maxDescriptionLength,
+        }).markdown;
+        fetchSpy.mockResolvedValueOnce(mockFetchResponse({}));
+
+        await provider.updatePRDescription(fitted);
+
+        const posted = JSON.parse(fetchSpy.mock.calls[0][1].body).description as string;
+        expect(posted).toBe(fitted);
+        expect(posted.length).toBeLessThanOrEqual(4000);
+        expect(posted).not.toContain("…(truncated)");
+        expect(classifyDescription(posted)).toMatchObject({
+          kind: "unchanged-generated",
+          partial: total > 4000,
+        });
+      },
+    );
+
+    it("leaves a body the guard truncated protected, never regenerated", () => {
+      const long = renderDescription(output("s".repeat(600)), { stamp }).markdown;
+      expect(long.length).toBeGreaterThan(4000);
+      expect(classifyDescription(truncatePRDescription(long)).kind).toBe("protected");
     });
   });
 
@@ -2017,4 +2255,119 @@ describe("AzureDevOpsProvider addRequiredReviewers", () => {
     expect((err as Error).message).toContain("500");
     expect((err as Error).message).not.toContain("Contribute to pull requests");
   });
+});
+
+describe("AzureDevOpsProvider iteration reads with missing file content", () => {
+  const ITERATIONS = [
+    { id: 1, sourceRefCommit: { commitId: "c1" }, commonRefCommit: { commitId: "base1" } },
+    { id: 2, sourceRefCommit: { commitId: "c2" }, commonRefCommit: { commitId: "base2" } },
+  ];
+  // a file read that answers 503 or fails outright; any other read returns content
+  type Missing = 503 | "throw";
+
+  // one visible edit beside `entry`; file reads answer from `files` by path and version
+  function route(entry: unknown, files: Record<string, Missing>) {
+    const typedFetch = vi.fn<(url: string) => Promise<Response>>(async (url) => {
+      if (/\/iterations\/\d+\/changes/.test(url)) {
+        return mockFetchResponse({
+          changeEntries: [
+            { changeType: "edit", item: { path: "/src/ok.ts", gitObjectType: "blob" } },
+            entry,
+          ],
+        });
+      }
+      if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+      if (url.includes("/items?")) {
+        const path = decodeURIComponent(/path=([^&]+)/.exec(url)?.[1] ?? "").replace(/^\//, "");
+        const version = /versionDescriptor\.version=([^&]+)/.exec(url)?.[1] ?? "";
+        const missing = files[`${path}@${version}`] as Missing | undefined;
+        if (missing === "throw") throw new TypeError("fetch failed");
+        if (missing === 503) {
+          return new Response("unavailable", { status: 503, statusText: "Service Unavailable" });
+        }
+        return mockFileContentResponse(`${path} at ${version}\n`);
+      }
+      return mockFetchResponse({
+        pullRequestId: 42,
+        title: "t",
+        sourceRefName: "refs/heads/feature",
+        targetRefName: "refs/heads/main",
+      });
+    });
+    vi.stubGlobal("fetch", typedFetch);
+  }
+
+  const edit = { changeType: "edit", item: { path: "/src/b.ts", gitObjectType: "blob" } };
+  const add = { changeType: "add", item: { path: "/src/b.ts", gitObjectType: "blob" } };
+  // the full read's sides are the source commit and the merge base, the delta's the two commits
+  const READS = [
+    {
+      name: "full",
+      newSide: "c2",
+      oldSide: "base2",
+      read: (p: AzureDevOpsProvider) =>
+        p.getDiffAtIteration({ iterationId: "2", headSha: "c2", recordAnchors: false }),
+    },
+    {
+      name: "incremental",
+      newSide: "c2",
+      oldSide: "c1",
+      read: async (p: AzureDevOpsProvider) => (await p.getDiffSinceIteration("1", "2", "c2")) ?? [],
+    },
+  ];
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  for (const { name, newSide, oldSide, read } of READS) {
+    describe(`the ${name} read`, () => {
+      it.each([
+        [
+          "an edit whose new side answers 503",
+          edit,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: 503 }),
+        ],
+        [
+          "an edit whose old side answers 503",
+          edit,
+          (_n: string, o: string): Record<string, Missing> => ({ [`src/b.ts@${o}`]: 503 }),
+        ],
+        [
+          "an edit whose new side read fails",
+          edit,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: "throw" }),
+        ],
+        [
+          "an addition whose new side answers 503",
+          add,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: 503 }),
+        ],
+      ])("marks %s incomplete and keeps the review's entries", async (_case, entry, files) => {
+        route(entry, files(newSide, oldSide));
+
+        const patches = await read(createProvider());
+
+        expect(patches.map((p) => p.path)).toEqual(["src/ok.ts", "src/b.ts"]);
+        expect(isDiffIncomplete(patches)).toBe(true);
+        // the fixture answers with a real 503, not a generic client error
+        const answers = await Promise.all(
+          (vi.mocked(fetch).mock.results as { value: Promise<Response> | undefined }[]).map(
+            async (r) => (await r.value?.catch(() => undefined))?.status,
+          ),
+        );
+        if (Object.values(files(newSide, oldSide)).includes(503)) expect(answers).toContain(503);
+      });
+
+      it("leaves an addition, which has no old side to read, unmarked", async () => {
+        route(add, {});
+
+        const patches = await read(createProvider());
+
+        expect(patches.map((p) => p.path)).toEqual(["src/ok.ts", "src/b.ts"]);
+        expect(patches[1]?.additions).toBe(1);
+        expect(isDiffIncomplete(patches)).toBe(false);
+      });
+    });
+  }
 });

@@ -58,6 +58,9 @@ export const AdoChangeEntrySchema = z.object({
 
 export const AdoChangesSchema = z.object({
   changeEntries: z.array(AdoChangeEntrySchema),
+  // a positive continuation means the listing stopped before the last change
+  nextSkip: z.number().optional(),
+  nextTop: z.number().optional(),
 });
 
 export const AdoThreadSchema = z.object({

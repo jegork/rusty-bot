@@ -1,4 +1,4 @@
-import { compressDiffDetailed } from "../diff/compress.js";
+import { compressDiffLabelled } from "../diff/compress.js";
 import {
   resolveModelConfig,
   getModelDisplayName,
@@ -22,16 +22,33 @@ import {
   readPrCommitSubjects,
   selectDescriptionTools,
   untilAborted,
+  DescriptionEvidenceMap,
   type DescriptionCommitRange,
   type DescriptionToolFactories,
   type DescriptionToolStats,
 } from "./investigate.js";
 import { MAX_DESCRIPTION_STEPS } from "./budget.js";
+import {
+  fitBriefingBlocks,
+  renderBriefingBlocks,
+  validateBriefing,
+  type BriefingCoverage,
+  type BriefingDrops,
+  type BriefingSection,
+  type EvidenceLookup,
+} from "./briefing.js";
+import {
+  classifyDescription,
+  descriptionHeaderLength,
+  isReplaceable,
+  stampDescription,
+  type DescriptionStamp,
+} from "./ownership.js";
+import { renderDiagram, type DiagramFormat } from "./diagram.js";
 import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 
 const log = logger.child({ module: "description" });
 
-const DESCRIPTION_MARKER = "<!-- rusty-bot-description -->";
 const MAX_DESCRIPTION_TOKENS = 30_000;
 /** carved out of MAX_DESCRIPTION_TOKENS for changed test files; what they leave unused goes back */
 export const TEST_DIFF_RESERVE_TOKENS = 2_000;
@@ -51,118 +68,131 @@ export interface DescriptionCoverage {
   inventoryOmitted: number;
   ticketsIncluded: number;
   ticketsOmitted: number;
+  /** tickets shown only in part */
+  ticketsClipped: number;
   /** null when the PR's own commits could not be read */
   commitSubjects: number | null;
-  priorBody: "none" | "replace" | "augment";
+  /** the diff read is known to leave changes out */
+  readIncomplete: boolean;
+  /** augment when a verified earlier briefing was sent as history; never an old body otherwise */
+  priorBody: "none" | "augment";
+}
+
+// keyed by the array a provider returned, so each read keeps its own answer and nothing shared
+// between reads can carry one read's gap over to another
+const incompleteDiffs = new WeakSet<FilePatch[]>();
+
+/** a provider marks a diff it knows leaves changes out: deletions, a cut-off or timed-out listing */
+export function markDiffIncomplete(patches: FilePatch[]): FilePatch[] {
+  incompleteDiffs.add(patches);
+  return patches;
+}
+
+/** true only for the exact array a provider marked; a filtered copy does not inherit it */
+export function isDiffIncomplete(patches: FilePatch[]): boolean {
+  return incompleteDiffs.has(patches);
 }
 
 export type DescriptionStopReason =
   "single-call" | "answered" | "step-cap" | "tools-unsupported" | "failed" | "aborted";
 
 export interface GenerateDescriptionResult {
+  /** the final description, header included, already fitted to the platform's length limit */
   markdown: string;
+  /** true when evidence was hidden, cut short or left out, or sections were dropped to fit */
+  partial: boolean;
   modelUsed: string;
   tokenCount: number;
   coverage: DescriptionCoverage;
 }
 
-const PLACEHOLDER_PATTERNS = [
-  /^\s*$/,
-  /^(todo|wip|fixme|tbd|placeholder|fill\s*(this\s*)?in)\s*\.?$/i,
-  /^(no\s+description|update|fix|changes?)\s*\.?$/i,
-];
-
-export function isBotGeneratedDescription(description: string): boolean {
-  const firstLine = description.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
-  return firstLine === DESCRIPTION_MARKER;
-}
-
+/** the one ownership policy: empty, a short placeholder or an untouched v2 body may be replaced */
 export function shouldGenerateDescription(currentDescription: string): boolean {
-  const trimmed = currentDescription.trim();
-  if (trimmed.length === 0) return true;
-  if (isBotGeneratedDescription(trimmed)) return true;
-  if (trimmed.length < 20 && PLACEHOLDER_PATTERNS.some((p) => p.test(trimmed))) return true;
-  return false;
+  return isReplaceable(classifyDescription(currentDescription));
 }
 
-function stripBotMarker(description: string): string {
-  return description.replace(DESCRIPTION_MARKER, "").trim();
+/** the mandatory sections cannot fit the platform's limit, so nothing is published */
+export class DescriptionTooLongError extends Error {
+  constructor(maxLength: number) {
+    super(`the mandatory description sections do not fit in ${maxLength} characters`);
+    this.name = "DescriptionTooLongError";
+  }
 }
 
 export interface FormatDescriptionOptions {
-  /** when true, the model has already folded the previous description into its
-   * output → skip the <details>"Original description" wrap so we don't end up
-   * with the same content rendered twice (and the wrap itself accumulating
-   * one extra nesting level on every incremental re-review). */
-  incremental?: boolean;
+  /** the revision the description is written for, recorded in its header */
+  stamp: DescriptionStamp;
+  /** this run's evidence ids, so claims can point at their sources; risks without one are left out */
+  evidence?: EvidenceLookup;
+  /** what the writer did not see in full, for the coverage caveat and the partial flag */
+  coverage?: BriefingCoverage & { inventoryOmitted?: number };
+  /** how the platform shows a diagram; defaults to readable text */
+  diagramFormat?: DiagramFormat;
+  /** the platform's limit on the whole description, in JS string length */
+  maxLength?: number;
+}
+
+export interface RenderedDescription {
+  markdown: string;
+  partial: boolean;
+  /** sections left out to fit the length limit, in the order they were dropped */
+  dropped: BriefingSection[];
+}
+
+function coverageIsPartial(coverage: FormatDescriptionOptions["coverage"]): boolean {
+  if (!coverage) return false;
+  return (
+    (coverage.readIncomplete === true ? 1 : 0) +
+      coverage.clipped +
+      coverage.omitted +
+      coverage.ticketsOmitted +
+      coverage.ticketsClipped +
+      (coverage.inventoryOmitted ?? 0) >
+    0
+  );
+}
+
+/** the final description: a header whose checksum covers exactly the body that follows it */
+export function renderDescription(
+  output: PRDescriptionOutput,
+  options: FormatDescriptionOptions,
+): RenderedDescription {
+  const evidence = options.evidence;
+  const blocks = renderBriefingBlocks(output, {
+    ...(evidence && { evidence }),
+    ...(options.coverage && { coverage: options.coverage }),
+    howItWorks: renderDiagram(output.diagram, options.diagramFormat ?? "text", evidence),
+  });
+  // a header with nothing to open on would replace a description with an empty one
+  if (blocks[0]?.section !== "summary") throw new Error("description has no usable summary");
+  // the header and its line feed are reserved before any block is placed
+  const room =
+    options.maxLength === undefined
+      ? Number.POSITIVE_INFINITY
+      : options.maxLength - descriptionHeaderLength(options.stamp) - 1;
+  const fitted = fitBriefingBlocks(blocks, room);
+  if (!fitted) throw new DescriptionTooLongError(options.maxLength ?? 0);
+  const body = fitted.blocks.map((b) => b.markdown).join("\n\n");
+  const partial = coverageIsPartial(options.coverage) || fitted.dropped.length > 0;
+  return {
+    markdown: stampDescription(options.stamp, partial, body),
+    partial,
+    dropped: fitted.dropped,
+  };
 }
 
 export function formatDescription(
   output: PRDescriptionOutput,
-  originalDescription?: string,
-  options?: FormatDescriptionOptions,
+  options: FormatDescriptionOptions,
 ): string {
-  const lines: string[] = [DESCRIPTION_MARKER, ""];
-
-  lines.push("## Summary");
-  lines.push("");
-  lines.push(output.summary);
-  lines.push("");
-
-  if (output.fileChanges.length > 0) {
-    lines.push("## Changes");
-    lines.push("");
-    lines.push("| File | Description |");
-    lines.push("|------|-------------|");
-    for (const change of output.fileChanges) {
-      const path = change.path.replace(/\|/g, "\\|");
-      const desc = change.description.replace(/\|/g, "\\|").replace(/\n+/g, " ");
-      lines.push(`| \`${path}\` | ${desc} |`);
-    }
-    lines.push("");
-  }
-
-  if (output.breakingChanges.length > 0) {
-    lines.push("## Breaking Changes");
-    lines.push("");
-    for (const change of output.breakingChanges) {
-      lines.push(`- ${change}`);
-    }
-    lines.push("");
-  }
-
-  if (output.migrationNotes) {
-    lines.push("## Migration Notes");
-    lines.push("");
-    lines.push(output.migrationNotes);
-    lines.push("");
-  }
-
-  // augment mode skips the wrap entirely: the model's output already merged the
-  // prior description's content, so re-attaching it would duplicate everything
-  // AND keep growing one nested <details> deeper on every incremental push.
-  const skipOriginalWrap = options?.incremental === true;
-  const stripped =
-    !skipOriginalWrap && originalDescription ? stripBotMarker(originalDescription) : "";
-  if (stripped.length > 0) {
-    lines.push("<details>");
-    lines.push("<summary>Original description</summary>");
-    lines.push("");
-    lines.push(stripped);
-    lines.push("");
-    lines.push("</details>");
-    lines.push("");
-  }
-
-  return lines.join("\n");
+  return renderDescription(output, options).markdown;
 }
 
 export interface GeneratePRDescriptionOptions {
-  /** when true, the patches above represent ONLY the diff since the existing
-   * description was generated. The generator runs in augment-in-place mode and
-   * skips the <details>"Original description" wrap on output. Only meaningful
-   * when an existingDescription is provided. */
-  incremental?: boolean;
+  /** the revision the patches were read at; recorded in the header of the result */
+  stamp: DescriptionStamp;
+  /** the platform's limit on the whole description, in JS string length */
+  maxLength?: number;
   abortSignal?: AbortSignal;
   /** read-only view of the run's shared investigation resources; never closes or indexes anything */
   investigation?: DescriptionInvestigationView;
@@ -172,6 +202,10 @@ export interface GeneratePRDescriptionOptions {
   maxSteps?: number;
   /** changed files withheld from the writer, by ignore patterns or an ambiguous name; counted as omitted, never named */
   filteredOut?: number;
+  /** the diff read is known to leave changes out; the result is then marked partial */
+  incompleteInput?: boolean;
+  /** how the platform shows a diagram; defaults to readable text */
+  diagramFormat?: DiagramFormat;
 }
 
 export interface DescriptionInvestigationView {
@@ -186,6 +220,8 @@ export interface DescriptionInvestigationView {
 }
 
 interface DescriptionEvidence {
+  /** ids for every hunk shown below, filled in further as tickets and lookups are added */
+  map: DescriptionEvidenceMap;
   diff: string;
   testDiff: string;
   inventory: InventoryEntry[];
@@ -205,12 +241,20 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
   const withDiff = patches.filter(hasTextualDiff);
   const tests = withDiff.filter((p) => isTestPath(p.path));
   const others = withDiff.filter((p) => !isTestPath(p.path));
-  const testFirst = compressDiffDetailed(tests, TEST_DIFF_RESERVE_TOKENS);
-  const main = compressDiffDetailed(others, MAX_DESCRIPTION_TOKENS - testFirst.usedTokens);
+  // hunk ids are printed and budgeted by the compressor and recorded only for hunks it showed
+  const map = new DescriptionEvidenceMap();
+  const testFirst = compressDiffLabelled(tests, TEST_DIFF_RESERVE_TOKENS, map.hunkLabel);
+  const main = compressDiffLabelled(
+    others,
+    MAX_DESCRIPTION_TOKENS - testFirst.usedTokens,
+    map.hunkLabel,
+  );
   const testComplete = testFirst.clippedPaths.length === 0 && testFirst.skippedFiles.length === 0;
   const testSection = testComplete
     ? testFirst
-    : compressDiffDetailed(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens);
+    : compressDiffLabelled(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens, map.hunkLabel);
+  map.addEmittedHunks(main.emittedHunks, "hunk");
+  map.addEmittedHunks(testSection.emittedHunks, "test-hunk");
 
   const clipped = new Set([...main.clippedPaths, ...testSection.clippedPaths]);
   // a heading alone says nothing about the change, so it never counts as shown
@@ -232,6 +276,7 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
           : "full",
   }));
   return {
+    map,
     diff: main.compressed,
     testDiff: testSection.compressed,
     inventory,
@@ -274,24 +319,25 @@ function stepTokens(step: unknown): number {
 export async function generatePRDescription(
   patches: FilePatch[],
   prMetadata: PRMetadata,
-  existingDescription?: string,
-  options?: GeneratePRDescriptionOptions,
+  /** the verified earlier briefing, header stripped; given only when the patches are its delta */
+  priorBriefing: string | undefined,
+  options: GeneratePRDescriptionOptions,
 ): Promise<GenerateDescriptionResult> {
   const startedAt = Date.now();
-  const abortSignal = options?.abortSignal;
+  const abortSignal = options.abortSignal;
   const evidence = buildEvidence(patches);
 
   const modelConfig = resolveModelConfig();
   const modelName = getModelDisplayName(modelConfig);
 
-  const incremental = options?.incremental === true;
-  const investigation = options?.investigation;
+  const investigation = options.investigation;
   const range = investigation?.commitRange;
-  const tickets = formatTickets(options?.tickets ?? []);
-  const hasPrior = (existingDescription?.trim() ?? "").length > 0;
-  const filtered = Math.max(0, options?.filteredOut ?? 0);
+  const tickets = formatTickets(options.tickets ?? []);
+  for (const t of (options.tickets ?? []).slice(0, tickets.included)) evidence.map.addTicket(t.id);
+  const augment = (priorBriefing?.trim() ?? "").length > 0;
+  const filtered = Math.max(0, options.filteredOut ?? 0);
 
-  const maxSteps = Math.max(1, Math.min(MAX_DESCRIPTION_STEPS, options?.maxSteps ?? 1));
+  const maxSteps = Math.max(1, Math.min(MAX_DESCRIPTION_STEPS, options.maxSteps ?? 1));
   const candidates = maxSteps > 1 ? selectDescriptionTools(investigation?.tools) : {};
   const toolNames = Object.keys(candidates);
   const modelSettings = applyModelConstraints(modelConfig, resolveModelSettings("description"));
@@ -329,6 +375,8 @@ export async function generatePRDescription(
 
   let parsed: PRDescriptionOutput;
   let finalCoverage: DescriptionCoverage;
+  let rendered: RenderedDescription;
+  let drops: BriefingDrops;
   try {
     const commits = range ? await untilAborted(readPrCommitSubjects(range), abortSignal) : null;
     const inventory = formatPathInventory(evidence.inventory);
@@ -343,29 +391,28 @@ export async function generatePRDescription(
       inventoryOmitted: inventory.omitted,
       ticketsIncluded: tickets.included,
       ticketsOmitted: tickets.omitted,
+      ticketsClipped: tickets.clipped,
       commitSubjects: commits ? commits.length : null,
-      priorBody: hasPrior ? (incremental ? "augment" : "replace") : "none",
+      readIncomplete: options.incompleteInput === true,
+      priorBody: augment ? "augment" : "none",
     };
     const coverageLine =
       `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
       `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
       (filtered > 0 ? ` (${filtered} withheld and not listed)` : "") +
-      `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
-    const userMessage = buildDescriptionUserMessage(
-      evidence.diff,
-      prMetadata,
-      existingDescription,
-      {
-        incremental,
-        context: {
-          coverageLine,
-          inventory: inventory.text,
-          ...(tickets.text && { tickets: tickets.text }),
-          ...(commits && { commits }),
-          ...(evidence.testDiff && { testDiff: evidence.testDiff }),
-        },
+      `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.` +
+      (coverage.readIncomplete
+        ? " The diff available to the writer does not show every change; some, such as deleted files, are missing."
+        : "");
+    const userMessage = buildDescriptionUserMessage(evidence.diff, prMetadata, priorBriefing, {
+      context: {
+        coverageLine,
+        inventory: inventory.text,
+        ...(tickets.text && { tickets: tickets.text }),
+        ...(commits && { commits }),
+        ...(evidence.testDiff && { testDiff: evidence.testDiff }),
       },
-    );
+    });
     const single = {
       modelConfig,
       system: buildDescriptionSystemPrompt(),
@@ -383,7 +430,7 @@ export async function generatePRDescription(
     if (toolNames.length === 0) {
       response = await generateStructured(single);
     } else {
-      const limited = limitDescriptionTools(candidates);
+      const limited = limitDescriptionTools(candidates, evidence.map);
       stats = limited.stats;
       const prepareStep = ({ stepNumber, steps }: { stepNumber: number; steps: unknown[] }) => {
         // the sdk answers a call it could not run with its own error text, input included,
@@ -414,6 +461,8 @@ export async function generatePRDescription(
           { model: modelName },
           "model rejected tools; writing the description without them",
         );
+        // the answer comes from a request that never saw the lookups, so they back nothing
+        evidence.map.dropLookups();
         response = await generateStructured(single);
         stopReason = "tools-unsupported";
       }
@@ -429,6 +478,15 @@ export async function generatePRDescription(
       throw new Error("description generation returned no completed answer");
     }
     parsed = response.object;
+    const validated = validateBriefing(parsed, evidence.map);
+    drops = validated.drops;
+    rendered = renderDescription(validated.briefing, {
+      stamp: options.stamp,
+      evidence: evidence.map,
+      coverage: finalCoverage,
+      diagramFormat: options.diagramFormat ?? "text",
+      ...(options.maxLength !== undefined && { maxLength: options.maxLength }),
+    });
   } catch (err) {
     stopReason = abortSignal?.aborted ? "aborted" : "failed";
     // the caller owns the warning; this is the run's one bounded summary
@@ -436,9 +494,19 @@ export async function generatePRDescription(
     throw err;
   }
 
-  log.info(summary(), "drafted description");
+  log.info(
+    {
+      ...summary(),
+      evidenceIds: evidence.map.size,
+      dropped: drops,
+      partial: rendered.partial,
+      droppedSections: rendered.dropped,
+    },
+    "drafted description",
+  );
   return {
-    markdown: formatDescription(parsed, existingDescription, { incremental }),
+    markdown: rendered.markdown,
+    partial: rendered.partial,
     modelUsed: modelName,
     tokenCount,
     coverage: finalCoverage,

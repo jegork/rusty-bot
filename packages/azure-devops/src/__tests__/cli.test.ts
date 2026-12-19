@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PRMetadata } from "@rusty-bot/core";
 import { AzureDevOpsProvider } from "../provider.js";
 import type * as ProviderModule from "../provider.js";
-import { runPrReview } from "@rusty-bot/core";
+import { classifyDescription, isDiffIncomplete, runPrReview } from "@rusty-bot/core";
 import { buildPlatform, parseConfig } from "../cli.js";
 
 vi.mock("../provider.js", () => ({ AzureDevOpsProvider: vi.fn() }));
@@ -191,6 +191,15 @@ describe("buildPlatform", () => {
       await expect(incremental.isStillCurrent?.("7")).rejects.toThrow("api down");
     });
 
+    it("passes the description deadline's signal to the latest-iteration read", async () => {
+      const getLatestIterationId = vi.fn().mockResolvedValue("7");
+      useProvider({ getLatestIterationId });
+      const signal = new AbortController().signal;
+
+      await expect(platform().incremental.isStillCurrent?.("7", signal)).resolves.toBe(true);
+      expect(getLatestIterationId).toHaveBeenCalledWith(signal);
+    });
+
     it("checks for a target merge between the two iterations", async () => {
       const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
       useProvider({ targetMergedSinceIteration });
@@ -247,6 +256,26 @@ describe("iteration revision checks through the real adapter", () => {
     comments: [{ id: 1, content: `${BOT}\n<!-- rusty-bot:last-iteration:5 -->` }],
   };
   const EDIT = [{ changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
+  // one answer every model call accepts: the review's fields and the description writer's, each
+  // schema keeping its own and dropping the rest
+  const MODEL_ANSWER = {
+    summary: "Changes the a module.",
+    recommendation: "looks_good",
+    findings: [],
+    observations: [],
+    ticketCompliance: [],
+    missingTests: [],
+    filesReviewed: ["src/a.ts"],
+    beforeAfter: null,
+    impacts: [],
+    safety: null,
+    risks: [],
+    cleared: [],
+    verification: [],
+    diagram: null,
+    breakingChanges: [],
+    migrationNotes: null,
+  };
 
   interface Iteration {
     id: number;
@@ -271,7 +300,11 @@ describe("iteration revision checks through the real adapter", () => {
     failThreadReads: number;
     onChanges?: () => void;
     allowWrites: boolean;
+    // the change list says more entries follow, so the read is known to be incomplete
+    continuation?: boolean;
+    description?: string;
   };
+  let modelRequests: string[];
   let writes: { method: string; url: string; body: string }[];
 
   const ok = (body: unknown, text = JSON.stringify(body)) =>
@@ -295,6 +328,27 @@ describe("iteration revision checks through the real adapter", () => {
 
   function route(url: string, init?: RequestInit): Response {
     const method = init?.method ?? "GET";
+    // the description writer's model, answered offline with a fixed briefing
+    if (url.startsWith("https://openrouter.ai/")) {
+      modelRequests.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(
+        JSON.stringify({
+          id: "c",
+          object: "chat.completion",
+          created: 0,
+          model: "m",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: JSON.stringify(MODEL_ANSWER) },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     if (method !== "GET") {
       writes.push({ method, url, body: typeof init?.body === "string" ? init.body : "" });
       if (!world.allowWrites) throw new Error(`unexpected ${method} ${url}`);
@@ -304,7 +358,7 @@ describe("iteration revision checks through the real adapter", () => {
       return ok({
         pullRequestId: 42,
         title: "feat: change",
-        description: "body",
+        description: world.description ?? "body",
         sourceRefName: "refs/heads/feature",
         targetRefName: "refs/heads/main",
         lastMergeSourceCommit: { commitId: world.head },
@@ -322,7 +376,10 @@ describe("iteration revision checks through the real adapter", () => {
       return ok({ value: [...world.iterations] });
     }
     if (url.includes("/changes?")) {
-      const changes = ok({ changeEntries: world.changes });
+      const changes = ok({
+        changeEntries: world.changes,
+        ...(world.continuation && { nextSkip: 100, nextTop: 100 }),
+      });
       world.onChanges?.();
       return changes;
     }
@@ -369,6 +426,7 @@ describe("iteration revision checks through the real adapter", () => {
       allowWrites: false,
     };
     writes = [];
+    modelRequests = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string, init?: RequestInit) => route(url, init)),
@@ -388,6 +446,116 @@ describe("iteration revision checks through the real adapter", () => {
       .mocked(fetch)
       .mock.calls.map(([url]) => url as string)
       .filter((u) => u.includes("/items?"));
+
+  describe("the description writer's baseline read", () => {
+    it("reads the captured iteration with the caller's signal", async () => {
+      const signal = new AbortController().signal;
+      const read = await platform().incremental.readWriterBaseline?.("7", metadata("shaA"), signal);
+
+      expect(read?.revision).toBe("7");
+      expect(read?.patches.map((p) => p.path)).toEqual(["src/a.ts"]);
+      const inits = vi.mocked(fetch).mock.calls.map(([, init]) => init);
+      expect(inits.length).toBeGreaterThan(0);
+      for (const init of inits) expect(init?.signal).toBe(signal);
+    });
+
+    it("marks a file it could not read without changing what the review reads", async () => {
+      // only src/a.ts exists in this world, so the second edit's content cannot be read
+      world.changes = [
+        ...EDIT,
+        { changeType: "edit", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+      ];
+
+      const writer = await platform().incremental.readWriterBaseline?.(
+        "7",
+        metadata("shaA"),
+        new AbortController().signal,
+      );
+      const review = await platform().incremental.getFullDiff?.("7", metadata("shaA"));
+
+      expect(isDiffIncomplete(writer?.patches ?? [])).toBe(true);
+      expect(writer?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
+      expect(review?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
+    });
+
+    it("refuses an iteration that is no longer the captured head", async () => {
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+
+      await expect(
+        platform().incremental.readWriterBaseline?.(
+          "7",
+          metadata("shaA"),
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow(/captured head shaA/);
+      expect(itemReads()).toEqual([]);
+    });
+  });
+
+  describe("a description written by the production pipeline", () => {
+    const HEAD = "ab12".repeat(10);
+    // model routing and switches the host may carry; the fixture owns every one of them
+    const AMBIENT = /^(RUSTY_|AZURE_|OPENROUTER_|OPENAI_|ANTHROPIC_|OLLAMA_|GOOGLE_|REQUESTY_)/;
+
+    function ownTheModelEnv() {
+      for (const key of Object.keys(process.env)) {
+        if (AMBIENT.test(key)) vi.stubEnv(key, undefined);
+      }
+      vi.stubEnv("RUSTY_LLM_MODEL", "openrouter/test/model");
+      vi.stubEnv("OPENROUTER_API_KEY", "offline");
+      vi.stubEnv("RUSTY_GENERATE_DESCRIPTION", "true");
+      vi.stubEnv("RUSTY_MCP_CONFIG", "/nonexistent/mcp-servers.json");
+      // no opengrep binary can be found, so the pre-scan never reaches for remote rules
+      vi.stubEnv("PATH", "/nonexistent");
+    }
+
+    it("stamps a continued change list partial while the review keeps its iteration and file", async () => {
+      ownTheModelEnv();
+      world.head = HEAD;
+      world.iterations = [at(5, "sha5"), at(7, HEAD)];
+      world.marked = false;
+      world.description = "";
+      world.continuation = true;
+      world.allowWrites = true;
+
+      await expect(runPrReview(platform())).resolves.toBe(0);
+
+      const patch = writes.find((w) => w.method === "PATCH" && w.url.startsWith(`${PR_URL}?`));
+      const written = (JSON.parse(patch?.body ?? "{}") as { description?: string }).description;
+      expect(written?.split("\n")[0]).toMatch(/ rev=7 head=ab12\S* partial=1 /);
+      expect(written).toContain("the diff available to the writer did not show every change");
+      expect(classifyDescription(written ?? "")).toMatchObject({
+        kind: "unchanged-generated",
+        partial: true,
+        stamp: { revision: "7", headSha: HEAD },
+      });
+      // the readable edit had a real hunk, so nothing but the continuation made it partial
+      expect(itemReads().some((u) => u.includes("src%2Fa.ts"))).toBe(true);
+      // the required review saw the file and recorded the iteration it reviewed
+      const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
+      expect(summary?.body).toContain("rusty-bot:last-iteration:7");
+      // the review is told apart by its own contract, not by call order: it asks for the review
+      // output's fields and offers the review tools, while the writer asks for neither
+      const reviewDiffs = modelRequests.flatMap((raw) => {
+        const body = JSON.parse(raw) as {
+          messages: { role: string; content: unknown }[];
+          tools?: { function: { name: string } }[];
+        };
+        const system = body.messages.find((m) => m.role === "system")?.content;
+        const isReview =
+          typeof system === "string" &&
+          system.includes("filesReviewed") &&
+          system.includes("recommendation") &&
+          (body.tools ?? []).some((t) => t.function.name === "getFileContext");
+        if (!isReview) return [];
+        return body.messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content));
+      });
+      expect(reviewDiffs.length).toBeGreaterThan(0);
+      expect(
+        reviewDiffs.some((d) => d.includes("## src/a.ts") && d.includes(`+line from ${HEAD}`)),
+      ).toBe(true);
+    });
+  });
 
   describe("incremental delta at the captured head", () => {
     it("refuses a delta whose iteration is past the captured head, before reading any file", async () => {

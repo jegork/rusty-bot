@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import type * as Core from "@rusty-bot/core";
 import type { Finding } from "@rusty-bot/core";
 
@@ -14,6 +14,7 @@ vi.mock("@rusty-bot/core", async (importOriginal) => {
 });
 
 const { GitLabProvider } = await import("../provider.js");
+const { isDiffIncomplete } = await import("@rusty-bot/core");
 
 const API_BASE = "https://gitlab.example.com/api/v4";
 const PROJECT = "group/sub/project";
@@ -266,6 +267,57 @@ describe("GitLabProvider", () => {
       expect(patches).toEqual([]);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+    const changed = { old_path: "a.ts", new_path: "a.ts", diff: "@@ -1 +1 @@\n-a\n+b\n" };
+
+    it("marks a comparison gitlab cut short or withheld as incomplete", async () => {
+      const cases = [
+        { compare_timeout: true, diffs: [changed] },
+        { diffs: [changed, { old_path: "b.ts", new_path: "b.ts", deleted_file: true, diff: "" }] },
+        { diffs: [changed, { old_path: "c.ts", new_path: "c.ts", too_large: true, diff: "" }] },
+        { diffs: [changed, { old_path: "d.ts", new_path: "d.ts", collapsed: true, diff: "" }] },
+        { diffs: [changed, { old_path: "e.ts", new_path: "e.ts", diff: "" }] },
+      ];
+      for (const body of cases) {
+        fetchSpy.mockResolvedValueOnce(jsonResponse(body));
+        const patches = await provider.getDiffSinceSha("a", "b");
+        expect(
+          patches?.map((p) => p.path),
+          JSON.stringify(body),
+        ).toEqual(["a.ts"]);
+        expect(isDiffIncomplete(patches ?? []), JSON.stringify(body)).toBe(true);
+      }
+    });
+
+    it("marks a bare rename or mode change the comparison drops as incomplete", async () => {
+      const cases = [
+        { old_path: "old.ts", new_path: "new.ts", renamed_file: true, diff: "" },
+        { old_path: "x.sh", new_path: "x.sh", a_mode: "100644", b_mode: "100755", diff: "" },
+      ];
+      for (const entry of cases) {
+        fetchSpy.mockResolvedValueOnce(jsonResponse({ diffs: [changed, entry] }));
+        const patches = await provider.getDiffSinceSha("a", "b");
+        expect(
+          patches?.map((p) => p.path),
+          entry.new_path,
+        ).toEqual(["a.ts"]);
+        expect(isDiffIncomplete(patches ?? []), entry.new_path).toBe(true);
+      }
+    });
+
+    it("keeps a comparison whose every entry has a diff unmarked", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse({
+          compare_timeout: false,
+          diffs: [
+            changed,
+            { old_path: "old.ts", new_path: "new.ts", renamed_file: true, diff: changed.diff },
+          ],
+        }),
+      );
+      const patches = await provider.getDiffSinceSha("a", "b");
+      expect(patches?.map((p) => p.path)).toEqual(["a.ts", "new.ts"]);
+      expect(isDiffIncomplete(patches ?? [])).toBe(false);
+    });
   });
 
   describe("getMergeBase", () => {
@@ -418,6 +470,195 @@ describe("GitLabProvider", () => {
       fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
 
       await expect(provider.checkRevisionUnchanged(CAPTURED)).resolves.toMatch(/diff refs changed/);
+    });
+  });
+
+  describe("readDescriptionSnapshot", () => {
+    const MR = {
+      iid: 42,
+      title: "t",
+      description: "<!-- header -->\r\nBody",
+      source_branch: "feature",
+      target_branch: "main",
+      sha: "H1",
+      diff_refs: { base_sha: "B1", start_sha: "S1", head_sha: "H1" },
+    };
+    const finding: Finding = {
+      file: "src/a.ts",
+      line: 5,
+      endLine: null,
+      severity: "warning",
+      category: "bugs",
+      message: "be careful",
+      suggestedFix: null,
+    };
+
+    it("returns the raw body and head without moving the captured anchors", async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+      await provider.getPRMetadata();
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse({
+          ...MR,
+          sha: "H2",
+          diff_refs: { base_sha: "B2", start_sha: "S2", head_sha: "H2" },
+        }),
+      );
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "<!-- header -->\r\nBody",
+        headSha: "H2",
+      });
+      expect(fetchSpy).toHaveBeenLastCalledWith(MR_BASE, expect.any(Object));
+
+      // the drift check still compares against what getPRMetadata captured
+      fetchSpy.mockResolvedValueOnce(jsonResponse(MR));
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "H1", targetBranch: "main" }),
+      ).resolves.toBeNull();
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "discussion-1" }));
+      await provider.postInlineComments([finding]);
+      const body = JSON.parse((fetchSpy.mock.calls[3]?.[1] as { body: string }).body) as {
+        position: Record<string, unknown>;
+      };
+      expect(body.position).toMatchObject({ base_sha: "B1", start_sha: "S1", head_sha: "H1" });
+    });
+
+    it("reads a missing body as empty and a missing head as unknown", async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ ...MR, description: null, sha: null }));
+
+      await expect(provider.readDescriptionSnapshot()).resolves.toEqual({
+        description: "",
+        headSha: null,
+      });
+    });
+
+    it("writes the description exactly as given, so its checksum still verifies", async () => {
+      const description = "<!-- rusty-bot-description:v2 -->\nBody 😀";
+      fetchSpy.mockResolvedValueOnce(jsonResponse({}));
+
+      await provider.updatePRDescription(description);
+
+      const [url, init] = fetchSpy.mock.calls[0] as [string, { method: string; body: string }];
+      expect(url).toBe(MR_BASE);
+      expect(init.method).toBe("PUT");
+      expect((JSON.parse(init.body) as { description: string }).description).toBe(description);
+    });
+  });
+
+  describe("the description writer's whole-MR read", () => {
+    it("marks a whole-MR read with a withheld or deleted file as incomplete", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        jsonResponse([
+          { old_path: "a.ts", new_path: "a.ts", diff: "@@ -1 +1 @@\n-a\n+b\n" },
+          { old_path: "gone.ts", new_path: "gone.ts", deleted_file: true, diff: "" },
+        ]),
+      );
+      const patches = await provider.readFullDiff();
+      expect(patches.map((p) => p.path)).toEqual(["a.ts"]);
+      expect(isDiffIncomplete(patches)).toBe(true);
+    });
+
+    it("passes the caller's signal to the ancestry and drift rechecks", async () => {
+      const signal = new AbortController().signal;
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "m" }));
+      fetchSpy.mockResolvedValueOnce(jsonResponse(mr("HA", A)));
+      await expect(provider.getMergeBase("a", "b", signal)).resolves.toBe("m");
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "HA", targetBranch: "main" }, signal),
+      ).resolves.toBeTypeOf("string");
+      for (const [, init] of fetchSpy.mock.calls as [string, RequestInit][]) {
+        expect(init.signal).toBe(signal);
+      }
+    });
+
+    it("passes the caller's signal to the snapshot and diff requests", async () => {
+      const signal = new AbortController().signal;
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ ...mr("HA"), description: "x" }));
+      fetchSpy.mockResolvedValueOnce(jsonResponse([]));
+      await provider.readDescriptionSnapshot(signal);
+      await provider.readFullDiff(signal);
+      for (const [, init] of fetchSpy.mock.calls as [string, RequestInit][]) {
+        expect(init.signal).toBe(signal);
+      }
+    });
+
+    const A = { base_sha: "BA", start_sha: "SA", head_sha: "HA" };
+    const B = { base_sha: "BB", start_sha: "SB", head_sha: "HB" };
+    const mr = (sha: string, diffRefs?: unknown) => ({
+      iid: 42,
+      title: "t",
+      description: null,
+      source_branch: "feature",
+      target_branch: "main",
+      sha,
+      ...(diffRefs === undefined ? {} : { diff_refs: diffRefs }),
+    });
+    const finding: Finding = {
+      file: "src/a.ts",
+      line: 5,
+      endLine: null,
+      severity: "warning",
+      category: "bugs",
+      message: "be careful",
+      suggestedFix: null,
+    };
+    const postedPosition = () => {
+      const post = fetchSpy.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/discussions") && init?.method === "POST",
+      );
+      return (
+        JSON.parse((post?.[1] as { body: string }).body) as {
+          position: Record<string, unknown>;
+        }
+      ).position;
+    };
+
+    // metadata at A without refs, the writer's read while the MR is at B, then back at A
+    function route(diffs: () => Response | Promise<Response>) {
+      const reads = [mr("HA"), mr("HB", B), mr("HA", A)];
+      const typedFetch = fetchSpy as Mock<
+        (url: string, init?: RequestInit) => Response | Promise<Response>
+      >;
+      typedFetch.mockImplementation((url, init) => {
+        if (url.includes("/diffs?")) return diffs();
+        if (url === MR_BASE && (init?.method ?? "GET") === "GET") {
+          return jsonResponse(reads.length > 1 ? reads.shift() : reads[0]);
+        }
+        return jsonResponse({ id: "discussion-1" });
+      });
+    }
+
+    it("never fills the review's anchors, so inline comments anchor where the review read", async () => {
+      route(() => jsonResponse([]));
+      await provider.getPRMetadata();
+      await provider.readFullDiff();
+      // the drift check reports the move and leaves both caches alone
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "HA", targetBranch: "main" }),
+      ).resolves.not.toBeNull();
+
+      await provider.postInlineComments([finding]);
+      expect(postedPosition()).toMatchObject(A);
+    });
+
+    it("leaves the anchors alone when the read fails or settles late", async () => {
+      let release!: () => void;
+      const late = new Promise<Response>((resolve) => {
+        release = () => resolve(jsonResponse([]));
+      });
+      let calls = 0;
+      route(() => (++calls === 1 ? jsonResponse({ message: "boom" }, false, 500) : late));
+      await provider.getPRMetadata();
+      await expect(provider.readFullDiff()).rejects.toThrow();
+      const pending = provider.readFullDiff();
+      release();
+      await pending;
+      await expect(
+        provider.checkRevisionUnchanged({ headSha: "HA", targetBranch: "main" }),
+      ).resolves.not.toBeNull();
+
+      await provider.postInlineComments([finding]);
+      expect(postedPosition()).toMatchObject(A);
     });
   });
 

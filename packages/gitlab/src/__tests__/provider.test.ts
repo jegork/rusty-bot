@@ -284,8 +284,11 @@ describe("GitLabProvider", () => {
       await expect(provider.getMergeBase("main", "abc")).resolves.toBeNull();
     });
 
-    it("is null when the response has no commit id", async () => {
+    it("is null when the response has no commit id or an empty id", async () => {
       fetchSpy.mockResolvedValueOnce(jsonResponse({}));
+      await expect(provider.getMergeBase("main", "abc")).resolves.toBeNull();
+
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ id: "" }));
       await expect(provider.getMergeBase("main", "abc")).resolves.toBeNull();
     });
   });

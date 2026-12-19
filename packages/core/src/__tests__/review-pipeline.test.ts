@@ -4639,3 +4639,66 @@ describe("runPrReview description baseline and write guard", () => {
     });
   });
 });
+
+describe("evaluation pipeline samples", () => {
+  const SNAPSHOT = {
+    caseId: "sample",
+    headSha: HEAD,
+    metadata: { ...METADATA, description: "" },
+    patches: [PATCH],
+    filteredOut: 0,
+    tickets: [],
+  };
+
+  it("runs the real pipeline against a capture provider with the writer off and on", async () => {
+    const { runPipelineSample } = await import("../description/evaluation/replay.js");
+    mocks.generatePRDescription.mockResolvedValue({
+      markdown: "drafted body",
+      partial: false,
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+
+    const off = await runPipelineSample(SNAPSHOT, {
+      caseId: "sample",
+      repeat: 0,
+      writer: "off",
+      order: 0,
+    });
+    const on = await runPipelineSample(SNAPSHOT, {
+      caseId: "sample",
+      repeat: 0,
+      writer: "on",
+      order: 1,
+    });
+
+    expect(off).toMatchObject({ status: "ok", writer: "off", descriptionWritten: false });
+    expect(on).toMatchObject({ status: "ok", writer: "on", descriptionWritten: true });
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    for (const s of [off, on]) {
+      expect(s.summaryMs).not.toBeNull();
+      expect(s.totalMs).toBeGreaterThanOrEqual(s.summaryMs ?? 0);
+    }
+  });
+
+  it("records a run that throws or posts no summary as a failed sample", async () => {
+    const { runPipelineSample } = await import("../description/evaluation/replay.js");
+    mocks.runMultiCallReview.mockRejectedValueOnce(new Error("review down"));
+
+    const failed = await runPipelineSample(SNAPSHOT, {
+      caseId: "sample",
+      repeat: 1,
+      writer: "off",
+      order: 2,
+    });
+    const silent = await runPipelineSample(
+      SNAPSHOT,
+      { caseId: "sample", repeat: 1, writer: "on", order: 3 },
+      { runReview: () => Promise.resolve(0) },
+    );
+
+    expect(failed).toMatchObject({ status: "failed", summaryMs: null });
+    expect(failed.failure).toMatch(/review down/);
+    expect(silent).toMatchObject({ status: "failed", failure: "no summary was posted" });
+  });
+});

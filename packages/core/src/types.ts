@@ -330,7 +330,12 @@ export interface GitProvider {
    * captured right before the description is replaced. must not update state later writes
    * rely on, such as inline-comment anchors. without it no generated description is written
    */
-  readDescriptionSnapshot?(): Promise<DescriptionSnapshot>;
+  readDescriptionSnapshot?(signal?: AbortSignal): Promise<DescriptionSnapshot>;
+  /**
+   * the whole PR's diff for the description writer only. must not update state later writes rely
+   * on, such as inline-comment anchors or cached diff refs: those belong to the review's reads
+   */
+  readFullDiff?(signal?: AbortSignal): Promise<FilePatch[]>;
   /** the platform's limit on a description, in JS string length; unlimited when absent */
   readonly maxDescriptionLength?: number;
   updatePRTitle(title: string): Promise<void>;

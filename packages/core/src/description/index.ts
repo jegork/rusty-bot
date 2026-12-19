@@ -6,6 +6,8 @@ export {
   formatDescription,
   renderDescription,
   DescriptionTooLongError,
+  markDiffIncomplete,
+  isDiffIncomplete,
 } from "./generate.js";
 export type { GenerateDescriptionResult, RenderedDescription } from "./generate.js";
 export { renderBriefingBlocks, validateBriefing, fitBriefingBlocks } from "./briefing.js";

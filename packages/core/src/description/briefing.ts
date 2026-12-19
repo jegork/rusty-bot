@@ -21,6 +21,8 @@ export interface BriefingCoverage {
   ticketsOmitted: number;
   /** tickets shown only in part, their criteria cut short */
   ticketsClipped: number;
+  /** the platform said a diff read left changes out, such as deletions or a cut-off listing */
+  readIncomplete?: boolean;
 }
 
 export type BriefingSection =
@@ -390,6 +392,9 @@ function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
     parts.push(
       `${coverage.ticketsClipped} linked ${coverage.ticketsClipped === 1 ? "ticket was" : "tickets were"} cut short`,
     );
+  }
+  if (coverage.readIncomplete === true) {
+    parts.push("the platform did not return every change in full");
   }
   return parts.length > 0
     ? `_Written from a partial view: ${parts.join(" and ")}, so claims about them are unchecked._`

@@ -72,8 +72,25 @@ export interface DescriptionCoverage {
   ticketsClipped: number;
   /** null when the PR's own commits could not be read */
   commitSubjects: number | null;
+  /** the platform said its diff read left changes out */
+  readIncomplete: boolean;
   /** augment when a verified earlier briefing was sent as history; never an old body otherwise */
   priorBody: "none" | "augment";
+}
+
+// keyed by the array a provider returned, so each read keeps its own answer and nothing shared
+// between reads can carry one read's gap over to another
+const incompleteDiffs = new WeakSet<FilePatch[]>();
+
+/** a provider marks a diff it knows leaves changes out: deletions, a cut-off or timed-out listing */
+export function markDiffIncomplete(patches: FilePatch[]): FilePatch[] {
+  incompleteDiffs.add(patches);
+  return patches;
+}
+
+/** true only for the exact array a provider marked; a filtered copy does not inherit it */
+export function isDiffIncomplete(patches: FilePatch[]): boolean {
+  return incompleteDiffs.has(patches);
 }
 
 export type DescriptionStopReason =
@@ -125,7 +142,8 @@ export interface RenderedDescription {
 function coverageIsPartial(coverage: FormatDescriptionOptions["coverage"]): boolean {
   if (!coverage) return false;
   return (
-    coverage.clipped +
+    (coverage.readIncomplete === true ? 1 : 0) +
+      coverage.clipped +
       coverage.omitted +
       coverage.ticketsOmitted +
       coverage.ticketsClipped +
@@ -184,6 +202,8 @@ export interface GeneratePRDescriptionOptions {
   maxSteps?: number;
   /** changed files withheld from the writer, by ignore patterns or an ambiguous name; counted as omitted, never named */
   filteredOut?: number;
+  /** the platform said the diff read left changes out; the result is then marked partial */
+  incompleteInput?: boolean;
   /** how the platform shows a diagram; defaults to readable text */
   diagramFormat?: DiagramFormat;
 }
@@ -373,13 +393,17 @@ export async function generatePRDescription(
       ticketsOmitted: tickets.omitted,
       ticketsClipped: tickets.clipped,
       commitSubjects: commits ? commits.length : null,
+      readIncomplete: options.incompleteInput === true,
       priorBody: augment ? "augment" : "none",
     };
     const coverageLine =
       `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
       `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
       (filtered > 0 ? ` (${filtered} withheld and not listed)` : "") +
-      `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.`;
+      `. ${coverage.inventoryOmitted} paths beyond the inventory limit are not listed.` +
+      (coverage.readIncomplete
+        ? " The platform did not return every change, so some, such as deleted files, are missing."
+        : "");
     const userMessage = buildDescriptionUserMessage(evidence.diff, prMetadata, priorBriefing, {
       context: {
         coverageLine,

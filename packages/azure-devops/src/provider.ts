@@ -72,6 +72,15 @@ function assertIterationAtHead(
   }
 }
 
+/** a side the change has but the read did not get, so the patch shows less than changed */
+function contentMissing(
+  isAdd: boolean,
+  newContent: string | null,
+  oldContent: string | null,
+): boolean {
+  return newContent === null || (!isAdd && oldContent === null);
+}
+
 function hasContinuation(changes: { nextSkip?: number; nextTop?: number }): boolean {
   return (changes.nextSkip ?? 0) > 0 || (changes.nextTop ?? 0) > 0;
 }
@@ -393,6 +402,7 @@ export class AzureDevOpsProvider implements GitProvider {
           this.getFileContentByCommit(filePath, latestCommitId),
           isAdd ? Promise.resolve(null) : this.getFileContentByCommit(oldPath, sinceCommitId),
         ]);
+        if (contentMissing(isAdd, newContent, oldContent)) incomplete = true;
 
         if (newContent !== null) {
           this.fileLineCache.set(filePath, newContent.split(/\r?\n/));
@@ -519,6 +529,7 @@ export class AzureDevOpsProvider implements GitProvider {
           readNew(filePath),
           isAdd ? Promise.resolve(null) : readOld(oldPath),
         ]);
+        if (contentMissing(isAdd, newContent, oldContent)) incomplete = true;
 
         if (newContent !== null) {
           // split on both lf and crlf so windows line endings don't leak a trailing \r
@@ -532,6 +543,7 @@ export class AzureDevOpsProvider implements GitProvider {
         }
       } catch {
         // fall through to empty patch
+        incomplete = true;
       }
 
       patches.push({

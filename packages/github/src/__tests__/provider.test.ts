@@ -1,8 +1,17 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from "vitest";
 import { GitHubProvider } from "../provider.js";
+import { RustyOctokit } from "../octokit.js";
 import type { Octokit } from "octokit";
 import type { Finding, GitProvider, PriorReviewContext } from "@rusty-bot/core";
-import { encodePriorReviewContext, extractPriorReviewContext } from "@rusty-bot/core";
+import {
+  encodePriorReviewContext,
+  extractPriorReviewContext,
+  isDiffIncomplete,
+} from "@rusty-bot/core";
 
 function createMockOctokit() {
   return {
@@ -1459,5 +1468,133 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
     });
 
     expect((await provider.getDiff()).map((p) => p.path)).toEqual(["assets/ö new.png"]);
+  });
+});
+
+describe("GitHubProvider diff completeness on real git diffs", () => {
+  // a git hook exports GIT_DIR and GIT_INDEX_FILE; inherited, they would point these commands at
+  // the repository running the tests instead of the fixture
+  const ENV = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.invalid",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.invalid",
+  };
+  let repo: string;
+  let base: string;
+  const commits: Record<string, string> = {};
+
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, env: ENV, encoding: "utf8" }).trim();
+  // what github serves for a pull request or a compare in the diff media type
+  const diff = (from: string, to: string) =>
+    execFileSync(
+      "git",
+      ["-c", "core.quotePath=true", "diff", "--no-color", "--find-renames", from, to],
+      { cwd: repo, env: ENV, encoding: "utf8" },
+    );
+
+  function scenario(name: string, change: () => void) {
+    git("checkout", "-q", "-B", name, base);
+    writeFileSync(join(repo, "visible.ts"), "export const v = 2;\n");
+    change();
+    git("add", "-A");
+    git("commit", "-q", "-m", name);
+    commits[name] = git("rev-parse", "HEAD");
+  }
+
+  beforeAll(() => {
+    repo = mkdtempSync(join(tmpdir(), "rusty-gh-diff-"));
+    git("init", "-q");
+    writeFileSync(join(repo, "visible.ts"), "export const v = 1;\n");
+    writeFileSync(join(repo, "old.ts"), "export const old = 1;\n");
+    writeFileSync(join(repo, "moved.ts"), "export const moved = 1;\n");
+    writeFileSync(join(repo, "script.sh"), "echo hi\n");
+    writeFileSync(join(repo, "café.txt"), "one\n");
+    writeFileSync(join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]));
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    base = git("rev-parse", "HEAD");
+    scenario("edit-only", () => {
+      writeFileSync(join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 9, 9]));
+    });
+    scenario("add", () => writeFileSync(join(repo, "ownership.ts"), "export const o = 1;\n"));
+    scenario("delete", () => rmSync(join(repo, "old.ts")));
+    scenario("bare-rename", () => git("mv", "moved.ts", "renamed.ts"));
+    scenario("mode", () => chmodSync(join(repo, "script.sh"), 0o755));
+    scenario("quoted-name", () => writeFileSync(join(repo, "café.txt"), "two\n"));
+  });
+
+  afterAll(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  // the real client, with github's transport replaced by the diff the scenario produced
+  function providerServing(raw: string) {
+    const fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(raw, {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        }),
+      ),
+    );
+    const octokit = new RustyOctokit({ auth: "token", request: { fetch } });
+    return new GitHubProvider({ octokit, owner: "o", repo: "r", pullNumber: 1 });
+  }
+
+  async function reads(raw: string) {
+    return {
+      getDiff: await providerServing(raw).getDiff(),
+      readFullDiff: await providerServing(raw).readFullDiff(),
+      delta: (await providerServing(raw).getDiffSinceSha("a".repeat(40), "b".repeat(40))) ?? [],
+    };
+  }
+
+  it("leaves a diff whose every section was parsed unmarked", async () => {
+    for (const patches of Object.values(await reads(diff(base, commits["edit-only"])))) {
+      expect(patches.map((p) => p.path)).toEqual(["logo.png", "visible.ts"]);
+      expect(isDiffIncomplete(patches)).toBe(false);
+    }
+  });
+
+  it.each(["add", "delete", "bare-rename", "mode", "quoted-name"])(
+    "marks every read incomplete when a %s section is dropped, keeping the review's patches",
+    async (name) => {
+      const raw = diff(base, commits[name]);
+      for (const [read, patches] of Object.entries(await reads(raw))) {
+        expect(
+          patches.map((p) => p.path),
+          read,
+        ).toEqual(["visible.ts"]);
+        expect(isDiffIncomplete(patches), read).toBe(true);
+      }
+    },
+  );
+
+  it("marks the reverse of an added file, a deletion, too", async () => {
+    for (const [read, patches] of Object.entries(await reads(diff(commits.add, base)))) {
+      expect(
+        patches.map((p) => p.path),
+        read,
+      ).toEqual(["visible.ts"]);
+      expect(isDiffIncomplete(patches), read).toBe(true);
+    }
+  });
+
+  it("marks a read that drops a binary whose name is not valid utf-8", async () => {
+    const raw =
+      diff(base, commits["edit-only"]) +
+      'diff --git "a/\\377.png" "b/\\377.png"\nindex 1..2 100644\nBinary files "a/\\377.png" and "b/\\377.png" differ\n';
+    for (const [read, patches] of Object.entries(await reads(raw))) {
+      expect(
+        patches.map((p) => p.path),
+        read,
+      ).toEqual(["logo.png", "visible.ts"]);
+      expect(isDiffIncomplete(patches), read).toBe(true);
+    }
   });
 });

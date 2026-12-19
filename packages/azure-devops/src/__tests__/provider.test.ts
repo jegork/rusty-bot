@@ -2256,3 +2256,109 @@ describe("AzureDevOpsProvider addRequiredReviewers", () => {
     expect((err as Error).message).not.toContain("Contribute to pull requests");
   });
 });
+
+describe("AzureDevOpsProvider iteration reads with missing file content", () => {
+  const ITERATIONS = [
+    { id: 1, sourceRefCommit: { commitId: "c1" }, commonRefCommit: { commitId: "base1" } },
+    { id: 2, sourceRefCommit: { commitId: "c2" }, commonRefCommit: { commitId: "base2" } },
+  ];
+  // a file read that answers 503 or fails outright; any other read returns content
+  type Missing = 503 | "throw";
+
+  // one visible edit beside `entry`; file reads answer from `files` by path and version
+  function route(entry: unknown, files: Record<string, Missing>) {
+    const typedFetch = vi.fn<(url: string) => Promise<Response>>(async (url) => {
+      if (/\/iterations\/\d+\/changes/.test(url)) {
+        return mockFetchResponse({
+          changeEntries: [
+            { changeType: "edit", item: { path: "/src/ok.ts", gitObjectType: "blob" } },
+            entry,
+          ],
+        });
+      }
+      if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+      if (url.includes("/items?")) {
+        const path = decodeURIComponent(/path=([^&]+)/.exec(url)?.[1] ?? "").replace(/^\//, "");
+        const version = /versionDescriptor\.version=([^&]+)/.exec(url)?.[1] ?? "";
+        const missing = files[`${path}@${version}`] as Missing | undefined;
+        if (missing === "throw") throw new TypeError("fetch failed");
+        if (missing === 503) return mockFileContentResponse("", false);
+        return mockFileContentResponse(`${path} at ${version}\n`);
+      }
+      return mockFetchResponse({
+        pullRequestId: 42,
+        title: "t",
+        sourceRefName: "refs/heads/feature",
+        targetRefName: "refs/heads/main",
+      });
+    });
+    vi.stubGlobal("fetch", typedFetch);
+  }
+
+  const edit = { changeType: "edit", item: { path: "/src/b.ts", gitObjectType: "blob" } };
+  const add = { changeType: "add", item: { path: "/src/b.ts", gitObjectType: "blob" } };
+  // the full read's sides are the source commit and the merge base, the delta's the two commits
+  const READS = [
+    {
+      name: "full",
+      newSide: "c2",
+      oldSide: "base2",
+      read: (p: AzureDevOpsProvider) =>
+        p.getDiffAtIteration({ iterationId: "2", headSha: "c2", recordAnchors: false }),
+    },
+    {
+      name: "incremental",
+      newSide: "c2",
+      oldSide: "c1",
+      read: async (p: AzureDevOpsProvider) => (await p.getDiffSinceIteration("1", "2", "c2")) ?? [],
+    },
+  ];
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  for (const { name, newSide, oldSide, read } of READS) {
+    describe(`the ${name} read`, () => {
+      it.each([
+        [
+          "an edit whose new side answers 503",
+          edit,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: 503 }),
+        ],
+        [
+          "an edit whose old side answers 503",
+          edit,
+          (_n: string, o: string): Record<string, Missing> => ({ [`src/b.ts@${o}`]: 503 }),
+        ],
+        [
+          "an edit whose new side read fails",
+          edit,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: "throw" }),
+        ],
+        [
+          "an addition whose new side answers 503",
+          add,
+          (n: string): Record<string, Missing> => ({ [`src/b.ts@${n}`]: 503 }),
+        ],
+      ])("marks %s incomplete and keeps the review's entries", async (_case, entry, files) => {
+        route(entry, files(newSide, oldSide));
+
+        const patches = await read(createProvider());
+
+        expect(patches.map((p) => p.path)).toEqual(["src/ok.ts", "src/b.ts"]);
+        expect(isDiffIncomplete(patches)).toBe(true);
+      });
+
+      it("leaves an addition, which has no old side to read, unmarked", async () => {
+        route(add, {});
+
+        const patches = await read(createProvider());
+
+        expect(patches.map((p) => p.path)).toEqual(["src/ok.ts", "src/b.ts"]);
+        expect(patches[1]?.additions).toBe(1);
+        expect(isDiffIncomplete(patches)).toBe(false);
+      });
+    });
+  }
+});

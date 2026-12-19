@@ -288,18 +288,34 @@ describe("GitLabProvider", () => {
       }
     });
 
-    it("keeps a complete comparison, renames and mode changes unmarked", async () => {
+    it("marks a bare rename or mode change the comparison drops as incomplete", async () => {
+      const cases = [
+        { old_path: "old.ts", new_path: "new.ts", renamed_file: true, diff: "" },
+        { old_path: "x.sh", new_path: "x.sh", a_mode: "100644", b_mode: "100755", diff: "" },
+      ];
+      for (const entry of cases) {
+        fetchSpy.mockResolvedValueOnce(jsonResponse({ diffs: [changed, entry] }));
+        const patches = await provider.getDiffSinceSha("a", "b");
+        expect(
+          patches?.map((p) => p.path),
+          entry.new_path,
+        ).toEqual(["a.ts"]);
+        expect(isDiffIncomplete(patches ?? []), entry.new_path).toBe(true);
+      }
+    });
+
+    it("keeps a comparison whose every entry has a diff unmarked", async () => {
       fetchSpy.mockResolvedValueOnce(
         jsonResponse({
           compare_timeout: false,
           diffs: [
             changed,
-            { old_path: "old.ts", new_path: "new.ts", renamed_file: true, diff: "" },
-            { old_path: "x.sh", new_path: "x.sh", a_mode: "100644", b_mode: "100755", diff: "" },
+            { old_path: "old.ts", new_path: "new.ts", renamed_file: true, diff: changed.diff },
           ],
         }),
       );
       const patches = await provider.getDiffSinceSha("a", "b");
+      expect(patches?.map((p) => p.path)).toEqual(["a.ts", "new.ts"]);
       expect(isDiffIncomplete(patches ?? [])).toBe(false);
     });
   });

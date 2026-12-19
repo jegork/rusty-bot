@@ -64,15 +64,16 @@ function snapshotDiffRefs(
 }
 
 /**
- * an entry whose change the diff does not show: a deleted file (left out by the readers), or
- * content gitlab withheld as too large, collapsed or empty without a rename or mode change
+ * an entry whose change the readers do not show: a deleted file, content gitlab withheld as too
+ * large or collapsed, or an entry with no diff at all, such as a bare rename or mode change
  */
 function isWithheld(entry: z.infer<typeof GitLabDiffEntrySchema>): boolean {
-  if (entry.deleted_file === true || entry.too_large === true || entry.collapsed === true) {
-    return true;
-  }
-  const sameMode = (entry.a_mode ?? null) === (entry.b_mode ?? null);
-  return entry.diff === "" && entry.renamed_file !== true && sameMode;
+  return (
+    entry.deleted_file === true ||
+    entry.too_large === true ||
+    entry.collapsed === true ||
+    entry.diff === ""
+  );
 }
 
 function descriptionOf(data: { description?: string | null }): string {

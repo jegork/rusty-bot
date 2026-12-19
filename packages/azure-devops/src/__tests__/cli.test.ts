@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PRMetadata } from "@rusty-bot/core";
 import { AzureDevOpsProvider } from "../provider.js";
 import type * as ProviderModule from "../provider.js";
-import { runPrReview } from "@rusty-bot/core";
+import { isDiffIncomplete, runPrReview } from "@rusty-bot/core";
 import { buildPlatform, parseConfig } from "../cli.js";
 
 vi.mock("../provider.js", () => ({ AzureDevOpsProvider: vi.fn() }));
@@ -408,6 +408,25 @@ describe("iteration revision checks through the real adapter", () => {
       const inits = vi.mocked(fetch).mock.calls.map(([, init]) => init);
       expect(inits.length).toBeGreaterThan(0);
       for (const init of inits) expect(init?.signal).toBe(signal);
+    });
+
+    it("marks a file it could not read without changing what the review reads", async () => {
+      // only src/a.ts exists in this world, so the second edit's content cannot be read
+      world.changes = [
+        ...EDIT,
+        { changeType: "edit", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+      ];
+
+      const writer = await platform().incremental.readWriterBaseline?.(
+        "7",
+        metadata("shaA"),
+        new AbortController().signal,
+      );
+      const review = await platform().incremental.getFullDiff?.("7", metadata("shaA"));
+
+      expect(isDiffIncomplete(writer?.patches ?? [])).toBe(true);
+      expect(writer?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
+      expect(review?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
     });
 
     it("refuses an iteration that is no longer the captured head", async () => {

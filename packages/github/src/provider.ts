@@ -16,6 +16,7 @@ import {
   extractPriorReviewContext,
   formatInlineComment,
   logger,
+  markDiffIncomplete,
   SearchUnavailableError,
 } from "@rusty-bot/core";
 
@@ -232,6 +233,9 @@ function binaryPatchPath(lines: string[]): string | null {
 function parseDiff(rawDiff: string): FilePatch[] {
   const patches: FilePatch[] = [];
   const fileSections = rawDiff.split(/^diff --git /m).filter(Boolean);
+  // the review reads only the sections below; any other file section (an added or deleted text
+  // file, a bare rename or mode change, a quoted name) is a change the description writer misses
+  let dropped = false;
 
   for (const section of fileSections) {
     const lines = section.split("\n");
@@ -242,7 +246,10 @@ function parseDiff(rawDiff: string): FilePatch[] {
     if (binaryMatch) {
       const path = binaryPatchPath(lines);
       // a name that cannot be read exactly is left out rather than listed under a guess
-      if (path === null) continue;
+      if (path === null) {
+        dropped = true;
+        continue;
+      }
       patches.push({
         path,
         hunks: [],
@@ -253,7 +260,10 @@ function parseDiff(rawDiff: string): FilePatch[] {
       continue;
     }
 
-    if (!pathMatch) continue;
+    if (!pathMatch) {
+      dropped = true;
+      continue;
+    }
 
     const path = pathMatch[2];
     const hunks: Hunk[] = [];
@@ -288,7 +298,7 @@ function parseDiff(rawDiff: string): FilePatch[] {
     patches.push({ path, hunks, additions, deletions, isBinary: false });
   }
 
-  return patches;
+  return dropped ? markDiffIncomplete(patches) : patches;
 }
 
 /** subset of github's IssueComment shape we actually read — we only care about

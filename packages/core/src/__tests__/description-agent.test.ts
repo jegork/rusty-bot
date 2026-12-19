@@ -1503,6 +1503,143 @@ describe("writer lookups over a real checkout keep exact path identity", () => {
     expect(isHidden("docs/notes ")).toBe(false);
     expect(isHidden("docs/a:b.md")).toBe(false);
   });
+
+  it("withholds names that cannot be shown unambiguously and keeps exact legal ones", () => {
+    const isHidden = descriptionPathGuard(["vendor/**"]);
+
+    for (const ambiguous of [
+      "vendor/a\nb.png",
+      "docs/a\nb.png",
+      "docs/a\rb.png",
+      "docs/a\u2028b.png",
+      "docs/a\u2029b.png",
+      "docs/a\u0085b.png",
+      "docs/real\uFFFD.ts",
+    ]) {
+      expect(isHidden(ambiguous)).toBe(true);
+    }
+    expect(isHidden("vendor\\x.ts")).toBe(true);
+    expect(isHidden("-dash.ts")).toBe(false);
+    expect(isHidden("back\\slash.ts")).toBe(false);
+  });
+
+  it("never gives the writer path-scoped history, which cannot see a rename's ignored side", async () => {
+    const { checkout, gitHistory } = await realRepo();
+    const factories = createDescriptionToolFactories(
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { requiredReviewDone: () => true, ignorePatterns: IGNORE },
+    );
+    // the review's own scoped lookup lists the renamed file as added, its ignored source unseen
+    const scoped = await gitHistory.log({ path: "public.txt" });
+    expect(JSON.stringify(scoped)).toContain("RENAME_SUBJECT");
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([
+            { name: "gitHistory", input: { path: "public.txt" } },
+            { name: "gitHistory", input: { path: "public.txt", query: "PRIVATE_BODY" } },
+          ])
+        : textResult(),
+    );
+
+    await generatePRDescription([patch("src/app.ts")], META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+
+    expect(calls).toHaveLength(2);
+    const offered = calls[0].tools?.find((t) => t.name === "gitHistory") as
+      { inputSchema: { properties: Record<string, unknown> } } | undefined;
+    expect(Object.keys(offered!.inputSchema.properties)).toEqual(["query"]);
+    const next = promptText(calls[1]);
+    expect(next).not.toContain("RENAME_SUBJECT");
+    expect(next).not.toContain("private name");
+  });
+});
+
+describe("writer lookups fail closed on names git cannot show unambiguously", () => {
+  const INVALID = Buffer.concat([Buffer.from("bad"), Buffer.from([0xff]), Buffer.from(".ts")]);
+
+  async function plumbedRepo() {
+    const path = await mkdtemp(join(tmpdir(), "rusty-desc-ambiguous-"));
+    tempDirs.push(path);
+    const env = gitEnv({
+      GIT_AUTHOR_NAME: "T",
+      GIT_AUTHOR_EMAIL: "t@example.com",
+      GIT_COMMITTER_NAME: "T",
+      GIT_COMMITTER_EMAIL: "t@example.com",
+    });
+    const run = (args: string[], input?: Buffer | string) =>
+      execFileSync("git", args, { cwd: path, env, input }).toString().trim();
+    run(["init", "--initial-branch=main", "--quiet"]);
+    const entries: [Buffer, string][] = [
+      [INVALID, "INVALID_BODY tok_ambig\n"],
+      [Buffer.from("real\uFFFD.ts"), "REAL_FFFD_BODY tok_ambig\n"],
+      [Buffer.from("line\nbreak.ts"), "NEWLINE_BODY tok_ambig\n"],
+      [Buffer.from("cr\rname.ts"), "CR_BODY tok_ambig\n"],
+      [Buffer.from("-dash.ts"), "DASH_BODY\n"],
+      [Buffer.from("back\\slash.ts"), "BACKSLASH_BODY\n"],
+      [Buffer.from("src.ts"), "SRC_BODY tok_ambig\n"],
+    ];
+    const records = entries.map(([name, body]) => {
+      const oid = run(["hash-object", "-w", "--stdin"], body);
+      return Buffer.concat([Buffer.from(`100644 blob ${oid}\t`), name, Buffer.from([0])]);
+    });
+    const tree = run(["mktree", "-z"], Buffer.concat(records));
+    const commit = run(["commit-tree", tree, "-m", "PLUMBED_SUBJECT"]);
+    run(["update-ref", "refs/heads/main", commit]);
+    return {
+      checkout: new RepoCheckout({ repoPath: path, tree: commit, approximate: false }),
+      gitHistory: (await GitHistory.resolve(path, "main"))!,
+    };
+  }
+
+  it("sends no ambiguous name or content to the next request, and keeps exact legal names", async () => {
+    const { checkout, gitHistory } = await plumbedRepo();
+    const factories = createDescriptionToolFactories(
+      { toolCache: new ToolCache(checkoutCodeSource(checkout)), gitHistory, peekGraph: () => null },
+      { requiredReviewDone: () => true, ignorePatterns: [] },
+    );
+    const reads = [
+      "real\uFFFD.ts",
+      "bad\uFFFD.ts",
+      "line\nbreak.ts",
+      "-dash.ts",
+      "back\\slash.ts",
+      "../src.ts",
+    ];
+    const { calls } = scriptedModel(async (_options, index) =>
+      index === 0
+        ? toolCallsResult([
+            { name: "searchCode", input: { query: "tok_ambig" } },
+            { name: "gitHistory", input: { query: "tok_ambig" } },
+            ...reads.map((path) => ({ name: "getFileContext", input: { path } })),
+          ])
+        : textResult(),
+    );
+
+    await generatePRDescription([patch("src.ts")], META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+
+    expect(calls).toHaveLength(2);
+    // what the lookups returned; the model's own call arguments are echoed back as it sent them
+    const next = JSON.stringify(calls[1].prompt.filter((m) => m.role === "tool"));
+    for (const leak of [
+      "\uFFFD",
+      "INVALID_BODY",
+      "REAL_FFFD_BODY",
+      "NEWLINE_BODY",
+      "CR_BODY",
+      "line\\\\nbreak",
+      "cr\\\\rname",
+    ]) {
+      expect(next).not.toContain(leak);
+    }
+    for (const kept of ["DASH_BODY", "BACKSLASH_BODY", "SRC_BODY", "A src.ts", "PLUMBED_SUBJECT"]) {
+      expect(next).toContain(kept);
+    }
+  });
 });
 
 describe("binary and ignored files in the writer's evidence", () => {

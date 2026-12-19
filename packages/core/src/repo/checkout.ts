@@ -130,10 +130,11 @@ export class RepoCheckout {
   /**
    * a regular file's content at exactly `path`, or null. never a directory listing, a link's
    * target name or a nearby name: the one tree entry with this exact name must be a plain blob.
-   * pathspecs are literal, so globs and `:(magic)` prefixes are just characters in a name
+   * pathspecs are literal and follow `--`, so globs, `:(magic)` prefixes and a leading dash are
+   * just characters in a name
    */
   async readBlob(path: string): Promise<string | null> {
-    if (!path || path.startsWith("-") || path.includes("\0")) return null;
+    if (!path || path.includes("\0")) return null;
     try {
       const listing = await runGit(this.repoPath, [
         "--literal-pathspecs",

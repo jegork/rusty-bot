@@ -421,6 +421,88 @@ describe("GitLabProvider", () => {
     });
   });
 
+  describe("metadata, diff and revision check lifecycle", () => {
+    const COMPLETE = { base_sha: "B1", start_sha: "S1", head_sha: "H1" };
+    const PARTIAL = { base_sha: "B1", start_sha: null, head_sha: "H1" };
+    const mr = (diffRefs: unknown) => ({
+      iid: 42,
+      title: "t",
+      description: null,
+      source_branch: "feature",
+      target_branch: "main",
+      sha: "H1",
+      ...(diffRefs === undefined ? {} : { diff_refs: diffRefs }),
+    });
+    const CAPTURED = { headSha: "H1", targetBranch: "main" };
+
+    // every MR read takes the next payload, the last one repeating; /diffs is always empty
+    function route(mrReads: unknown[]) {
+      const queue = [...mrReads];
+      fetchSpy.mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/diffs?")) return jsonResponse([]);
+        if (url === MR_BASE && (init?.method ?? "GET") === "GET") {
+          return jsonResponse(queue.length > 1 ? queue.shift() : queue[0]);
+        }
+        return jsonResponse({ id: "discussion-1" });
+      });
+    }
+
+    async function lifecycle(mrReads: unknown[]) {
+      route(mrReads);
+      await provider.getPRMetadata();
+      await provider.getDiff();
+      return provider.checkRevisionUnchanged(CAPTURED);
+    }
+
+    it.each([
+      ["absent", undefined],
+      ["partial", PARTIAL],
+    ])(
+      "detects drift when metadata had %s refs and the diff read then found complete ones",
+      async (_label, atMetadata) => {
+        await expect(lifecycle([mr(atMetadata), mr(COMPLETE), mr(COMPLETE)])).resolves.toEqual(
+          expect.stringMatching(/diff refs changed/),
+        );
+      },
+    );
+
+    it.each([
+      ["absent", undefined],
+      ["partial", PARTIAL],
+    ])("reports no drift when %s refs stay the same through the check", async (_label, refs) => {
+      await expect(lifecycle([mr(refs), mr(refs), mr(refs)])).resolves.toBeNull();
+    });
+
+    it("detects partial refs that changed shape under the same head", async () => {
+      await expect(
+        lifecycle([mr(PARTIAL), mr(PARTIAL), mr({ ...PARTIAL, start_sha: "S1", head_sha: null })]),
+      ).resolves.toEqual(expect.stringMatching(/diff refs changed/));
+    });
+
+    it("keeps the metadata anchors for posting when complete refs stay stable", async () => {
+      await expect(lifecycle([mr(COMPLETE), mr(COMPLETE)])).resolves.toBeNull();
+
+      await provider.postInlineComments([
+        {
+          file: "src/a.ts",
+          line: 5,
+          endLine: null,
+          severity: "warning",
+          category: "bugs",
+          message: "be careful",
+          suggestedFix: null,
+        },
+      ]);
+      const post = fetchSpy.mock.calls.find(
+        ([url, init]) => String(url).endsWith("/discussions") && init?.method === "POST",
+      );
+      const body = JSON.parse((post?.[1] as { body: string }).body) as {
+        position: Record<string, unknown>;
+      };
+      expect(body.position).toMatchObject(COMPLETE);
+    });
+  });
+
   describe("postInlineComments", () => {
     it("posts a discussion with diff position when refs are cached", async () => {
       // first call: getPRMetadata to populate diff_refs

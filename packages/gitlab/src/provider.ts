@@ -40,6 +40,31 @@ function buildLastShaMarker(sha: string): string {
   return `<!-- rusty-bot:last-sha:${sha} -->`;
 }
 
+interface DiffRefsSnapshot {
+  base_sha: string | null;
+  start_sha: string | null;
+  head_sha: string | null;
+}
+
+const NO_DIFF_REFS: DiffRefsSnapshot = { base_sha: null, start_sha: null, head_sha: null };
+
+function snapshotDiffRefs(
+  refs:
+    | { base_sha?: string | null; start_sha?: string | null; head_sha?: string | null }
+    | null
+    | undefined,
+): DiffRefsSnapshot {
+  return {
+    base_sha: refs?.base_sha ?? null,
+    start_sha: refs?.start_sha ?? null,
+    head_sha: refs?.head_sha ?? null,
+  };
+}
+
+function sameDiffRefs(a: DiffRefsSnapshot, b: DiffRefsSnapshot): boolean {
+  return a.base_sha === b.base_sha && a.start_sha === b.start_sha && a.head_sha === b.head_sha;
+}
+
 export interface GitLabProviderConfig {
   /** API root, e.g. https://gitlab.com/api/v4 */
   apiBaseUrl: string;
@@ -120,6 +145,9 @@ export class GitLabProvider implements GitProvider {
   private readonly tokenHeader: string;
   /** populated by getDiff/getPRMetadata for use by postInlineComments */
   private cachedDiffRefs: { base_sha: string; start_sha: string; head_sha: string } | null = null;
+  // the refs as getPRMetadata saw them, absent and partial included; the revision check
+  // compares against this, since a later getDiff may fill cachedDiffRefs from a newer read
+  private metadataDiffRefs: DiffRefsSnapshot = NO_DIFF_REFS;
   // CI_JOB_TOKEN may read raw files but not call repository/tree, so a job
   // token provider leaves listDirectory out instead of failing every listing
   readonly listDirectory?: (path: string, ref: string) => Promise<DirectoryEntry[] | null>;
@@ -184,6 +212,7 @@ export class GitLabProvider implements GitProvider {
 
   async getPRMetadata(): Promise<PRMetadata> {
     const data = await this.request(this.mrBase, GitLabMergeRequestSchema);
+    this.metadataDiffRefs = snapshotDiffRefs(data.diff_refs);
     if (data.diff_refs?.base_sha && data.diff_refs.start_sha && data.diff_refs.head_sha) {
       this.cachedDiffRefs = {
         base_sha: data.diff_refs.base_sha,
@@ -205,7 +234,8 @@ export class GitLabProvider implements GitProvider {
 
   /**
    * rereads the MR without touching cachedDiffRefs, so inline anchors stay on the diff this
-   * run captured. a moved head, a retarget or new base/start/head refs all count as drift.
+   * run captured. a moved head, a retarget or base/start/head refs that differ from what
+   * getPRMetadata saw (absent or partial ones included) or from the posting anchors are drift.
    */
   async checkRevisionUnchanged(captured: {
     headSha: string;
@@ -219,14 +249,10 @@ export class GitLabProvider implements GitProvider {
     if (data.target_branch !== captured.targetBranch) {
       return `the MR target changed from ${captured.targetBranch} to ${data.target_branch}`;
     }
-    const fresh = data.diff_refs;
-    const kept = this.cachedDiffRefs;
-    const freshComplete = Boolean(fresh?.base_sha && fresh.start_sha && fresh.head_sha);
-    const same = kept
-      ? fresh?.base_sha === kept.base_sha &&
-        fresh.start_sha === kept.start_sha &&
-        fresh.head_sha === kept.head_sha
-      : !freshComplete;
+    const fresh = snapshotDiffRefs(data.diff_refs);
+    const same =
+      sameDiffRefs(fresh, this.metadataDiffRefs) &&
+      (!this.cachedDiffRefs || sameDiffRefs(fresh, this.cachedDiffRefs));
     return same ? null : "the MR diff refs changed (base, start or head) since the diff was read";
   }
 

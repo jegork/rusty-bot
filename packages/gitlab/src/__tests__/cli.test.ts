@@ -41,6 +41,22 @@ describe("buildPlatform", () => {
     expect(platform).toMatchObject({ label: "MR", ticketSource: "gitlab", maxTokens: 120_000 });
     await expect(platform.getLinkedTicketIds()).resolves.toEqual(["3"]);
   });
+
+  it("checks merge bases against the target branch for incremental MRs", async () => {
+    const getMergeBase = vi
+      .fn()
+      .mockResolvedValueOnce("base")
+      .mockResolvedValueOnce("base")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("base");
+    const config = makeConfig();
+    config.provider = { getLinkedIssueIids: vi.fn(), getMergeBase } as never;
+    const { incremental } = buildPlatform(config);
+    const meta = { targetBranch: "main" } as never;
+
+    await expect(incremental.targetMergedSince?.("old", "new", meta)).resolves.toBe(false);
+    await expect(incremental.targetMergedSince?.("old", "new", meta)).resolves.toBeNull();
+  });
 });
 
 describe("remapBareRefsToGitLab", () => {

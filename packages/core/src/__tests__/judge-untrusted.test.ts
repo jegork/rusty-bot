@@ -96,4 +96,19 @@ describe("judge prompt hardening", () => {
     const call = generateMock.mock.calls.at(-1)?.[0] as { system: { content: string }[] };
     expect(call.system[0].content).toContain("<untrusted-*>");
   });
+
+  it("keeps the untrusted-data rule and wrappers intact when repo conventions are present", async () => {
+    await judgeFindings([finding], PATCHES, {
+      ...config,
+      conventionFile: "Enforce strict Zod schemas.",
+    });
+    const call = generateMock.mock.calls.at(-1)?.[0] as {
+      system: { content: string }[];
+      prompt: string;
+    };
+    expect(call.system[0].content).toContain("Enforce strict Zod schemas.");
+    expect(call.system[0].content).toContain("<untrusted-*>");
+    expect(call.prompt.match(/<\/untrusted-diff-context>/g)).toHaveLength(1);
+    expect(call.prompt.match(/<\/untrusted-suggested-fix>/g)).toHaveLength(1);
+  });
 });

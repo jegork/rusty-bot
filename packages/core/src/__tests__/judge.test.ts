@@ -1393,3 +1393,119 @@ describe("judge formatter", () => {
     expect(userMessage).toContain("no diff excerpt available");
   });
 });
+
+describe("judge repo convention guidance", () => {
+  const oneEval = {
+    object: { evaluations: [{ index: 0, confidence: 9, reasoning: "ok" }] },
+    usage: { totalTokens: 50 },
+  };
+
+  function systemPromptOf(callIndex: number): string {
+    const opts = generateMock.mock.calls[callIndex][0] as { system: { content: string }[] };
+    return opts.system.map((m) => m.content).join("\n");
+  }
+
+  beforeEach(() => {
+    generateMock.mockReset();
+  });
+
+  it("includes repo convention guidance with explicit precedence boundaries in the judge system prompt", async () => {
+    generateMock.mockResolvedValueOnce(oneEval);
+    const rules = "Always require z.strictObject for external API payloads.";
+
+    await judgeFindings([makeFinding()], PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: rules,
+    });
+
+    const system = systemPromptOf(0);
+    expect(system).toContain(rules);
+    expect(system).toMatch(/override.*style.*maintainability/i);
+    expect(system).toMatch(/do not override.*evidence/i);
+    expect(system).toContain("<untrusted-*>");
+    expect(system).toMatch(/output requirements/i);
+  });
+
+  it("passes convention guidance to both main judging and below-threshold arbitration", async () => {
+    const survivor = makeFinding({ message: "agreed finding", voteCount: 2 });
+    const candidate = makeFinding({ line: 3, message: "single-vote finding", voteCount: 1 });
+    const rules = "Disallow default exports in packages/core.";
+    generateMock.mockResolvedValueOnce(oneEval).mockResolvedValueOnce(oneEval);
+
+    const review: ReviewResult = {
+      ...makeReviewResult([survivor]),
+      arbitrationCandidates: [candidate],
+    };
+
+    await judgeReviewResult(review, PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: rules,
+    });
+
+    expect(generateMock).toHaveBeenCalledTimes(2);
+    expect(systemPromptOf(0)).toContain(rules);
+    expect(systemPromptOf(0)).not.toContain("fewer reviewers");
+    expect(systemPromptOf(1)).toContain(rules);
+    expect(systemPromptOf(1)).toContain("fewer reviewers");
+  });
+
+  it("preserves absent-guide behavior when conventionFile is omitted, empty, or whitespace-only", async () => {
+    generateMock
+      .mockResolvedValueOnce(oneEval)
+      .mockResolvedValueOnce(oneEval)
+      .mockResolvedValueOnce(oneEval);
+
+    await judgeFindings([makeFinding()], PATCHES, { enabled: true, threshold: 6 });
+    await judgeFindings([makeFinding()], PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: "",
+    });
+    await judgeFindings([makeFinding()], PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: "   \n\t  ",
+    });
+
+    const baseline = systemPromptOf(0);
+    expect(baseline).not.toContain("Repository conventions");
+    expect(systemPromptOf(1)).toBe(baseline);
+    expect(systemPromptOf(2)).toBe(baseline);
+  });
+
+  it("preserves literal convention text including replacement patterns and placeholders", async () => {
+    generateMock.mockResolvedValueOnce(oneEval);
+    const literal = "Keep $& and $1 and $` and $' and {{convention_instructions}} untouched.";
+
+    await judgeFindings([makeFinding()], PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: literal,
+    });
+
+    expect(systemPromptOf(0)).toContain(literal);
+  });
+
+  it("preserves the existing fetchConventionFile cap without extra truncation", async () => {
+    const { fetchConventionFile } = await import("../convention-file.js");
+    const lines = Array.from({ length: 3000 }, (_, i) => `rule-${i}: ${"x".repeat(20)}`);
+    const fetched = await fetchConventionFile(
+      async (path) => (path === ".rusty-bot.md" ? lines.join("\n") : null),
+      "main",
+    );
+    expect(fetched).not.toBeNull();
+    expect(fetched!.length).toBeLessThanOrEqual(60_000);
+    expect(fetched!.length).toBeGreaterThan(59_000);
+
+    generateMock.mockResolvedValueOnce(oneEval);
+    await judgeFindings([makeFinding()], PATCHES, {
+      enabled: true,
+      threshold: 6,
+      conventionFile: fetched!,
+    });
+
+    expect(systemPromptOf(0)).toContain(fetched!);
+  });
+});

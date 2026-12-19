@@ -10,6 +10,7 @@ import type {
 } from "../types.js";
 import type { OpenGrepFinding } from "../opengrep/types.js";
 import type * as ReviewModule from "../agent/review.js";
+import type * as GenerateModule from "../agent/generate.js";
 
 function makeMockReview(diff: string): ReviewResult {
   return {
@@ -42,6 +43,12 @@ vi.mock("../agent/review.js", async (importOriginal) => ({
 
 const prepareCodeGraphMock = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null));
 vi.mock("../repo/codegraph.js", () => ({ prepareCodeGraph: prepareCodeGraphMock }));
+
+const generateStructuredMock = vi.hoisted(() => vi.fn());
+vi.mock("../agent/generate.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof GenerateModule>()),
+  generateStructured: generateStructuredMock,
+}));
 
 const { runMultiCallReview, runCascadeReview, filterObservationsForPrFiles, mergeResults } =
   await import("../agent/multi-call.js");
@@ -1571,5 +1578,130 @@ describe("CodeGraph lifecycle", () => {
 
     expect(runReviewMock.mock.calls[0][4]?.codeGraph).toBeUndefined();
     expect(runReviewMock.mock.calls[0][4]?.toolCache?.scope).toBe("pr-head");
+  });
+});
+
+describe("judge convention forwarding", () => {
+  const RULES = "Always require explicit return types on exported functions.";
+
+  function makeJudgeEval(count: number) {
+    return {
+      object: {
+        evaluations: Array.from({ length: count }, (_, index) => ({
+          index,
+          confidence: 9,
+          reasoning: "grounded in diff",
+        })),
+      },
+      usage: { totalTokens: 40 },
+    };
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("RUSTY_JUDGE_ENABLED", "true");
+    generateStructuredMock.mockReset();
+    runReviewMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("forwards config.conventionFile to both main judge and arbitration in runMultiCallReview", async () => {
+    const agreed = {
+      file: "a.ts",
+      line: 1,
+      endLine: 1,
+      severity: "warning" as const,
+      category: "bugs" as const,
+      message: "agreed issue",
+      suggestedFix: null,
+    };
+    const singleVote = {
+      file: "a.ts",
+      line: 2,
+      endLine: 2,
+      severity: "suggestion" as const,
+      category: "style" as const,
+      message: "missing explicit return type",
+      suggestedFix: null,
+    };
+    runReviewMock.mockResolvedValueOnce({
+      ...makeMockReview("+a"),
+      findings: [agreed],
+      arbitrationCandidates: [singleVote],
+    });
+    generateStructuredMock
+      .mockResolvedValueOnce(makeJudgeEval(1))
+      .mockResolvedValueOnce(makeJudgeEval(1));
+
+    await runMultiCallReview(
+      [makePatch("a.ts", 5)],
+      { ...config, conventionFile: RULES },
+      prMetadata,
+    );
+
+    expect(generateStructuredMock).toHaveBeenCalledTimes(2);
+    expect((generateStructuredMock.mock.calls[0][0] as { system: string }).system).toContain(RULES);
+    expect((generateStructuredMock.mock.calls[1][0] as { system: string }).system).toContain(RULES);
+    expect((generateStructuredMock.mock.calls[1][0] as { system: string }).system).toContain(
+      "fewer reviewers",
+    );
+  });
+
+  it("omits repo conventions in runMultiCallReview judge calls when conventionFile is absent", async () => {
+    runReviewMock.mockResolvedValueOnce(makeMockReview("+a"));
+    generateStructuredMock.mockResolvedValueOnce(makeJudgeEval(1));
+
+    await runMultiCallReview([makePatch("a.ts", 5)], config, prMetadata);
+
+    expect(generateStructuredMock).toHaveBeenCalledTimes(1);
+    expect((generateStructuredMock.mock.calls[0][0] as { system: string }).system).not.toContain(
+      "Repository conventions",
+    );
+  });
+
+  it("forwards config.conventionFile to both main judge and arbitration in runCascadeReview", async () => {
+    const agreed = {
+      file: "deep.ts",
+      line: 1,
+      endLine: 1,
+      severity: "warning" as const,
+      category: "bugs" as const,
+      message: "agreed deep issue",
+      suggestedFix: null,
+    };
+    const singleVote = {
+      file: "deep.ts",
+      line: 2,
+      endLine: 2,
+      severity: "suggestion" as const,
+      category: "style" as const,
+      message: "single-vote convention issue",
+      suggestedFix: null,
+    };
+    runReviewMock.mockResolvedValueOnce({
+      ...makeMockReview("+a"),
+      findings: [agreed],
+      arbitrationCandidates: [singleVote],
+    });
+    generateStructuredMock
+      .mockResolvedValueOnce(makeJudgeEval(1))
+      .mockResolvedValueOnce(makeJudgeEval(1));
+
+    await runCascadeReview(
+      [],
+      [makePatch("deep.ts", 5)],
+      { ...config, conventionFile: RULES },
+      prMetadata,
+      undefined,
+    );
+
+    expect(generateStructuredMock).toHaveBeenCalledTimes(2);
+    expect((generateStructuredMock.mock.calls[0][0] as { system: string }).system).toContain(RULES);
+    expect((generateStructuredMock.mock.calls[1][0] as { system: string }).system).toContain(RULES);
+    expect((generateStructuredMock.mock.calls[1][0] as { system: string }).system).toContain(
+      "fewer reviewers",
+    );
   });
 });

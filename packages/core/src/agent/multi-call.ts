@@ -29,7 +29,7 @@ import {
   type ReviewTier,
 } from "./review.js";
 import { runConsensusReview } from "./consensus.js";
-import { judgeReviewResult, resolveJudgeConfig } from "./judge.js";
+import { judgeReviewResult, resolveJudgeConfig, type JudgeConfig } from "./judge.js";
 import { deriveMergedRecommendation } from "./recommendation.js";
 import { mergeRiskAssessments, type RiskRule } from "./risk.js";
 import { resolveReviewPassModelConfigs } from "./model.js";
@@ -45,6 +45,13 @@ export interface MultiCallReviewOptions extends RunReviewOptions {
 }
 
 const DEFAULT_MAX_TOKENS = 60_000;
+
+function resolveJudgeConfigForReview(config: ReviewConfig): JudgeConfig {
+  const judgeConfig = resolveJudgeConfig();
+  return config.conventionFile
+    ? { ...judgeConfig, conventionFile: config.conventionFile }
+    : judgeConfig;
+}
 
 function withReviewDeadline(options: RunReviewOptions): RunReviewOptions {
   const deadlineMs = readReviewDeadlineMs();
@@ -572,7 +579,7 @@ export async function runMultiCallReview(
       );
     }
 
-    const judgeConfig = resolveJudgeConfig();
+    const judgeConfig = resolveJudgeConfigForReview(config);
     return await judgeReviewResult(result, patches, judgeConfig);
   } finally {
     if (mcpDisconnect) {
@@ -755,7 +762,7 @@ export async function runCascadeReview(
     }
 
     const allPatches = [...skimPatches, ...deepPatches];
-    const judgeConfig = resolveJudgeConfig();
+    const judgeConfig = resolveJudgeConfigForReview(config);
     return await judgeReviewResult(merged, allPatches, judgeConfig);
   } finally {
     if (mcpDisconnect) {

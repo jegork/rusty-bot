@@ -159,11 +159,11 @@ function makeProvider(overrides: Partial<Record<keyof GitProvider, unknown>> = {
     updatePRTitle: vi.fn().mockResolvedValue(undefined),
     getLastReviewedSha: vi.fn().mockResolvedValue(null),
     getDiffSinceSha: vi.fn().mockResolvedValue(null),
+    getMergeBase: vi.fn().mockResolvedValue("base"),
     getPriorReviewContext: vi.fn().mockResolvedValue(null),
     readDescriptionSnapshot: vi.fn(),
   };
   const provider = { ...base, ...overrides } as typeof base & {
-    getMergeBase?: ReturnType<typeof vi.fn>;
     readFullDiff?: ReturnType<typeof vi.fn>;
   };
   // by default nothing changes between capture and the write: the snapshot echoes the metadata
@@ -626,10 +626,30 @@ describe("runPrReview title and description", () => {
     return { promise, resolve, reject };
   }
 
-  async function flushMicrotasks(turns = 6) {
-    for (let i = 0; i < turns; i += 1) {
-      await Promise.resolve();
-    }
+  function nextTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  function trackSettlement<T>(promise: Promise<T>): {
+    readonly settled: boolean;
+    promise: Promise<T>;
+  } {
+    let settled = false;
+    // observe settlement without rethrowing so draining across setImmediate cannot trigger unhandled rejections
+    promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    return {
+      get settled() {
+        return settled;
+      },
+      promise,
+    };
   }
 
   it("posts the review summary without waiting for a pending writer, then joins before returning", async () => {
@@ -644,20 +664,14 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(makePlatform(provider, { generateDescription: true })).then(
-      (code) => {
-        settled = true;
-        return code;
-      },
-    );
+    const run = trackSettlement(runPrReview(makePlatform(provider, { generateDescription: true })));
 
     await summaryPosted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     // summary is already posted even though description drafting has not finished
     expect(provider.postSummaryComment).toHaveBeenCalledTimes(1);
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     descDraftGate.resolve({
       markdown: "<!-- rusty-bot-description -->\n\n## Summary\nDone",
@@ -665,7 +679,7 @@ describe("runPrReview title and description", () => {
       tokenCount: 1,
     });
 
-    await expect(runPromise).resolves.toBe(0);
+    await expect(run.promise).resolves.toBe(0);
     expect(provider.updatePRDescription).toHaveBeenCalledWith(
       "<!-- rusty-bot-description -->\n\n## Summary\nDone",
     );
@@ -778,12 +792,12 @@ describe("runPrReview title and description", () => {
     );
 
     await descDrafted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual([]);
 
     titleDraftGate.resolve({ title: "feat: rough title", modelUsed: "m", tokenCount: 1 });
     await titleWriteStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(order).toEqual(["title-start"]);
 
     titleWriteGate.resolve();
@@ -1325,14 +1339,14 @@ describe("runPrReview title and description", () => {
     );
 
     await reviewStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     expect(observedCapacityAtReview).toBe(1);
     expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
 
     reviewGate.resolve(review());
     await designStarted.promise;
-    await flushMicrotasks();
+    await nextTurn();
     // still deferred while design pass (required model work) is in flight
     expect(mocks.generateConventionalTitle).not.toHaveBeenCalled();
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
@@ -1432,20 +1446,18 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-        getLinkedTicketIds: vi.fn(() => {
-          ticketsStarted.resolve();
-          return ticketsGate.promise;
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          getLinkedTicketIds: vi.fn(() => {
+            ticketsStarted.resolve();
+            return ticketsGate.promise;
+          }),
         }),
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+      ),
+    );
 
     await Promise.all([
       ticketsStarted.promise,
@@ -1454,24 +1466,24 @@ describe("runPrReview title and description", () => {
       titleStarted.promise,
       titleAborted.promise,
     ]);
-    await flushMicrotasks();
+    await nextTurn();
 
     // invalid MCP config fails immediately -> optional title job is aborted,
     // yet runPrReview waits until all started inputs (tickets, opengrep, skills) and title drain
     expect(titleSignal?.aborted).toBe(true);
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     titleGate.reject(new Error("aborted title"));
     skillsGate.resolve(null);
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     openGrepGate.reject(new Error("secondary scan error"));
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     ticketsGate.resolve([]);
-    await expect(runPromise).rejects.toThrow(/mcp|json/i);
+    await expect(run.promise).rejects.toThrow(/mcp|json/i);
     expect(mocks.generatePRDescription).not.toHaveBeenCalled();
     expect(provider.updatePRTitle).not.toHaveBeenCalled();
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
@@ -1627,6 +1639,8 @@ describe("runPrReview title and description", () => {
   it("aborts pending optional jobs, prevents new writes, and drains started jobs without masking fatal review errors", async () => {
     const titleStarted = deferred();
     const descStarted = deferred();
+    const titleAborted = deferred();
+    const descAborted = deferred();
     const reviewStarted = deferred();
     const titleDrainGate = deferred<never>();
     const descDrainGate = deferred<{ markdown: string; modelUsed: string; tokenCount: number }>();
@@ -1637,6 +1651,7 @@ describe("runPrReview title and description", () => {
     mocks.generateConventionalTitle.mockImplementationOnce(
       (_patches: FilePatch[], _meta: PRMetadata, options?: { abortSignal?: AbortSignal }) => {
         titleSignal = options?.abortSignal;
+        titleSignal?.addEventListener("abort", () => titleAborted.resolve(), { once: true });
         titleStarted.resolve();
         return titleDrainGate.promise;
       },
@@ -1649,6 +1664,7 @@ describe("runPrReview title and description", () => {
         options?: { abortSignal?: AbortSignal },
       ) => {
         descSignal = options?.abortSignal;
+        descSignal?.addEventListener("abort", () => descAborted.resolve(), { once: true });
         descStarted.resolve();
         return descDrainGate.promise;
       },
@@ -1666,28 +1682,27 @@ describe("runPrReview title and description", () => {
       }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+        }),
+      ),
+    );
 
     await Promise.all([titleStarted.promise, descStarted.promise, reviewStarted.promise]);
     expect(titleSignal?.aborted).toBe(false);
     expect(descSignal?.aborted).toBe(false);
 
     reviewGate.reject(new Error("fatal review boom"));
-    await flushMicrotasks();
+    await Promise.all([titleAborted.promise, descAborted.promise]);
+    await nextTurn();
 
     // pending optional jobs are aborted and runPrReview waits to drain them
     expect(titleSignal?.aborted).toBe(true);
     expect(descSignal?.aborted).toBe(true);
-    expect(settled).toBe(false);
+    expect(run.settled).toBe(false);
 
     // even if a draining draft rejects or resolves after abort, no new provider write starts
     titleDrainGate.reject(new Error("secondary title error"));
@@ -1697,7 +1712,7 @@ describe("runPrReview title and description", () => {
       tokenCount: 1,
     });
 
-    await expect(runPromise).rejects.toThrow("fatal review boom");
+    await expect(run.promise).rejects.toThrow("fatal review boom");
     expect(provider.updatePRTitle).not.toHaveBeenCalled();
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
   });
@@ -1707,6 +1722,7 @@ describe("runPrReview title and description", () => {
     const titleWriteGate = deferred();
     const reviewStarted = deferred();
     const reviewGate = deferred<ReviewResult>();
+    const gateFailed = deferred();
 
     mocks.generateConventionalTitle.mockResolvedValueOnce({
       title: "feat: rough title",
@@ -1734,36 +1750,38 @@ describe("runPrReview title and description", () => {
         return titleWriteGate.promise;
       }),
       getLabels: vi.fn().mockResolvedValue(["risk:high"]),
-      addRequiredReviewers: vi.fn().mockRejectedValue(new Error("required reviewer missing")),
+      addRequiredReviewers: vi.fn(async () => {
+        gateFailed.resolve();
+        throw new Error("required reviewer missing");
+      }),
     });
 
-    let settled = false;
-    const runPromise = runPrReview(
-      makePlatform(provider, {
-        renameTitleToConventional: true,
-        generateDescription: true,
-        riskPolicy: {
-          enabled: true,
-          labelPrefix: "risk:",
-          requireLabel: false,
-          onLevel: { high: { requiredReviewers: ["sec@example.com"] } },
-        },
-      }),
-    ).catch((err: unknown) => {
-      settled = true;
-      throw err;
-    });
+    const run = trackSettlement(
+      runPrReview(
+        makePlatform(provider, {
+          renameTitleToConventional: true,
+          generateDescription: true,
+          riskPolicy: {
+            enabled: true,
+            labelPrefix: "risk:",
+            requireLabel: false,
+            onLevel: { high: { requiredReviewers: ["sec@example.com"] } },
+          },
+        }),
+      ),
+    );
 
     await Promise.all([titleWriteStarted.promise, reviewStarted.promise]);
     // title update is already transmitted before the fatal gate error occurs
     expect(provider.updatePRTitle).toHaveBeenCalledWith("feat: rough title");
 
     reviewGate.resolve(review());
-    await flushMicrotasks();
-    expect(settled).toBe(false);
+    await gateFailed.promise;
+    await nextTurn();
+    expect(run.settled).toBe(false);
 
     titleWriteGate.resolve();
-    await expect(runPromise).rejects.toThrow("required reviewer missing");
+    await expect(run.promise).rejects.toThrow("required reviewer missing");
     expect(provider.updatePRDescription).not.toHaveBeenCalled();
   });
 
@@ -2157,6 +2175,7 @@ describe("runPrReview captured revision strategy", () => {
       readState: vi.fn(async () => ({ lastReviewed: null, current: "7" })),
       getDiffSince: vi.fn(async () => [PATCH]),
       marker: (current: string) => ({ lastReviewedIteration: current }),
+      targetMergedSince: vi.fn(async () => false),
       getFullDiff: vi.fn(async (current: string | null) => ({
         patches: [PATCH],
         revision: current,
@@ -2210,6 +2229,11 @@ describe("runPrReview captured revision strategy", () => {
 
     await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
       /revision 7 is no longer the latest/,
+    );
+    expect(incremental.targetMergedSince).toHaveBeenCalledWith(
+      "6",
+      "7",
+      expect.objectContaining({ targetBranch: "main" }),
     );
     expect(incremental.getDiffSince).toHaveBeenCalledWith(
       "6",
@@ -2900,6 +2924,22 @@ describe("runTriagedReview", () => {
       triageTokenCount: 5,
     });
   });
+
+  it("forwards config.conventionFile to runCascadeReview when cascade is enabled", async () => {
+    mocks.isCascadeEnabled.mockReturnValue(true);
+    mocks.runTriage.mockResolvedValue({
+      files: [{ path: PATCH.path, classification: "deep-review", reason: "r" }],
+      modelUsed: "t",
+      tokenCount: 5,
+    });
+
+    await runTriagedReview({
+      ...base,
+      config: { ...base.config, conventionFile: "cascade rules" },
+    });
+
+    expect(mocks.runCascadeReview.mock.calls[0][2].conventionFile).toBe("cascade rules");
+  });
 });
 
 describe("runPrReview risk policy", () => {
@@ -3533,6 +3573,7 @@ describe("runPrReview review scope", () => {
 
     expect(provider.getMergeBase).toHaveBeenCalledWith("main", "old");
     expect(provider.getMergeBase).toHaveBeenCalledWith("main", HEAD);
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
     expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
     expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
     expect(summary(provider)).toContain(
@@ -3559,30 +3600,208 @@ describe("runPrReview review scope", () => {
   });
 
   it.each([
-    ["one merge base is unknown", mergeBases(null, "merged")],
+    ["prior merge base is unknown", mergeBases(null, "merged")],
+    ["current merge base is unknown", mergeBases("fork", null)],
+    ["both merge bases are unknown", mergeBases(null, null)],
     ["the lookup throws", vi.fn().mockRejectedValue(new Error("api down"))],
-  ])("treats the delta as PR code when %s", async (_label, getMergeBase) => {
+    ["the provider cannot resolve merge bases", undefined],
+  ])("falls back to a full PR review when %s", async (_label, getMergeBase) => {
     const provider = makeProvider({
       getLastReviewedSha: vi.fn().mockResolvedValue("old"),
-      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH, MAIN_ONLY]),
+      getPriorReviewContext: vi.fn().mockResolvedValue(
+        prior({
+          incrementalRuns: 3,
+          unconfirmed: [
+            { file: "x.py", line: 1, severity: "warning", message: "stale", carriedRuns: 1 },
+          ],
+        }),
+      ),
       getMergeBase,
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
     });
 
     await runPrReview(makePlatform(provider));
 
-    expect(provider.getDiff).not.toHaveBeenCalled();
-    expect(reviewedPaths()).toEqual(["src/index.ts"]);
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
+    expect(provider.getDiff).toHaveBeenCalledTimes(1);
+    expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
+    expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+    expect(summary(provider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+    const postedPrior = provider.postSummaryComment.mock.calls[0][1].priorContext;
+    expect(postedPrior.incrementalRuns).toBe(0);
+    expect(postedPrior).not.toHaveProperty("unconfirmed");
+    expect(mocks.logWarn).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining("treating the delta as PR code"),
+    );
   });
 
-  it("stays incremental for a provider that cannot resolve merge bases", async () => {
+  it("logs a warning when merge-base lookup throws and runs the design pass on fallback", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
     const provider = makeProvider({
       getLastReviewedSha: vi.fn().mockResolvedValue("old"),
       getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getMergeBase: vi.fn().mockRejectedValue(new Error("api down")),
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
     });
 
     await runPrReview(makePlatform(provider));
 
+    expect(mocks.logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ lastReviewed: "old", current: HEAD, targetBranch: "main" }),
+      "failed to check for a target branch merge; falling back to full review",
+    );
+    expect(mocks.applyDesignPass).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not skip LLM review on an empty delta when merge base cannot be verified", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue("old"),
+      getDiffSinceSha: vi.fn().mockResolvedValue([]),
+      getMergeBase: mergeBases(null, "fork"),
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL]),
+    });
+
+    await runPrReview(makePlatform(provider));
+
+    expect(provider.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview).toHaveBeenCalledTimes(1);
+    expect(summary(provider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+  });
+
+  it("preserves the already-reviewed skip even when merge-base lookup is unavailable", async () => {
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+      getMergeBase: undefined,
+    });
+
+    await expect(runPrReview(makePlatform(provider))).resolves.toBe(0);
+
+    expect(provider.deleteExistingBotComments).not.toHaveBeenCalled();
     expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a full PR review when the incremental strategy has no merge-base check or no current revision", async () => {
+    const noCheckProvider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
+      getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 2 })),
+    });
+    await runPrReview(
+      makePlatform(noCheckProvider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+          getDiffSince: vi.fn().mockResolvedValue([PATCH]),
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+        },
+      }),
+    );
+    expect(noCheckProvider.getDiff).toHaveBeenCalledTimes(1);
+    expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+    expect(noCheckProvider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+      lastReviewedIteration: "5",
+      priorContext: expect.objectContaining({ incrementalRuns: 0 }),
+    });
+
+    const missingCurrentProvider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL]),
+    });
+    await runPrReview(
+      makePlatform(missingCurrentProvider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: null }),
+          getDiffSince: vi.fn().mockResolvedValue([PATCH]),
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+          targetMergedSince: vi.fn().mockResolvedValue(false),
+        },
+      }),
+    );
+    expect(missingCurrentProvider.getDiff).toHaveBeenCalledTimes(1);
+    expect(summary(missingCurrentProvider)).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
+  });
+
+  it.each([
+    ["returns null (missing prior or current base)", vi.fn().mockResolvedValue(null)],
+    ["throws an error", vi.fn().mockRejectedValue(new Error("ado api down"))],
+  ])(
+    "falls back to a full PR review on the iteration path when targetMergedSince %s",
+    async (_label, targetMergedSince) => {
+      const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue([PR_FILE_FULL, OTHER_PR_FILE]),
+        getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 2 })),
+      });
+      const getDiffSince = vi.fn().mockResolvedValue([PATCH]);
+
+      await runPrReview(
+        makePlatform(provider, {
+          incremental: {
+            readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+            getDiffSince,
+            marker: (current: string) => ({ lastReviewedIteration: current }),
+            targetMergedSince,
+          },
+        }),
+      );
+
+      expect(targetMergedSince).toHaveBeenCalledWith(
+        "3",
+        "5",
+        expect.objectContaining({ targetBranch: "main" }),
+      );
+      expect(getDiffSince).not.toHaveBeenCalled();
+      expect(provider.getDiff).toHaveBeenCalledTimes(1);
+      expect(reviewedPaths()).toEqual(["src/index.ts", "src/untouched-since.ts"]);
+      expect(mocks.runMultiCallReview.mock.calls[0][4].priorContext).toBeUndefined();
+      expect(provider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+        lastReviewedIteration: "5",
+        priorContext: expect.objectContaining({ incrementalRuns: 0 }),
+      });
+      expect(summary(provider)).toContain(
+        "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+      );
+    },
+  );
+
+  it("stays incremental on the iteration path when targetMergedSince confirms false", async () => {
+    const provider = makeProvider({
+      getPriorReviewContext: vi.fn().mockResolvedValue(prior({ incrementalRuns: 1 })),
+    });
+    const targetMergedSince = vi.fn().mockResolvedValue(false);
+    const getDiffSince = vi.fn().mockResolvedValue([PATCH]);
+
+    await runPrReview(
+      makePlatform(provider, {
+        incremental: {
+          readState: vi.fn().mockResolvedValue({ lastReviewed: "3", current: "5" }),
+          getDiffSince,
+          marker: (current: string) => ({ lastReviewedIteration: current }),
+          targetMergedSince,
+        },
+      }),
+    );
+
+    expect(targetMergedSince).toHaveBeenCalledWith(
+      "3",
+      "5",
+      expect.objectContaining({ targetBranch: "main" }),
+    );
+    expect(getDiffSince).toHaveBeenCalledWith(
+      "3",
+      "5",
+      expect.objectContaining({ targetBranch: "main", headSha: HEAD }),
+    );
+    expect(provider.getDiff).not.toHaveBeenCalled();
+    expect(provider.postSummaryComment.mock.calls[0][1]).toMatchObject({
+      lastReviewedIteration: "5",
+      priorContext: expect.objectContaining({ incrementalRuns: 2 }),
+    });
   });
 
   it("reviews the whole PR once the incremental run count reaches the interval", async () => {
@@ -3688,6 +3907,51 @@ describe("runPrReview design pass", () => {
   it("does not run when the flag is off", async () => {
     await runPrReview(makePlatform(makeProvider()));
     expect(mocks.applyDesignPass).not.toHaveBeenCalled();
+  });
+
+  it("passes the already-loaded target-branch convention file to applyDesignPass without duplicate reads", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+    const provider = makeProvider({
+      getFileContent: vi.fn(async (path: string, ref: string) =>
+        path === ".rusty-bot.md" && ref === "main" ? "target-branch rules" : null,
+      ),
+      getPRMetadata: vi.fn().mockResolvedValue({
+        ...METADATA,
+        description: "<!-- rusty-bot-description -->\n\n## Summary\nGenerated body",
+      }),
+    });
+
+    await runPrReview(makePlatform(provider));
+
+    const [, , metadata, , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toEqual({ conventionFile: "target-branch rules" });
+    // the design pass gets the sanitized review metadata, never the bot's own body
+    expect(metadata.description).toBe("");
+    const conventionReads = provider.getFileContent.mock.calls.filter(
+      ([path]) => path === ".rusty-bot.md",
+    );
+    expect(conventionReads).toEqual([[".rusty-bot.md", "main"]]);
+  });
+
+  it("passes no convention file to applyDesignPass when none exists on the target branch", async () => {
+    vi.stubEnv("RUSTY_DESIGN_PASS", "true");
+
+    await runPrReview(makePlatform(makeProvider()));
+
+    const [, , , , options] = mocks.applyDesignPass.mock.calls[0] as [
+      ReviewResult,
+      FilePatch[],
+      PRMetadata,
+      number,
+      { conventionFile?: string } | undefined,
+    ];
+    expect(options).toBeUndefined();
   });
 });
 
@@ -3992,21 +4256,22 @@ describe("runPrReview description baseline and write guard", () => {
     },
   );
 
+  // the review's target-branch lookup keeps a stable merge base, so only the writer's ancestry fails
+  function writerAncestry(answer: () => Promise<string | null>) {
+    return {
+      getMergeBase: vi.fn((ref: string) => (ref === "main" ? Promise.resolve("base") : answer())),
+    };
+  }
+
   it.each([
-    [
-      "the earlier head is not an ancestor (a force push)",
-      { getMergeBase: vi.fn(async () => NEW) },
-    ],
-    ["the ancestry is unknown", { getMergeBase: vi.fn(async () => null) }],
+    ["the earlier head is not an ancestor (a force push)", writerAncestry(async () => NEW)],
+    ["the ancestry is unknown", writerAncestry(async () => null)],
     [
       "the ancestry check fails",
-      {
-        getMergeBase: vi.fn(async () => {
-          throw new Error("compare failed");
-        }),
-      },
+      writerAncestry(async () => {
+        throw new Error("compare failed");
+      }),
     ],
-    ["the platform cannot check ancestry", { getMergeBase: undefined }],
   ])("reads the whole PR when %s", async (_case, overrides) => {
     draft();
     const provider = incrementalProvider(generatedBody("Earlier briefing."), overrides);
@@ -4014,6 +4279,25 @@ describe("runPrReview description baseline and write guard", () => {
     await runPrReview(makePlatform(provider, { generateDescription: true }));
 
     expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(DELTA);
+    const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual(FULL_PATCHES);
+    expect(prior).toBeUndefined();
+    expect(provider.updatePRDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it("reviews and describes the whole PR when the platform cannot check merge bases", async () => {
+    draft();
+    const provider = incrementalProvider(generatedBody("Earlier briefing."), {
+      getMergeBase: undefined,
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(provider.getDiffSinceSha).not.toHaveBeenCalled();
+    expect(mocks.runMultiCallReview.mock.calls[0][0]).toEqual(FULL_PATCHES);
+    expect(provider.postSummaryComment.mock.calls[0][0]).toContain(
+      "**Review scope:** whole PR (could not verify whether main was merged in since the last review)",
+    );
     const [patches, , prior] = mocks.generatePRDescription.mock.calls[0];
     expect(patches).toEqual(FULL_PATCHES);
     expect(prior).toBeUndefined();
@@ -4128,6 +4412,7 @@ describe("runPrReview description baseline and write guard", () => {
         readState: vi.fn(async () => ({ lastReviewed: "11", current: "12" })),
         getDiffSince: vi.fn(async () => DELTA),
         marker: (current: string) => ({ lastReviewedIteration: current }),
+        targetMergedSince: vi.fn(async () => false),
         getFullDiff: vi.fn(async (current: string | null) => ({
           patches: FULL_PATCHES,
           revision: current,

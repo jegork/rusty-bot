@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { generateText } from "ai";
 
@@ -280,19 +280,34 @@ describe("Ollama per-call abort propagation", () => {
     const requestReceived = new Promise<void>((res) => {
       resolveRequestReceived = res;
     });
-    let resolveServerClosed!: () => void;
-    const serverClosed = new Promise<void>((res) => {
-      resolveServerClosed = res;
+    let resolveResponseClosed!: () => void;
+    const responseClosed = new Promise<void>((res) => {
+      resolveResponseClosed = res;
     });
 
-    const openResponses: ServerResponse[] = [];
+    let aborted = false;
+    let closedBeforeAbort = false;
+    let responseClosedFlag = false;
+    const openSockets = new Set<Socket>();
+
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      openResponses.push(res);
+      const { socket } = req;
+      openSockets.add(socket);
+      socket.once("close", () => openSockets.delete(socket));
+
+      const markClosed = () => {
+        if (responseClosedFlag) return;
+        responseClosedFlag = true;
+        if (!aborted) closedBeforeAbort = true;
+        resolveResponseClosed();
+      };
+      // observe only the stalled response/socket closure — req.close can fire on normal body consumption
+      res.once("close", markClosed);
+      socket.once("close", markClosed);
+
+      // finish consuming the request body before signalling arrival so the request is stalled on response only
       req.resume();
-      req.on("close", () => resolveServerClosed());
-      res.on("close", () => resolveServerClosed());
-      resolveRequestReceived();
-      // intentionally stall without writing a response
+      req.once("end", () => resolveRequestReceived());
     });
 
     await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
@@ -320,17 +335,22 @@ describe("Ollama per-call abort propagation", () => {
 
           await requestReceived;
           expect(budget.activeCount).toBe(1);
+          expect(responseClosedFlag).toBe(false);
+          expect(closedBeforeAbort).toBe(false);
 
+          aborted = true;
           controller.abort(new Error("ollama deadline"));
 
           await expect(callPromise).rejects.toThrow();
-          await serverClosed;
+          await responseClosed;
+          expect(closedBeforeAbort).toBe(false);
           expect(budget.activeCount).toBe(0);
         },
         { concurrency: 1 },
       );
     } finally {
-      for (const res of openResponses) res.destroy();
+      for (const socket of openSockets) socket.destroy();
+      server.closeAllConnections();
       await new Promise<void>((res) => server.close(() => res()));
     }
   });

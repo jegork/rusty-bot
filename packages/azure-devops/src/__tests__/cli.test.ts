@@ -201,12 +201,19 @@ describe("buildPlatform", () => {
     });
 
     it("checks for a target merge between the two iterations", async () => {
-      const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
+      const targetMergedSinceIteration = vi
+        .fn()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("api down"));
       useProvider({ targetMergedSinceIteration });
+      const { incremental } = platform();
 
-      await expect(platform().incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(
-        true,
-      );
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(true);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(false);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBeNull();
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).rejects.toThrow("api down");
       expect(targetMergedSinceIteration).toHaveBeenCalledWith("6", "9");
     });
   });
@@ -534,7 +541,87 @@ describe("iteration revision checks through the real adapter", () => {
       // the required review saw the file and recorded the iteration it reviewed
       const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
       expect(summary?.body).toContain("rusty-bot:last-iteration:7");
-      expect(modelRequests.some((r) => r.includes("src/a.ts"))).toBe(true);
+      // the review is told apart by its own contract, not by call order: it asks for the review
+      // output's fields and offers the review tools, while the writer asks for neither
+      const reviewDiffs = modelRequests.flatMap((raw) => {
+        const body = JSON.parse(raw) as {
+          messages: { role: string; content: unknown }[];
+          tools?: { function: { name: string } }[];
+        };
+        const system = body.messages.find((m) => m.role === "system")?.content;
+        const isReview =
+          typeof system === "string" &&
+          system.includes("filesReviewed") &&
+          system.includes("recommendation") &&
+          (body.tools ?? []).some((t) => t.function.name === "getFileContext");
+        if (!isReview) return [];
+        return body.messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content));
+      });
+      expect(reviewDiffs.length).toBeGreaterThan(0);
+      expect(
+        reviewDiffs.some((d) => d.includes("## src/a.ts") && d.includes(`+line from ${HEAD}`)),
+      ).toBe(true);
+    });
+
+    describe("a marked run whose current iteration has no merge base", () => {
+      const ADD = [{ changeType: "add", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
+      // the marker's iteration knows its base; the current one, pinned at HEAD, does not
+      const noBaseAt = (id: number, sha: string): Iteration => ({
+        id,
+        sourceRefCommit: { commitId: sha },
+      });
+      const changeReads = () =>
+        vi
+          .mocked(fetch)
+          .mock.calls.map(([url]) => url as string)
+          .filter((u) => u.includes("/changes?"));
+
+      beforeEach(() => {
+        ownTheModelEnv();
+        vi.stubEnv("RUSTY_GENERATE_DESCRIPTION", "false");
+        world.head = HEAD;
+        world.iterations = [at(5, "sha5"), noBaseAt(7, HEAD)];
+      });
+
+      it("reviews the whole additions-only PR pinned at the captured iteration", async () => {
+        world.changes = ADD;
+        world.allowWrites = true;
+
+        await expect(runPrReview(platform())).resolves.toBe(0);
+
+        // the unknown merge base sends the run to a whole-PR read, never the marker's delta
+        expect(changeReads().some((u) => u.includes("$compareTo"))).toBe(false);
+        expect(changeReads().every((u) => u.includes("/iterations/7/changes?"))).toBe(true);
+        // the addition is read at the pinned commit alone: no moving branch, no target tip
+        const reads = itemReads().filter((u) => u.includes("src%2Fa.ts"));
+        expect(reads.length).toBeGreaterThan(0);
+        expect(reads.every((u) => u.includes(`version=${HEAD}`))).toBe(true);
+        expect(
+          itemReads().some((u) => u.includes("versionType=branch") && u.includes("src%2Fa.ts")),
+        ).toBe(false);
+        const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
+        expect(summary?.body).toContain("rusty-bot:last-iteration:7");
+        expect(summary?.body).toContain(
+          "could not verify whether main was merged in since the last review",
+        );
+      });
+
+      it.each([
+        ["an edit", EDIT],
+        [
+          "an edit beside an addition",
+          [...ADD, { changeType: "edit", item: { path: "/src/b.ts", gitObjectType: "blob" } }],
+        ],
+      ])(
+        "stops before any write on %s, which needs the missing old side",
+        async (_case, changes) => {
+          world.changes = changes;
+
+          await expect(runPrReview(platform())).rejects.toThrow(/iteration 7 has no merge base/);
+          expect(itemReads().some((u) => u.includes("src%2Fa.ts"))).toBe(false);
+          expect(writes).toEqual([]);
+        },
+      );
     });
   });
 
@@ -655,13 +742,16 @@ describe("iteration revision checks through the real adapter", () => {
       expect(changeReads()).toEqual([]);
     });
 
+    // without a captured iteration the merge base cannot be verified, so the run reviews the
+    // whole PR at an iteration it pins itself and rechecks, and never reads an unpinned delta
     it("stops the run before any write when a marker meets an empty latest read", async () => {
       world.emptyIterationReads = 1;
       world.iterations = [at(5, "sha5"), at(7, "shaA")];
       world.onChanges = () => world.iterations.push(at(8, "shaB"));
 
-      await expect(runPrReview(platform())).rejects.toThrow(/no iteration to pin/);
-      expect(changeReads()).toEqual([]);
+      await expect(runPrReview(platform())).rejects.toThrow(/revision 7 is no longer the latest/);
+      expect(changeReads().some((u) => u.includes("$compareTo"))).toBe(false);
+      expect(changeReads().every((u) => u.includes("/iterations/7/changes?"))).toBe(true);
       expect(writes).toEqual([]);
     });
   });

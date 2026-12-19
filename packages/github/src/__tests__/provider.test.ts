@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from "vitest";
@@ -12,6 +12,44 @@ import {
   extractPriorReviewContext,
   isDiffIncomplete,
 } from "@rusty-bot/core";
+
+/**
+ * the environment for a git fixture, reading nothing from the host: a hook exports GIT_DIR and
+ * GIT_INDEX_FILE, and user or system config, ignores and attributes change what add and diff
+ * see. home and xdg config point inside the fixture's own scratch directory, and the default
+ * ignore and attributes files are turned off explicitly as well
+ */
+function isolatedGitEnv(scratch: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith("GIT_")) env[key] = value;
+  }
+  return {
+    ...env,
+    HOME: join(scratch, "home"),
+    XDG_CONFIG_HOME: join(scratch, "xdg"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "core.excludesFile",
+    GIT_CONFIG_VALUE_0: "/dev/null",
+    GIT_CONFIG_KEY_1: "core.attributesFile",
+    GIT_CONFIG_VALUE_1: "/dev/null",
+    GIT_AUTHOR_NAME: "T",
+    GIT_AUTHOR_EMAIL: "t@example.invalid",
+    GIT_COMMITTER_NAME: "T",
+    GIT_COMMITTER_EMAIL: "t@example.invalid",
+  };
+}
+
+/** a fresh scratch root holding the fixture's repository and nothing else of the host's */
+function scratchRepo(prefix: string): { scratch: string; repo: string; env: NodeJS.ProcessEnv } {
+  const scratch = mkdtempSync(join(tmpdir(), prefix));
+  const repo = join(scratch, "repo");
+  mkdirSync(repo);
+  return { scratch, repo, env: isolatedGitEnv(scratch) };
+}
 
 function createMockOctokit() {
   return {
@@ -1276,29 +1314,10 @@ describe("GitHubProvider searchCode over HTTP", () => {
 });
 
 describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
-  // git hooks export GIT_DIR and friends; the fixture must not land on the repository committing
-  function fixtureEnv(): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(process.env)) {
-      if (!key.startsWith("GIT_")) env[key] = value;
-    }
-    return {
-      ...env,
-      GIT_AUTHOR_NAME: "T",
-      GIT_AUTHOR_EMAIL: "t@example.com",
-      GIT_COMMITTER_NAME: "T",
-      GIT_COMMITTER_EMAIL: "t@example.com",
-    };
-  }
-
   async function realBinaryDiff(): Promise<string> {
-    const { execFileSync } = await import("node:child_process");
-    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { dirname, join } = await import("node:path");
-    const dir = mkdtempSync(join(tmpdir(), "rusty-gh-diff-"));
+    const { dirname } = await import("node:path");
+    const { scratch, repo: dir, env } = scratchRepo("rusty-gh-diff-");
     try {
-      const env = fixtureEnv();
       const git = (args: string[]) =>
         execFileSync("git", args, { cwd: dir, env, encoding: "utf8", maxBuffer: 1 << 24 });
       const write = (name: string, body: string | Buffer) => {
@@ -1324,7 +1343,7 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       // quoted names, as on the platform that renders the diff, whatever the local config says
       return git(["-c", "core.quotePath=true", "diff", "HEAD~1", "HEAD"]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
 
@@ -1361,13 +1380,8 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
 
   // a real `git diff` that adds one binary per name; each gets its own bytes
   async function byteNamesDiff(names: Buffer[]): Promise<string> {
-    const { execFileSync } = await import("node:child_process");
-    const { mkdtempSync, rmSync } = await import("node:fs");
-    const { tmpdir } = await import("node:os");
-    const { join } = await import("node:path");
-    const dir = mkdtempSync(join(tmpdir(), "rusty-gh-bytes-"));
+    const { scratch, repo: dir, env } = scratchRepo("rusty-gh-bytes-");
     try {
-      const env = fixtureEnv();
       const run = (args: string[], input?: Buffer | string) =>
         execFileSync("git", args, { cwd: dir, env, input }).toString();
       run(["init", "--initial-branch=main", "--quiet"]);
@@ -1379,7 +1393,7 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
       const head = run(["mktree", "-z"], Buffer.concat(names.map(entry))).trim();
       return run(["-c", "core.quotePath=true", "diff", base, head]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
 
@@ -1472,43 +1486,37 @@ describe("GitHubProvider getDiff over HTTP with a real git diff", () => {
 });
 
 describe("GitHubProvider diff completeness on real git diffs", () => {
-  // a git hook exports GIT_DIR and GIT_INDEX_FILE; inherited, they would point these commands at
-  // the repository running the tests instead of the fixture
-  const ENV = {
-    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_AUTHOR_NAME: "t",
-    GIT_AUTHOR_EMAIL: "t@example.invalid",
-    GIT_COMMITTER_NAME: "t",
-    GIT_COMMITTER_EMAIL: "t@example.invalid",
-  };
+  let scratch: string;
+  let env: NodeJS.ProcessEnv;
   let repo: string;
   let base: string;
   const commits: Record<string, string> = {};
 
   const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: repo, env: ENV, encoding: "utf8" }).trim();
+    execFileSync("git", args, { cwd: repo, env, encoding: "utf8" }).trim();
   // what github serves for a pull request or a compare in the diff media type
   const diff = (from: string, to: string) =>
     execFileSync(
       "git",
       ["-c", "core.quotePath=true", "diff", "--no-color", "--find-renames", from, to],
-      { cwd: repo, env: ENV, encoding: "utf8" },
+      { cwd: repo, env, encoding: "utf8" },
     );
 
-  function scenario(name: string, change: () => void) {
+  function scenario(name: string, change: () => void, afterStaging?: () => void) {
     git("checkout", "-q", "-B", name, base);
     writeFileSync(join(repo, "visible.ts"), "export const v = 2;\n");
     change();
     git("add", "-A");
+    afterStaging?.();
     git("commit", "-q", "-m", name);
     commits[name] = git("rev-parse", "HEAD");
   }
 
   beforeAll(() => {
-    repo = mkdtempSync(join(tmpdir(), "rusty-gh-diff-"));
+    ({ scratch, repo, env } = scratchRepo("rusty-gh-diff-"));
     git("init", "-q");
+    // the executable bit is set in the index below, so a host that ignores modes changes nothing
+    git("config", "core.fileMode", "false");
     writeFileSync(join(repo, "visible.ts"), "export const v = 1;\n");
     writeFileSync(join(repo, "old.ts"), "export const old = 1;\n");
     writeFileSync(join(repo, "moved.ts"), "export const moved = 1;\n");
@@ -1524,12 +1532,16 @@ describe("GitHubProvider diff completeness on real git diffs", () => {
     scenario("add", () => writeFileSync(join(repo, "ownership.ts"), "export const o = 1;\n"));
     scenario("delete", () => rmSync(join(repo, "old.ts")));
     scenario("bare-rename", () => git("mv", "moved.ts", "renamed.ts"));
-    scenario("mode", () => chmodSync(join(repo, "script.sh"), 0o755));
+    scenario(
+      "mode",
+      () => undefined,
+      () => git("update-index", "--chmod=+x", "script.sh"),
+    );
     scenario("quoted-name", () => writeFileSync(join(repo, "café.txt"), "two\n"));
   });
 
   afterAll(() => {
-    rmSync(repo, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
   });
 
   // the real client, with github's transport replaced by the diff the scenario produced

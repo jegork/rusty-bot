@@ -1141,6 +1141,15 @@ describe("AzureDevOpsProvider", () => {
       );
     });
 
+    it("fails closed on a pinned read whose iteration has no merge base, never the target tip", async () => {
+      routeFetch([{ id: 1, sourceRefCommit: { commitId: "c1" } }]);
+
+      await expect(
+        provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" }),
+      ).rejects.toThrow(/iteration 1 has no merge base/);
+      expect(itemUrls().some((u) => u.includes("version=main"))).toBe(false);
+    });
+
     it("keeps the branch read when no head sha was ever available", async () => {
       routeFetch([{ id: 1, commonRefCommit: { commitId: "base1" } }]);
 
@@ -1184,6 +1193,36 @@ describe("AzureDevOpsProvider", () => {
       fetchSpy.mockResolvedValueOnce(mockFetchResponse({ value: ITERATIONS }));
 
       await expect(provider.getDiffSinceIteration("7", "7")).resolves.toEqual([]);
+    });
+
+    it("throws instead of falling back when the captured iteration is not at the captured head", async () => {
+      fetchSpy.mockImplementation((url: string) =>
+        url.includes("/iterations?")
+          ? mockFetchResponse({ value: ITERATIONS })
+          : mockFileContentResponse("x\n"),
+      );
+
+      await expect(provider.getDiffSinceIteration("5", "7", "sha9")).rejects.toThrow(
+        /iteration 7 .*sha7.* captured head sha9/,
+      );
+      const calls = fetchSpy.mock.calls.map((c) => c[0] as string);
+      expect(calls.some((u) => u.includes("/changes") || u.includes("/items?"))).toBe(false);
+    });
+
+    it("diffs to the captured iteration when it is at the captured head", async () => {
+      fetchSpy.mockImplementation((url: string) => {
+        if (url.includes("/changes")) {
+          return mockFetchResponse({
+            changeEntries: [
+              { changeType: "edit", item: { path: "/src/foo.ts", gitObjectType: "blob" } },
+            ],
+          });
+        }
+        if (url.includes("/iterations?")) return mockFetchResponse({ value: ITERATIONS });
+        return mockFileContentResponse(url.includes("sha7") ? "a\nb2\n" : "a\nb\n");
+      });
+
+      await expect(provider.getDiffSinceIteration("5", "7", "sha7")).resolves.toHaveLength(1);
     });
 
     it("cannot compute a delta to a captured iteration that is gone", async () => {

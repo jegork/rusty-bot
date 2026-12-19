@@ -1762,7 +1762,10 @@ describe("runPrReview captured revision strategy", () => {
       readState: vi.fn(async () => ({ lastReviewed: null, current: "7" })),
       getDiffSince: vi.fn(async () => [PATCH]),
       marker: (current: string) => ({ lastReviewedIteration: current }),
-      getFullDiff: vi.fn(async () => [PATCH]),
+      getFullDiff: vi.fn(async (current: string | null) => ({
+        patches: [PATCH],
+        revision: current,
+      })),
       isStillCurrent: vi.fn(async () => true),
       ...overrides,
     };
@@ -1813,7 +1816,11 @@ describe("runPrReview captured revision strategy", () => {
     await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
       /revision 7 is no longer the latest/,
     );
-    expect(incremental.getDiffSince).toHaveBeenCalledWith("6", "7");
+    expect(incremental.getDiffSince).toHaveBeenCalledWith(
+      "6",
+      "7",
+      expect.objectContaining({ headSha: HEAD }),
+    );
     expectNoWrites(provider);
   });
 
@@ -1843,6 +1850,35 @@ describe("runPrReview captured revision strategy", () => {
 
     expect(incremental.isStillCurrent).not.toHaveBeenCalled();
     expect(incremental.getFullDiff).toHaveBeenCalledWith(null, expect.any(Object));
+  });
+
+  it("rechecks the revision a fallback full read selected before closing threads", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy({
+      readState: vi.fn(async () => ({ lastReviewed: null, current: null })),
+      getFullDiff: vi.fn(async () => ({ patches: [PATCH], revision: "8" })),
+      isStillCurrent: vi.fn(async () => false),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
+      /revision 8 is no longer the latest/,
+    );
+    expect(incremental.isStillCurrent).toHaveBeenCalledWith("8");
+    expectNoWrites(provider);
+  });
+
+  it("stops before writes when the strategy refuses a delta at another head", async () => {
+    const provider = makeProvider();
+    const incremental = iterationStrategy({
+      readState: vi.fn(async () => ({ lastReviewed: "6", current: "7" })),
+      getDiffSince: vi.fn().mockRejectedValue(new Error("iteration 7 is not the captured head")),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { incremental }))).rejects.toThrow(
+      /not the captured head/,
+    );
+    expect(incremental.getFullDiff).not.toHaveBeenCalled();
+    expectNoWrites(provider);
   });
 });
 

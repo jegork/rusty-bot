@@ -49,6 +49,28 @@ function buildLastIterationMarker(iterationId: string): string {
   return `<!-- rusty-bot:last-iteration:${iterationId} -->`;
 }
 
+/** an iteration whose source commit is not the head the run captured; never a fallback case */
+class IterationHeadMismatchError extends Error {
+  constructor(iterationId: number, sourceCommit: string | undefined, headSha: string) {
+    super(
+      sourceCommit
+        ? `iteration ${iterationId} is at ${sourceCommit} rather than the captured head ${headSha}`
+        : `iteration ${iterationId} has no source commit to match the captured head ${headSha}`,
+    );
+    this.name = "IterationHeadMismatchError";
+  }
+}
+
+function assertIterationAtHead(
+  iteration: { id: number; sourceRefCommit?: { commitId: string } | null },
+  headSha: string | undefined,
+): void {
+  const sourceCommit = iteration.sourceRefCommit?.commitId;
+  if (headSha && sourceCommit !== headSha) {
+    throw new IterationHeadMismatchError(iteration.id, sourceCommit, headSha);
+  }
+}
+
 export function truncatePRDescription(
   description: string,
   maxLength: number = ADO_MAX_PR_DESCRIPTION_LENGTH,
@@ -292,10 +314,15 @@ export class AzureDevOpsProvider implements GitProvider {
     return before && after ? before !== after : null;
   }
 
-  /** the delta up to `currentIterationId` when given (the one captured with the marker), else the latest */
+  /**
+   * the delta up to `currentIterationId` when given (the one captured with the marker), else the
+   * latest. with a captured `headSha` that iteration must be at it: a mismatch throws instead of
+   * returning null, so the caller cannot fall back to reading some other revision
+   */
   async getDiffSinceIteration(
     sinceIterationId: string,
     currentIterationId?: string,
+    headSha?: string,
   ): Promise<FilePatch[] | null> {
     const sinceId = parseInt(sinceIterationId, 10);
     if (Number.isNaN(sinceId)) return null;
@@ -313,6 +340,7 @@ export class AzureDevOpsProvider implements GitProvider {
           ? iterations.value[iterations.value.length - 1]
           : iterations.value.find((it) => String(it.id) === currentIterationId);
       if (!sinceIteration || !latestIteration) return null;
+      assertIterationAtHead(latestIteration, headSha);
       if (sinceIteration.id === latestIteration.id) return [];
 
       const sinceCommitId = sinceIteration.sourceRefCommit?.commitId;
@@ -365,7 +393,8 @@ export class AzureDevOpsProvider implements GitProvider {
       }
 
       return patches;
-    } catch {
+    } catch (err) {
+      if (err instanceof IterationHeadMismatchError) throw err;
       return null;
     }
   }
@@ -379,6 +408,8 @@ export class AzureDevOpsProvider implements GitProvider {
    * iteration's source commit rather than the moving branch. when the run captured a head sha
    * the iteration must carry that commit, or this throws instead of mixing revisions; the
    * branch read survives only for an iteration without a commit when no sha was ever known.
+   * a captured pin read at a commit also needs the iteration's merge base: the moving target
+   * tip is only the old side of a plain, uncaptured getDiff.
    */
   async getDiffAtIteration(pin: { iterationId?: string; headSha?: string }): Promise<FilePatch[]> {
     this.fileLineCache.clear();
@@ -405,17 +436,8 @@ export class AzureDevOpsProvider implements GitProvider {
       if (pin.iterationId === undefined) return [];
       throw new Error(`iteration ${pin.iterationId} is no longer on the pull request`);
     }
+    assertIterationAtHead(lastIteration, pin.headSha);
     const sourceCommit = lastIteration.sourceRefCommit?.commitId;
-    if (pin.headSha && !sourceCommit) {
-      throw new Error(
-        `iteration ${lastIteration.id} has no source commit to match the captured head ${pin.headSha}`,
-      );
-    }
-    if (pin.headSha && sourceCommit !== pin.headSha) {
-      throw new Error(
-        `iteration ${lastIteration.id} is at ${sourceCommit} rather than the captured head ${pin.headSha}`,
-      );
-    }
     const readNew = (path: string) =>
       sourceCommit
         ? this.getFileContentByCommit(path, sourceCommit)
@@ -423,6 +445,12 @@ export class AzureDevOpsProvider implements GitProvider {
     // the old side is the merge base, not the target tip: once the target moves
     // on, its tip would show the target's newer commits as this PR's deletions
     const mergeBase = lastIteration.commonRefCommit?.commitId;
+    const captured = pin.iterationId !== undefined || pin.headSha !== undefined;
+    if (captured && sourceCommit && !mergeBase) {
+      throw new Error(
+        `iteration ${lastIteration.id} has no merge base to diff its source commit against`,
+      );
+    }
     const readOld = (path: string) =>
       mergeBase
         ? this.getFileContentByCommit(path, mergeBase)

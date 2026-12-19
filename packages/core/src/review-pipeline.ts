@@ -127,8 +127,15 @@ export interface IncrementalState {
 export interface IncrementalStrategy {
   /** must not throw: a failed read means a full review. `enabled` is false when incremental review is off. */
   readState(metadata: PRMetadata, enabled: boolean): Promise<IncrementalState>;
-  /** the diff between two revisions; null when it cannot be computed */
-  getDiffSince(lastReviewed: string, current: string | null): Promise<FilePatch[] | null>;
+  /**
+   * the diff between two revisions; null when it cannot be computed. throws, rather than
+   * falling back, when `current` is not the head this run captured in `metadata`
+   */
+  getDiffSince(
+    lastReviewed: string,
+    current: string | null,
+    metadata: PRMetadata,
+  ): Promise<FilePatch[] | null>;
   /** summary comment options that record `current` as reviewed */
   marker(current: string): PostSummaryCommentOptions;
   /**
@@ -141,8 +148,14 @@ export interface IncrementalStrategy {
     current: string,
     metadata: PRMetadata,
   ): Promise<boolean | null>;
-  /** the whole PR's diff at `current` (the latest when null); without it the provider's getDiff runs */
-  getFullDiff?(current: string | null, metadata: PRMetadata): Promise<FilePatch[]>;
+  /**
+   * the whole PR's diff at `current` (the latest when null), with the revision it was read at
+   * so that one is rechecked before cleanup; without it the provider's getDiff runs
+   */
+  getFullDiff?(
+    current: string | null,
+    metadata: PRMetadata,
+  ): Promise<{ patches: FilePatch[]; revision: string | null }>;
   /** whether `current` is still the PR's latest revision; checked before old threads close. may throw */
   isStillCurrent?(current: string): Promise<boolean>;
 }
@@ -182,6 +195,8 @@ const FULL_REVIEW_EVERY = 5;
 interface ResolvedScope {
   scope: ReviewScope;
   patches: FilePatch[];
+  /** the revision the patches were read at, when known */
+  readAt: string | null;
 }
 
 async function detectTargetMerge(
@@ -211,12 +226,14 @@ async function resolveReviewScope(
   priorContext: PriorReviewContext | null,
 ): Promise<ResolvedScope> {
   const { provider, incremental } = platform;
-  const full = async (reason: string): Promise<ResolvedScope> => ({
-    scope: { mode: "full", reason },
-    patches: incremental.getFullDiff
-      ? await incremental.getFullDiff(current, metadata)
-      : await provider.getDiff(),
-  });
+  const full = async (reason: string): Promise<ResolvedScope> => {
+    const scope: ReviewScope = { mode: "full", reason };
+    if (!incremental.getFullDiff) {
+      return { scope, patches: await provider.getDiff(), readAt: current };
+    }
+    const { patches, revision } = await incremental.getFullDiff(current, metadata);
+    return { scope, patches, readAt: revision ?? current };
+  };
 
   if (!lastReviewed) {
     return full(platform.incrementalReview ? "first review" : "incremental review is off");
@@ -227,7 +244,7 @@ async function resolveReviewScope(
     return full(`${priorRuns} incremental reviews since the last whole-PR review`);
   }
 
-  const delta = await incremental.getDiffSince(lastReviewed, current);
+  const delta = await incremental.getDiffSince(lastReviewed, current, metadata);
   if (!delta) return full("the changes since the last review could not be computed");
 
   // a delta after a target merge carries the target's own changes, which are
@@ -236,7 +253,11 @@ async function resolveReviewScope(
     return full(`${metadata.targetBranch} was merged in since the last review`);
   }
 
-  return { scope: { mode: "incremental", reason: "re-review of new commits" }, patches: delta };
+  return {
+    scope: { mode: "incremental", reason: "re-review of new commits" },
+    patches: delta,
+    readAt: current,
+  };
 }
 
 /** the PR head moved, vanished or could not be rechecked while this run captured its inputs */
@@ -824,21 +845,20 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     return (await enforceRiskLabel(provider, risk, authorRisk)) ? 0 : 1;
   }
 
-  const { scope, patches: rawPatches } = await resolveReviewScope(
-    platform,
-    originalMetadata,
-    lastReviewed,
-    current,
-    priorContext,
-  );
+  const {
+    scope,
+    patches: rawPatches,
+    readAt,
+  } = await resolveReviewScope(platform, originalMetadata, lastReviewed, current, priorContext);
   // a full diff follows the PR's live endpoints, so a push during the read can mix revisions
   // with the pinned reads below; detect that before any remote write. pinned incremental
   // deltas and runs that never knew the head keep their existing handling
   if (scope.mode === "full" && originalMetadata.headSha) {
     await assertHeadUnchanged(provider, originalMetadata);
   }
-  if (current && incremental.isStillCurrent) {
-    await assertStillCurrent(incremental, current);
+  // a fallback full read picks its own revision when none was captured; that one is rechecked
+  if (readAt && incremental.isStillCurrent) {
+    await assertStillCurrent(incremental, readAt);
   }
 
   await provider.deleteExistingBotComments();

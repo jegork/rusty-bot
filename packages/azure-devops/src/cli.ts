@@ -86,30 +86,44 @@ export function iterationIncremental(provider: AzureDevOpsProvider): Incremental
           return { lastReviewed: null, current: null };
         }
       }
-      try {
-        const [lastReviewed, current] = await Promise.all([
-          provider.getLastReviewedIteration(),
-          provider.getLatestIterationId(),
-        ]);
-        return { lastReviewed, current };
-      } catch (err) {
-        log.warn({ err }, "failed to read iteration state, falling back to full review");
+      // the latest iteration is read on its own: a failed marker lookup only costs the delta
+      const [marker, latest] = await Promise.allSettled([
+        provider.getLastReviewedIteration(),
+        provider.getLatestIterationId(),
+      ]);
+      if (latest.status === "rejected") {
+        log.warn(
+          { err: latest.reason },
+          "failed to read iteration state, falling back to full review",
+        );
         return { lastReviewed: null, current: null };
       }
+      if (marker.status === "rejected") {
+        log.warn(
+          { err: marker.reason },
+          "failed to read the last reviewed iteration, falling back to a full review of the latest",
+        );
+      }
+      return {
+        lastReviewed: marker.status === "fulfilled" ? marker.value : null,
+        current: latest.value,
+      };
     },
-    // the delta stops at the iteration captured with the marker, not whatever is latest now
-    getDiffSince: (lastReviewed, current) =>
-      current
-        ? provider.getDiffSinceIteration(lastReviewed, current)
-        : provider.getDiffSinceIteration(lastReviewed),
+    // the delta stops at the iteration captured with the marker, which must be the captured head
+    getDiffSince: (lastReviewed, current, metadata) =>
+      provider.getDiffSinceIteration(lastReviewed, current ?? undefined, metadata.headSha),
     marker: (current) => ({ lastReviewedIteration: current }),
     targetMergedSince: (lastReviewed, current) =>
       provider.targetMergedSinceIteration(lastReviewed, current),
-    getFullDiff: (current, metadata) =>
-      provider.getDiffAtIteration({
-        ...(current && { iterationId: current }),
+    // without a captured iteration the latest one is pinned first, so it is the one rechecked
+    async getFullDiff(current, metadata) {
+      const revision = current ?? (await provider.getLatestIterationId());
+      const patches = await provider.getDiffAtIteration({
+        ...(revision && { iterationId: revision }),
         ...(metadata.headSha && { headSha: metadata.headSha }),
-      }),
+      });
+      return { patches, revision };
+    },
     isStillCurrent: async (current) => (await provider.getLatestIterationId()) === current,
   };
 }

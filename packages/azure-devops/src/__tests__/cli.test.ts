@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PRMetadata } from "@rusty-bot/core";
 import { AzureDevOpsProvider } from "../provider.js";
+import type * as ProviderModule from "../provider.js";
+import { runPrReview } from "@rusty-bot/core";
 import { buildPlatform, parseConfig } from "../cli.js";
 
 vi.mock("../provider.js", () => ({ AzureDevOpsProvider: vi.fn() }));
@@ -82,10 +84,22 @@ describe("buildPlatform", () => {
       });
     });
 
-    it("falls back to a full review, with no marker, when reading iterations throws", async () => {
+    it("falls back to a full review of the latest iteration when the marker lookup throws", async () => {
       useProvider({
         getLastReviewedIteration: vi.fn().mockRejectedValue(new Error("api down")),
         getLatestIterationId: vi.fn().mockResolvedValue("7"),
+      });
+
+      await expect(platform().incremental.readState(METADATA, true)).resolves.toEqual({
+        lastReviewed: null,
+        current: "7",
+      });
+    });
+
+    it("falls back to a full review, with no marker, when the latest iteration cannot be read", async () => {
+      useProvider({
+        getLastReviewedIteration: vi.fn().mockResolvedValue("6"),
+        getLatestIterationId: vi.fn().mockRejectedValue(new Error("api down")),
       });
 
       await expect(platform().incremental.readState(METADATA, true)).resolves.toEqual({
@@ -122,9 +136,9 @@ describe("buildPlatform", () => {
       useProvider({ getDiffSinceIteration });
       const { incremental } = platform();
 
-      await incremental.getDiffSince("6", null);
+      await incremental.getDiffSince("6", null, METADATA);
 
-      expect(getDiffSinceIteration).toHaveBeenCalledWith("6");
+      expect(getDiffSinceIteration).toHaveBeenCalledWith("6", undefined, undefined);
       expect(incremental.marker("7")).toEqual({ lastReviewedIteration: "7" });
     });
 
@@ -132,21 +146,32 @@ describe("buildPlatform", () => {
       const getDiffSinceIteration = vi.fn().mockResolvedValue([]);
       useProvider({ getDiffSinceIteration });
 
-      await platform().incremental.getDiffSince("6", "7");
+      await platform().incremental.getDiffSince("6", "7", { ...METADATA, headSha: "abc" });
 
-      expect(getDiffSinceIteration).toHaveBeenCalledWith("6", "7");
+      expect(getDiffSinceIteration).toHaveBeenCalledWith("6", "7", "abc");
     });
 
     it("reads the full diff at the captured iteration and head", async () => {
       const getDiffAtIteration = vi.fn().mockResolvedValue([]);
-      useProvider({ getDiffAtIteration });
+      const getLatestIterationId = vi.fn().mockResolvedValueOnce("9").mockResolvedValueOnce(null);
+      useProvider({ getDiffAtIteration, getLatestIterationId });
       const { incremental } = platform();
 
-      await incremental.getFullDiff?.("7", { ...METADATA, headSha: "abc" });
-      await incremental.getFullDiff?.(null, METADATA);
+      await expect(
+        incremental.getFullDiff?.("7", { ...METADATA, headSha: "abc" }),
+      ).resolves.toEqual({ patches: [], revision: "7" });
+      await expect(incremental.getFullDiff?.(null, METADATA)).resolves.toEqual({
+        patches: [],
+        revision: "9",
+      });
+      await expect(incremental.getFullDiff?.(null, METADATA)).resolves.toEqual({
+        patches: [],
+        revision: null,
+      });
 
       expect(getDiffAtIteration).toHaveBeenNthCalledWith(1, { iterationId: "7", headSha: "abc" });
-      expect(getDiffAtIteration).toHaveBeenNthCalledWith(2, {});
+      expect(getDiffAtIteration).toHaveBeenNthCalledWith(2, { iterationId: "9" });
+      expect(getDiffAtIteration).toHaveBeenNthCalledWith(3, {});
     });
 
     it("is still current only while the captured iteration is the latest", async () => {
@@ -208,6 +233,228 @@ describe("risk policy env fallback", () => {
       enabled: true,
       labelPrefix: "Risk/",
       requireLabel: false,
+    });
+  });
+});
+
+describe("iteration revision checks through the real adapter", () => {
+  const PR_URL = "https://dev.azure.com/acme/proj/_apis/git/repositories/repo/pullRequests/42";
+  const BOT = "<!-- rusty-bot-review -->";
+  const MARKED_THREAD = {
+    id: 1,
+    status: 1,
+    comments: [{ id: 1, content: `${BOT}\n<!-- rusty-bot:last-iteration:5 -->` }],
+  };
+  const EDIT = [{ changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
+
+  interface Iteration {
+    id: number;
+    sourceRefCommit?: { commitId: string };
+    commonRefCommit?: { commitId: string };
+  }
+
+  const at = (id: number, sha: string): Iteration => ({
+    id,
+    sourceRefCommit: { commitId: sha },
+    commonRefCommit: { commitId: "base" },
+  });
+
+  let world: {
+    head: string;
+    iterations: Iteration[];
+    changes: unknown[];
+    failIterationReads: number;
+    failThreadReads: number;
+    onChanges?: () => void;
+    allowWrites: boolean;
+  };
+  let writes: { method: string; url: string; body: string }[];
+
+  const ok = (body: unknown, text = JSON.stringify(body)) =>
+    ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: () => Promise.resolve(body),
+      text: () => Promise.resolve(text),
+      headers: new Headers(),
+    }) as Response;
+  const fail = (status: number) =>
+    ({
+      ok: false,
+      status,
+      statusText: "Error",
+      json: () => Promise.resolve({}),
+      text: () => Promise.resolve(""),
+      headers: new Headers(),
+    }) as Response;
+
+  function route(url: string, init?: RequestInit): Response {
+    const method = init?.method ?? "GET";
+    if (method !== "GET") {
+      writes.push({ method, url, body: typeof init?.body === "string" ? init.body : "" });
+      if (!world.allowWrites) throw new Error(`unexpected ${method} ${url}`);
+      return ok({});
+    }
+    if (url.startsWith(`${PR_URL}?`)) {
+      return ok({
+        pullRequestId: 42,
+        title: "feat: change",
+        description: "body",
+        sourceRefName: "refs/heads/feature",
+        targetRefName: "refs/heads/main",
+        lastMergeSourceCommit: { commitId: world.head },
+      });
+    }
+    if (url.startsWith(`${PR_URL}/iterations?`)) {
+      if (world.failIterationReads > 0) {
+        world.failIterationReads--;
+        return fail(500);
+      }
+      return ok({ value: [...world.iterations] });
+    }
+    if (url.includes("/changes?")) {
+      const changes = ok({ changeEntries: world.changes });
+      world.onChanges?.();
+      return changes;
+    }
+    if (url.startsWith(`${PR_URL}/threads?`)) {
+      if (world.failThreadReads > 0) {
+        world.failThreadReads--;
+        return fail(500);
+      }
+      return ok({ value: [MARKED_THREAD] });
+    }
+    const version = /versionDescriptor\.version=([^&]+)/.exec(url)?.[1];
+    // only the PR's own file exists; config and convention reads find nothing
+    if (url.includes("/items?") && url.includes("src%2Fa.ts") && version) {
+      return ok(null, `line from ${version}\n`);
+    }
+    return fail(404);
+  }
+
+  let RealProvider: typeof AzureDevOpsProvider;
+
+  beforeEach(async () => {
+    ({ AzureDevOpsProvider: RealProvider } =
+      await vi.importActual<typeof ProviderModule>("../provider.js"));
+    vi.mocked(AzureDevOpsProvider).mockImplementation(function (
+      this: AzureDevOpsProvider,
+      config: ConstructorParameters<typeof AzureDevOpsProvider>[0],
+    ) {
+      return new RealProvider(config);
+    });
+    vi.stubEnv("SYSTEM_PULLREQUEST_PULLREQUESTID", "42");
+    vi.stubEnv("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI", "https://dev.azure.com/acme/");
+    vi.stubEnv("SYSTEM_TEAMPROJECT", "proj");
+    vi.stubEnv("BUILD_REPOSITORY_NAME", "repo");
+    vi.stubEnv("SYSTEM_ACCESSTOKEN", "ado-token");
+    vi.stubEnv("BUILD_SOURCESDIRECTORY", undefined);
+    world = {
+      head: "shaA",
+      iterations: [at(5, "sha5"), at(7, "shaA")],
+      changes: EDIT,
+      failIterationReads: 0,
+      failThreadReads: 0,
+      allowWrites: false,
+    };
+    writes = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => route(url, init)),
+    );
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const platform = () => buildPlatform(parseConfig());
+  const metadata = (headSha: string) => ({ ...METADATA, headSha });
+  const itemReads = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.map(([url]) => url as string)
+      .filter((u) => u.includes("/items?"));
+
+  describe("incremental delta at the captured head", () => {
+    it("refuses a delta whose iteration is past the captured head, before reading any file", async () => {
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+
+      await expect(platform().incremental.getDiffSince("5", "7", metadata("shaA"))).rejects.toThrow(
+        /iteration 7 .*shaB.* captured head shaA/,
+      );
+      expect(itemReads()).toEqual([]);
+    });
+
+    it("reads a delta whose iteration is the captured head at that commit", async () => {
+      world.head = "shaB";
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+
+      const patches = await platform().incremental.getDiffSince("5", "7", metadata("shaB"));
+
+      expect(patches?.map((p) => p.path)).toEqual(["src/a.ts"]);
+      expect(patches?.[0]?.hunks.flatMap((h) => h.content.split("\n"))).toContain(
+        "+line from shaB",
+      );
+      expect(itemReads().every((u) => !u.includes("version=feature"))).toBe(true);
+    });
+
+    it("stops the run before any write when the delta's iteration is not the captured head", async () => {
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+
+      await expect(runPrReview(platform())).rejects.toThrow(/captured head shaA/);
+      expect(writes).toEqual([]);
+    });
+
+    it("records the matched iteration as reviewed when the delta is at the captured head", async () => {
+      world.head = "shaB";
+      world.iterations = [at(5, "sha5"), at(7, "shaB")];
+      world.changes = [];
+      world.allowWrites = true;
+
+      await expect(runPrReview(platform())).resolves.toBe(0);
+      expect(writes.map((w) => w.method)).toEqual(["PATCH", "POST"]);
+      expect(writes[1]?.body).toContain("rusty-bot:last-iteration:7");
+    });
+  });
+
+  describe("full-review fallback after a failed marker lookup", () => {
+    it("keeps the independently read latest iteration when only the marker lookup fails", async () => {
+      world.failThreadReads = 1;
+
+      await expect(platform().incremental.readState(metadata("shaA"), true)).resolves.toEqual({
+        lastReviewed: null,
+        current: "7",
+      });
+    });
+
+    it("stops before any write when iteration 8 lands during the fallback read", async () => {
+      world.failThreadReads = 1;
+      world.iterations = [at(7, "shaA")];
+      world.onChanges = () => world.iterations.push(at(8, "shaB"));
+
+      await expect(runPrReview(platform())).rejects.toThrow(/revision 7 is no longer the latest/);
+      expect(writes).toEqual([]);
+    });
+
+    it("rechecks the iteration the fallback read selected when no iteration was captured", async () => {
+      world.failThreadReads = 1;
+      world.failIterationReads = 1;
+      world.iterations = [at(7, "shaA")];
+      world.onChanges = () => world.iterations.push(at(8, "shaB"));
+
+      await expect(runPrReview(platform())).rejects.toThrow(/revision 7 is no longer the latest/);
+      expect(writes).toEqual([]);
+    });
+
+    it("reports the iteration a fallback full read selected", async () => {
+      const full = await platform().incremental.getFullDiff?.(null, metadata("shaA"));
+
+      expect(full?.revision).toBe("7");
+      expect(full?.patches.map((p) => p.path)).toEqual(["src/a.ts"]);
     });
   });
 });

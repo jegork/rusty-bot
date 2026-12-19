@@ -8,9 +8,11 @@ import { RustyOctokit } from "../octokit.js";
 import type { Octokit } from "octokit";
 import type { Finding, GitProvider, PriorReviewContext } from "@rusty-bot/core";
 import {
+  classifyDescription,
   encodePriorReviewContext,
   extractPriorReviewContext,
   isDiffIncomplete,
+  renderDescription,
 } from "@rusty-bot/core";
 
 /**
@@ -1656,4 +1658,107 @@ describe("GitHubProvider optional rechecks carry the caller's signal", () => {
 
     expect(signals).toEqual([undefined]);
   });
+});
+
+describe("GitHubProvider across a failed description write", () => {
+  const A = "a1".repeat(20);
+  const B = "b2".repeat(20);
+  const C = "c3".repeat(20);
+  // a body as the bot renders it for one revision
+  const generated = (sha: string, summary: string) =>
+    renderDescription(
+      {
+        summary,
+        beforeAfter: null,
+        impacts: [],
+        safety: null,
+        risks: [],
+        cleared: [],
+        verification: [],
+        diagram: null,
+        breakingChanges: [],
+        migrationNotes: null,
+      },
+      { stamp: { revision: sha, headSha: sha } },
+    ).markdown;
+
+  // one pull request whose state outlives each run's client: the body, the head and its comments
+  function statefulPullRequest(body: string) {
+    const state = { body, head: B, comments: [] as { id: number; body: string }[], failPatches: 1 };
+    const sent: string[] = [];
+    const json = (data: unknown, status = 200) =>
+      Promise.resolve(
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    const fetch = vi.fn((url: string, init: RequestInit) => {
+      const method = init.method ?? "GET";
+      const path = new URL(url).pathname;
+      sent.push(`${method} ${path}`);
+      if (path === "/repos/o/r/pulls/1" && method === "PATCH") {
+        if (state.failPatches-- > 0) return json({ message: "bad gateway" }, 502);
+        state.body = (JSON.parse(init.body as string) as { body: string }).body;
+        return json({});
+      }
+      if (path === "/repos/o/r/pulls/1") {
+        return json({
+          number: 1,
+          title: "feat: x",
+          body: state.body,
+          user: { login: "dev" },
+          head: { ref: "feature", sha: state.head },
+          base: { ref: "main" },
+          html_url: "https://example.invalid/pr/1",
+        });
+      }
+      if (path === "/repos/o/r/issues/1/comments" && method === "POST") {
+        const comment = {
+          id: state.comments.length + 1,
+          body: (JSON.parse(init.body as string) as { body: string }).body,
+        };
+        state.comments.push(comment);
+        return json(comment, 201);
+      }
+      if (path === "/repos/o/r/issues/1/comments") return json(state.comments);
+      return json({ message: "Not Found" }, 404);
+    });
+    // each run builds its own client, as each CI job does
+    const run = () =>
+      new GitHubProvider({
+        octokit: new RustyOctokit({ auth: "token", request: { fetch } }),
+        owner: "o",
+        repo: "r",
+        pullNumber: 1,
+      });
+    return { state, sent, run };
+  }
+
+  it(
+    "keeps body A when B's write fails while the summary records B, so C reads B and A",
+    { timeout: 15_000 },
+    async () => {
+      const atA = generated(A, "Written at A.");
+      const { state, sent, run } = statefulPullRequest(atA);
+
+      const atB = run();
+      const drafted = generated(B, "Written at B.");
+      await expect(atB.updatePRDescription(drafted)).rejects.toMatchObject({ status: 502 });
+      await atB.postSummaryComment("review", { lastReviewedSha: B });
+
+      expect(sent.filter((s) => s.startsWith("PATCH"))).toHaveLength(1);
+      expect(state.body).toBe(atA);
+
+      state.head = C;
+      const atC = run();
+      await expect(atC.getLastReviewedSha()).resolves.toBe(B);
+      const metadata = await atC.getPRMetadata();
+      expect(metadata.headSha).toBe(C);
+      expect(classifyDescription(metadata.description)).toMatchObject({
+        kind: "unchanged-generated",
+        stamp: { revision: A, headSha: A },
+      });
+    },
+  );
 });

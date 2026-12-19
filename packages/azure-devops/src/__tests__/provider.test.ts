@@ -2282,7 +2282,9 @@ describe("AzureDevOpsProvider iteration reads with missing file content", () => 
         const version = /versionDescriptor\.version=([^&]+)/.exec(url)?.[1] ?? "";
         const missing = files[`${path}@${version}`] as Missing | undefined;
         if (missing === "throw") throw new TypeError("fetch failed");
-        if (missing === 503) return mockFileContentResponse("", false);
+        if (missing === 503) {
+          return new Response("unavailable", { status: 503, statusText: "Service Unavailable" });
+        }
         return mockFileContentResponse(`${path} at ${version}\n`);
       }
       return mockFetchResponse({
@@ -2348,6 +2350,13 @@ describe("AzureDevOpsProvider iteration reads with missing file content", () => 
 
         expect(patches.map((p) => p.path)).toEqual(["src/ok.ts", "src/b.ts"]);
         expect(isDiffIncomplete(patches)).toBe(true);
+        // the fixture answers with a real 503, not a generic client error
+        const answers = await Promise.all(
+          (vi.mocked(fetch).mock.results as { value: Promise<Response> | undefined }[]).map(
+            async (r) => (await r.value?.catch(() => undefined))?.status,
+          ),
+        );
+        if (Object.values(files(newSide, oldSide)).includes(503)) expect(answers).toContain(503);
       });
 
       it("leaves an addition, which has no old side to read, unmarked", async () => {

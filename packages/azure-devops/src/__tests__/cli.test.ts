@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PRMetadata } from "@rusty-bot/core";
 import { AzureDevOpsProvider } from "../provider.js";
 import type * as ProviderModule from "../provider.js";
-import { isDiffIncomplete, runPrReview } from "@rusty-bot/core";
+import {
+  classifyDescription,
+  generatePRDescription,
+  isDiffIncomplete,
+  runPrReview,
+} from "@rusty-bot/core";
 import { buildPlatform, parseConfig } from "../cli.js";
 
 vi.mock("../provider.js", () => ({ AzureDevOpsProvider: vi.fn() }));
@@ -256,6 +261,18 @@ describe("iteration revision checks through the real adapter", () => {
     comments: [{ id: 1, content: `${BOT}\n<!-- rusty-bot:last-iteration:5 -->` }],
   };
   const EDIT = [{ changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
+  const BRIEFING = {
+    summary: "Changes the a module.",
+    beforeAfter: null,
+    impacts: [],
+    safety: null,
+    risks: [],
+    cleared: [],
+    verification: [],
+    diagram: null,
+    breakingChanges: [],
+    migrationNotes: null,
+  };
 
   interface Iteration {
     id: number;
@@ -304,6 +321,26 @@ describe("iteration revision checks through the real adapter", () => {
 
   function route(url: string, init?: RequestInit): Response {
     const method = init?.method ?? "GET";
+    // the description writer's model, answered offline with a fixed briefing
+    if (url.startsWith("https://openrouter.ai/")) {
+      return new Response(
+        JSON.stringify({
+          id: "c",
+          object: "chat.completion",
+          created: 0,
+          model: "m",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: JSON.stringify(BRIEFING) },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     if (method !== "GET") {
       writes.push({ method, url, body: typeof init?.body === "string" ? init.body : "" });
       if (!world.allowWrites) throw new Error(`unexpected ${method} ${url}`);
@@ -427,6 +464,56 @@ describe("iteration revision checks through the real adapter", () => {
       expect(isDiffIncomplete(writer?.patches ?? [])).toBe(true);
       expect(writer?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
       expect(review?.patches.map((p) => p.path)).toEqual(["src/a.ts", "src/gone.ts"]);
+    });
+
+    it("has the real writer stamp an omission partial, leaving the review's read as it was", async () => {
+      vi.stubEnv("RUSTY_LLM_MODEL", "openrouter/test/model");
+      vi.stubEnv("OPENROUTER_API_KEY", "offline");
+      world.changes = [
+        ...EDIT,
+        { changeType: "edit", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+      ];
+      const { incremental, provider } = platform();
+      const review = await incremental.getFullDiff?.("7", metadata("shaA"));
+      const writer = await incremental.readWriterBaseline?.(
+        "7",
+        metadata("shaA"),
+        new AbortController().signal,
+      );
+
+      const result = await generatePRDescription(
+        writer?.patches ?? [],
+        {
+          ...metadata("shaA"),
+          id: "42",
+          title: "feat: change",
+          description: "",
+          author: "dev",
+          sourceBranch: "feature",
+          targetBranch: "main",
+          url: "https://example.invalid/pr/42",
+        },
+        undefined,
+        {
+          // the world's head is labelled shaA; a stamp needs a real hex sha
+          stamp: { revision: "7", headSha: "ab12".repeat(10) },
+          incompleteInput: isDiffIncomplete(writer?.patches ?? []),
+          ...(provider.maxDescriptionLength !== undefined && {
+            maxLength: provider.maxDescriptionLength,
+          }),
+        },
+      );
+
+      expect(result.markdown).toContain("Changes the a module.");
+      expect(result.markdown.split("\n")[0]).toMatch(/ partial=1 /);
+      expect(classifyDescription(result.markdown)).toMatchObject({
+        kind: "unchanged-generated",
+        partial: true,
+      });
+      // the review's own read of the same iteration is untouched by the writer's mark
+      expect(writer?.patches).toEqual(review?.patches);
+      expect(isDiffIncomplete(review?.patches ?? [])).toBe(true);
+      expect(writes).toEqual([]);
     });
 
     it("refuses an iteration that is no longer the captured head", async () => {

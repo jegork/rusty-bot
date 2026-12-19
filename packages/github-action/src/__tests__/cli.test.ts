@@ -389,15 +389,24 @@ describe("buildPlatform", () => {
     ]);
   });
 
-  it("tracks reviewed revisions by head sha", async () => {
+  it("tracks reviewed revisions by head sha and checks merge bases against the target branch", async () => {
     const getLastReviewedSha = vi.fn().mockResolvedValue("old");
-    useProvider({ getLastReviewedSha });
+    const getMergeBase = vi
+      .fn()
+      .mockResolvedValueOnce("base")
+      .mockResolvedValueOnce("base")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("base");
+    useProvider({ getLastReviewedSha, getMergeBase });
     const { incremental } = buildPlatform(makeActionConfig());
+    const meta = { headSha: "new", targetBranch: "main" } as PRMetadata;
 
-    const state = await incremental.readState({ headSha: "new" } as PRMetadata, true);
+    const state = await incremental.readState(meta, true);
 
     expect(state).toEqual({ lastReviewed: "old", current: "new" });
     expect(incremental.marker("new")).toEqual({ lastReviewedSha: "new" });
+    await expect(incremental.targetMergedSince?.("old", "new", meta)).resolves.toBe(false);
+    await expect(incremental.targetMergedSince?.("old", "new", meta)).resolves.toBeNull();
   });
 
   it("always offers the github ticket provider, and jira and linear only when configured", () => {

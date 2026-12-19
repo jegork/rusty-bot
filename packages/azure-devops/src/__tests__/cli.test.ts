@@ -129,12 +129,19 @@ describe("buildPlatform", () => {
     });
 
     it("checks for a target merge between the two iterations", async () => {
-      const targetMergedSinceIteration = vi.fn().mockResolvedValue(true);
+      const targetMergedSinceIteration = vi
+        .fn()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("api down"));
       useProvider({ targetMergedSinceIteration });
+      const { incremental } = platform();
 
-      await expect(platform().incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(
-        true,
-      );
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(true);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBe(false);
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).resolves.toBeNull();
+      await expect(incremental.targetMergedSince?.("6", "9", METADATA)).rejects.toThrow("api down");
       expect(targetMergedSinceIteration).toHaveBeenCalledWith("6", "9");
     });
   });

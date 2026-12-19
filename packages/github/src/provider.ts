@@ -278,7 +278,7 @@ export class GitHubProvider implements GitProvider {
         per_page: 1,
       });
       const sha = (data as { merge_base_commit?: { sha?: unknown } }).merge_base_commit?.sha;
-      return typeof sha === "string" ? sha : null;
+      return typeof sha === "string" && sha.length > 0 ? sha : null;
     } catch (err) {
       log.warn({ err, ref, otherRef }, "could not resolve merge base");
       return null;

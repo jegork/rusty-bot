@@ -52,7 +52,7 @@ export const GitLabRepositoryCompareSchema = z.object({
 });
 
 export const GitLabCommitRefSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1),
 });
 
 export const GitLabNoteSchema = z.object({

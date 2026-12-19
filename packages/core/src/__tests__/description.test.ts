@@ -789,6 +789,8 @@ describe("claimsCheckOutcome", () => {
     "I ran the tests.",
     "We ran the tests.",
     "Ran pnpm test.",
+    "Tests passed when run locally.",
+    "The build failed when run on CI.",
   ])("treats %j as a claim that a check ran", (text) => {
     expect(claimsCheckOutcome(text)).toBe(true);
   });
@@ -805,6 +807,9 @@ describe("claimsCheckOutcome", () => {
     "The migration check fails when the schema is missing",
     "Check that the loader test passes.",
     "Test the empty body case.",
+    "Test failing builds with a stub.",
+    "The runner records whether CI ran the tests.",
+    "The lint check passes when no rule is broken.",
   ])("does not treat %j as a claim", (text) => {
     expect(claimsCheckOutcome(text)).toBe(false);
   });

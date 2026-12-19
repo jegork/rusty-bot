@@ -1076,6 +1076,7 @@ describe("runPrReview title and description", () => {
     "I ran the tests.",
     "We ran the tests.",
     "Ran pnpm test.",
+    "Tests passed when run locally.",
   ])("never publishes an incremental draft whose only summary is %j", async (summary) => {
     const { MockLanguageModelV3 } = await import("ai/test");
     const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");

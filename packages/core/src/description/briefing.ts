@@ -54,14 +54,22 @@ export interface BriefingDrops {
 
 const CHECK_NOUN =
   "(?:(?:unit|integration|e2e|end-to-end)\\s+)?(?:tests?|specs?|suites?|ci|builds?|checks?|lint(?:ing|er)?|pipelines?|typechecks?|test\\s+runs?)";
-const OUTCOME =
-  "(?:pass(?:es|ed)?|fail(?:s|ed)?|succeed(?:s|ed)?|ran|broke|breaks?|(?:is|are|was|were|been|be|went|turned|stays?|remains?)\\s+(?:run|green|red|broken|passing|failing|successful|clean))";
+const STATE = "(?:run|green|red|broken|passing|failing|successful|clean)";
+// a past outcome reports a run that happened; a present one can describe how a check behaves
+const PAST_OUTCOME = `(?:passed|failed|succeeded|ran|broke|(?:was|were|been|went|turned)\\s+${STATE})`;
+const PRESENT_OUTCOME = `(?:pass(?:es)?|fail(?:s)?|succeed(?:s)?|breaks?|(?:is|are|be|stays?|remains?)\\s+${STATE})`;
 // a verb followed by an object ("passes flags to vite") describes behavior, not a result
-const AFTER_OUTCOME =
-  "(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|against|and|but|so|as|here|there|today|too|also|anymore|yet)\\b)";
-// up to four words between subject and verb, none of them a modal that makes it hypothetical
-const GAP = "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to)\\b)[\\w'-]+){0,4}?";
-const OUTCOME_CLAIM = new RegExp(`\\b${CHECK_NOUN}\\b${GAP}\\s+${OUTCOME}${AFTER_OUTCOME}`, "i");
+const AFTER_WORDS =
+  "locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|against|and|but|so|as|here|there|today|too|also|anymore|yet";
+const afterOutcome = (extra: string) =>
+  `(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:${AFTER_WORDS}${extra})\\b)`;
+// "passed when run locally" reports a run; "fails when the schema is missing" describes behavior
+const OUTCOME = `(?:${PAST_OUTCOME}${afterOutcome("|when")}|${PRESENT_OUTCOME}${afterOutcome("")})`;
+// up to four words between subject and verb, none of them a modal that makes it hypothetical or a
+// word that starts another clause, so the verb belongs to the check it follows
+const GAP =
+  "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to|when|if|whether|because|that|which|while|unless|and|but|so|where|until|once|since)\\b)[\\w'-]+){0,4}?";
+const OUTCOME_CLAIM = new RegExp(`\\b${CHECK_NOUN}\\b${GAP}\\s+${OUTCOME}`, "i");
 const RESULT_ADJECTIVE = new RegExp(
   `\\b(?:passing|failing|green|successful|broken)\\s+${CHECK_NOUN}\\b`,
   "i",
@@ -69,7 +77,7 @@ const RESULT_ADJECTIVE = new RegExp(
 // "check passed" and "test passed" open with a noun, not an imperative, so a result word right
 // after the verb disqualifies the instruction reading
 const INSTRUCTION =
-  /^\s*(?:please\s+)?(?:verify|confirm|check|ensure|make sure|run|rerun|re-run|see|try|watch|look|test|wait)\b(?!\s+(?:pass|fail|succeed|ran|broke|is|are|was|were|has|have)\w*\b)/i;
+  /^\s*(?:please\s+)?(?:verify|confirm|check|ensure|make sure|run|rerun|re-run|see|try|watch|look|test|wait)\b(?!\s+(?:pass|passes|passed|fail|fails|failed|succeed|succeeds|succeeded|ran|broke|is|are|was|were|has|have)\b)/i;
 // "ran pnpm test", "I ran the tests", "we have run the suite": a report that something was run
 const RAN_REPORT = new RegExp(
   `(?:^\\s*|\\b(?:i|we|i've|we've|they|ci|the bot)\\s+)(?:ran|re-?ran|executed|(?:have|has|had)\\s+run)\\b(?:\\s+[\\w@./'-]+){0,3}?\\s+${CHECK_NOUN}\\b`,
@@ -86,9 +94,11 @@ function splitSentences(text: string): string[] {
 
 function sentenceClaims(sentence: string): boolean {
   if (INSTRUCTION.test(sentence)) return false;
-  if (RESULT_ADJECTIVE.test(sentence) || RAN_REPORT.test(sentence)) return true;
-  const match = OUTCOME_CLAIM.exec(sentence);
-  return match !== null && !HYPOTHETICAL.test(sentence.slice(0, match.index));
+  if (RESULT_ADJECTIVE.test(sentence)) return true;
+  // "records whether CI ran the tests" asks about a run rather than reporting one
+  const stated = (match: RegExpExecArray | null) =>
+    match !== null && !HYPOTHETICAL.test(sentence.slice(0, match.index));
+  return stated(RAN_REPORT.exec(sentence)) || stated(OUTCOME_CLAIM.exec(sentence));
 }
 
 /**

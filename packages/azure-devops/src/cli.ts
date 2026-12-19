@@ -75,6 +75,13 @@ export function parseConfig(): {
   };
 }
 
+// stops a run whose diff would be read at an iteration it never captured and cannot recheck
+function unpinnable(): Error {
+  return new Error(
+    "there is no iteration to pin the diff to; stopping instead of reading an unchecked revision",
+  );
+}
+
 export function iterationIncremental(provider: AzureDevOpsProvider): IncrementalStrategy {
   return {
     async readState(_metadata, enabled) {
@@ -109,17 +116,21 @@ export function iterationIncremental(provider: AzureDevOpsProvider): Incremental
         current: latest.value,
       };
     },
-    // the delta stops at the iteration captured with the marker, which must be the captured head
-    getDiffSince: (lastReviewed, current, metadata) =>
-      provider.getDiffSinceIteration(lastReviewed, current ?? undefined, metadata.headSha),
+    // the delta stops at the iteration captured with the marker, which must be the captured head;
+    // without one the adapter would pick the latest itself, which nothing would then recheck
+    async getDiffSince(lastReviewed, current, metadata) {
+      if (!current) throw unpinnable();
+      return provider.getDiffSinceIteration(lastReviewed, current, metadata.headSha);
+    },
     marker: (current) => ({ lastReviewedIteration: current }),
     targetMergedSince: (lastReviewed, current) =>
       provider.targetMergedSinceIteration(lastReviewed, current),
     // without a captured iteration the latest one is pinned first, so it is the one rechecked
     async getFullDiff(current, metadata) {
       const revision = current ?? (await provider.getLatestIterationId());
+      if (!revision) throw unpinnable();
       const patches = await provider.getDiffAtIteration({
-        ...(revision && { iterationId: revision }),
+        iterationId: revision,
         ...(metadata.headSha && { headSha: metadata.headSha }),
       });
       return { patches, revision };

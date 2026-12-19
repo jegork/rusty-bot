@@ -131,14 +131,16 @@ describe("buildPlatform", () => {
       });
     });
 
-    it("diffs by iteration and marks the iteration as reviewed", async () => {
+    it("refuses a delta with no captured iteration and marks the iteration as reviewed", async () => {
       const getDiffSinceIteration = vi.fn().mockResolvedValue([]);
       useProvider({ getDiffSinceIteration });
       const { incremental } = platform();
 
-      await incremental.getDiffSince("6", null, METADATA);
+      await expect(incremental.getDiffSince("6", null, METADATA)).rejects.toThrow(
+        /no iteration to pin/,
+      );
 
-      expect(getDiffSinceIteration).toHaveBeenCalledWith("6", undefined, undefined);
+      expect(getDiffSinceIteration).not.toHaveBeenCalled();
       expect(incremental.marker("7")).toEqual({ lastReviewedIteration: "7" });
     });
 
@@ -164,14 +166,13 @@ describe("buildPlatform", () => {
         patches: [],
         revision: "9",
       });
-      await expect(incremental.getFullDiff?.(null, METADATA)).resolves.toEqual({
-        patches: [],
-        revision: null,
-      });
+      await expect(incremental.getFullDiff?.(null, METADATA)).rejects.toThrow(
+        /no iteration to pin/,
+      );
 
       expect(getDiffAtIteration).toHaveBeenNthCalledWith(1, { iterationId: "7", headSha: "abc" });
       expect(getDiffAtIteration).toHaveBeenNthCalledWith(2, { iterationId: "9" });
-      expect(getDiffAtIteration).toHaveBeenNthCalledWith(3, {});
+      expect(getDiffAtIteration).toHaveBeenCalledTimes(2);
     });
 
     it("is still current only while the captured iteration is the latest", async () => {
@@ -264,6 +265,9 @@ describe("iteration revision checks through the real adapter", () => {
     iterations: Iteration[];
     changes: unknown[];
     failIterationReads: number;
+    // iteration reads that see an empty list before the real one appears
+    emptyIterationReads: number;
+    marked: boolean;
     failThreadReads: number;
     onChanges?: () => void;
     allowWrites: boolean;
@@ -311,6 +315,10 @@ describe("iteration revision checks through the real adapter", () => {
         world.failIterationReads--;
         return fail(500);
       }
+      if (world.emptyIterationReads > 0) {
+        world.emptyIterationReads--;
+        return ok({ value: [] });
+      }
       return ok({ value: [...world.iterations] });
     }
     if (url.includes("/changes?")) {
@@ -323,7 +331,7 @@ describe("iteration revision checks through the real adapter", () => {
         world.failThreadReads--;
         return fail(500);
       }
-      return ok({ value: [MARKED_THREAD] });
+      return ok({ value: world.marked ? [MARKED_THREAD] : [] });
     }
     const version = /versionDescriptor\.version=([^&]+)/.exec(url)?.[1];
     // only the PR's own file exists; config and convention reads find nothing
@@ -355,6 +363,8 @@ describe("iteration revision checks through the real adapter", () => {
       iterations: [at(5, "sha5"), at(7, "shaA")],
       changes: EDIT,
       failIterationReads: 0,
+      emptyIterationReads: 0,
+      marked: true,
       failThreadReads: 0,
       allowWrites: false,
     };
@@ -455,6 +465,55 @@ describe("iteration revision checks through the real adapter", () => {
 
       expect(full?.revision).toBe("7");
       expect(full?.patches.map((p) => p.path)).toEqual(["src/a.ts"]);
+    });
+  });
+
+  describe("an iteration that cannot be pinned", () => {
+    const changeReads = () =>
+      vi
+        .mocked(fetch)
+        .mock.calls.map(([url]) => url as string)
+        .filter((u) => u.includes("/changes?"));
+
+    it("refuses a full read when the latest iteration cannot be pinned, before reading the diff", async () => {
+      world.emptyIterationReads = 1;
+      world.iterations = [at(7, "shaA")];
+
+      await expect(platform().incremental.getFullDiff?.(null, metadata("shaA"))).rejects.toThrow(
+        /no iteration to pin/,
+      );
+      expect(changeReads()).toEqual([]);
+    });
+
+    it("stops the run before any write when iterations appear only after an empty read", async () => {
+      world.marked = false;
+      world.emptyIterationReads = 2;
+      world.iterations = [at(7, "shaA")];
+      world.onChanges = () => world.iterations.push(at(8, "shaB"));
+
+      await expect(runPrReview(platform())).rejects.toThrow(/no iteration to pin/);
+      expect(changeReads()).toEqual([]);
+      expect(writes).toEqual([]);
+    });
+
+    it("refuses an unpinned delta from a marker when the latest iteration read is empty", async () => {
+      world.emptyIterationReads = 1;
+      world.iterations = [at(5, "sha5"), at(7, "shaA")];
+
+      await expect(
+        platform().incremental.getDiffSince("5", null, metadata("shaA")),
+      ).rejects.toThrow(/no iteration to pin/);
+      expect(changeReads()).toEqual([]);
+    });
+
+    it("stops the run before any write when a marker meets an empty latest read", async () => {
+      world.emptyIterationReads = 1;
+      world.iterations = [at(5, "sha5"), at(7, "shaA")];
+      world.onChanges = () => world.iterations.push(at(8, "shaB"));
+
+      await expect(runPrReview(platform())).rejects.toThrow(/no iteration to pin/);
+      expect(changeReads()).toEqual([]);
+      expect(writes).toEqual([]);
     });
   });
 });

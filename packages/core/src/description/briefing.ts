@@ -58,7 +58,7 @@ const OUTCOME =
   "(?:pass(?:es|ed)?|fail(?:s|ed)?|succeed(?:s|ed)?|ran|broke|breaks?|(?:is|are|was|were|been|be|went|turned|stays?|remains?)\\s+(?:run|green|red|broken|passing|failing|successful|clean))";
 // a verb followed by an object ("passes flags to vite") describes behavior, not a result
 const AFTER_OUTCOME =
-  "(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|when|against|and|but|so|as|here|there|today|too|also|anymore|yet)\\b)";
+  "(?=\\s*$|\\s*[.,;:!?)\\]]|\\s+(?:locally|now|again|successfully|cleanly|fine|everywhere|reliably|consistently|in|on|with|under|after|for|because|due|without|against|and|but|so|as|here|there|today|too|also|anymore|yet)\\b)";
 // up to four words between subject and verb, none of them a modal that makes it hypothetical
 const GAP = "(?:\\s+(?!(?:should|could|would|might|may|must|can|will|to)\\b)[\\w'-]+){0,4}?";
 const OUTCOME_CLAIM = new RegExp(`\\b${CHECK_NOUN}\\b${GAP}\\s+${OUTCOME}${AFTER_OUTCOME}`, "i");
@@ -66,8 +66,15 @@ const RESULT_ADJECTIVE = new RegExp(
   `\\b(?:passing|failing|green|successful|broken)\\s+${CHECK_NOUN}\\b`,
   "i",
 );
+// "check passed" and "test passed" open with a noun, not an imperative, so a result word right
+// after the verb disqualifies the instruction reading
 const INSTRUCTION =
-  /^\s*(?:please\s+)?(?:verify|confirm|check|ensure|make sure|run|rerun|re-run|see|try|watch|look|test|wait)\b/i;
+  /^\s*(?:please\s+)?(?:verify|confirm|check|ensure|make sure|run|rerun|re-run|see|try|watch|look|test|wait)\b(?!\s+(?:pass|fail|succeed|ran|broke|is|are|was|were|has|have)\w*\b)/i;
+// "ran pnpm test", "I ran the tests", "we have run the suite": a report that something was run
+const RAN_REPORT = new RegExp(
+  `(?:^\\s*|\\b(?:i|we|i've|we've|they|ci|the bot)\\s+)(?:ran|re-?ran|executed|(?:have|has|had)\\s+run)\\b(?:\\s+[\\w@./'-]+){0,3}?\\s+${CHECK_NOUN}\\b`,
+  "i",
+);
 const HYPOTHETICAL =
   /\b(?:if|when|whenever|unless|until|once|whether|before)\s+(?:[\w'-]+\s+){0,3}$/i;
 
@@ -79,7 +86,7 @@ function splitSentences(text: string): string[] {
 
 function sentenceClaims(sentence: string): boolean {
   if (INSTRUCTION.test(sentence)) return false;
-  if (RESULT_ADJECTIVE.test(sentence)) return true;
+  if (RESULT_ADJECTIVE.test(sentence) || RAN_REPORT.test(sentence)) return true;
   const match = OUTCOME_CLAIM.exec(sentence);
   return match !== null && !HYPOTHETICAL.test(sentence.slice(0, match.index));
 }

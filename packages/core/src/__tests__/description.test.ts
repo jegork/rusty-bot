@@ -784,6 +784,11 @@ describe("claimsCheckOutcome", () => {
     "The build fails on Windows.",
     "Lint succeeded",
     "Passing tests confirm the fix.",
+    "Check passed.",
+    "Test passed.",
+    "I ran the tests.",
+    "We ran the tests.",
+    "Ran pnpm test.",
   ])("treats %j as a claim that a check ran", (text) => {
     expect(claimsCheckOutcome(text)).toBe(true);
   });
@@ -797,6 +802,9 @@ describe("claimsCheckOutcome", () => {
     "If tests fail, the job retries.",
     "Adds a test for the empty body case.",
     "Whitespace-only PR bodies now qualify for generation.",
+    "The migration check fails when the schema is missing",
+    "Check that the loader test passes.",
+    "Test the empty body case.",
   ])("does not treat %j as a claim", (text) => {
     expect(claimsCheckOutcome(text)).toBe(false);
   });

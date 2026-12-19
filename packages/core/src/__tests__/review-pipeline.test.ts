@@ -1071,6 +1071,62 @@ describe("runPrReview title and description", () => {
   });
 
   it.each([
+    "Check passed.",
+    "Test passed.",
+    "I ran the tests.",
+    "We ran the tests.",
+    "Ran pnpm test.",
+  ])("never publishes an incremental draft whose only summary is %j", async (summary) => {
+    const { MockLanguageModelV3 } = await import("ai/test");
+    const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+    mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);
+    vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+    const answer = JSON.stringify({
+      summary,
+      beforeAfter: null,
+      impacts: [],
+      safety: null,
+      risks: [],
+      cleared: [],
+      verification: [],
+      diagram: null,
+      breakingChanges: [],
+      migrationNotes: null,
+    });
+    mocks.resolveModel.mockReturnValue(
+      new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text" as const, text: answer }],
+          finishReason: { unified: "stop" as const, raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+            outputTokens: { total: 1, text: 1, reasoning: undefined },
+          },
+          warnings: [],
+        }),
+      }),
+    );
+    const prior = "<!-- rusty-bot-description -->\n\nOld briefing.";
+    const provider = makeProvider({
+      getLastReviewedSha: vi.fn().mockResolvedValue("old"),
+      getDiffSinceSha: vi.fn().mockResolvedValue([PATCH]),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: prior }),
+    });
+
+    await expect(runPrReview(makePlatform(provider, { generateDescription: true }))).resolves.toBe(
+      0,
+    );
+
+    expect(provider.getDiffSinceSha).toHaveBeenCalledWith("old", HEAD);
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    const [patches, , existing, options] = mocks.generatePRDescription.mock.calls[0];
+    expect(patches).toEqual([PATCH]);
+    expect(existing).toBe(prior);
+    expect(options.incremental).toBe(true);
+    expect(provider.updatePRDescription).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ["an empty", ""],
     ["a previously generated", "<!-- rusty-bot-description -->\n\nOld briefing."],
   ])(

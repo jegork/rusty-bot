@@ -631,3 +631,85 @@ describe("request budget gating in baseCall", () => {
     );
   });
 });
+
+const { ToolCache } = await import("../agent/tool-cache.js");
+const { createSearchCodeTool } = await import("../agent/tools.js");
+
+describe("generatePRDescription tool loop call shape", () => {
+  const patches = [
+    {
+      path: "src/a.ts",
+      hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, content: "+x" }],
+      additions: 30,
+      deletions: 0,
+      isBinary: false,
+    },
+  ];
+  const meta = {
+    id: "1",
+    title: "t",
+    description: "",
+    author: "dev",
+    sourceBranch: "feat/x",
+    targetBranch: "main",
+    url: "https://example.test/pr/1",
+  };
+
+  function investigation() {
+    const cache = new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode: async () => [],
+      getFileContent: async () => null,
+    });
+    return {
+      approximate: false,
+      getFileContent: async () => null,
+      peekGraph: () => null,
+      tools: {
+        searchScope: "pr-head" as const,
+        pinned: true,
+        searchCode: () => createSearchCodeTool(cache),
+        getFileContext: () => null,
+        exploreCode: () => null,
+        findSymbol: () => null,
+        gitHistory: () => null,
+      },
+    };
+  }
+
+  const answer = { summary: "s", fileChanges: [], breakingChanges: [], migrationNotes: null };
+
+  it.each([
+    ["native", "openai/gpt-x", true],
+    ["injected", "ollama/llama3", false],
+  ])(
+    "%s: keeps temperature, the abort signal and the optional lane, and reserves the last round",
+    async (_mode, model, native) => {
+      vi.stubEnv("RUSTY_LLM_MODEL", model);
+      vi.stubEnv("RUSTY_DESCRIPTION_TEMPERATURE", "0.3");
+      generateText.mockResolvedValue(
+        native ? fakeResult({ output: answer }) : fakeResult({ text: JSON.stringify(answer) }),
+      );
+      const abort = new AbortController();
+
+      await withRequestBudget(async () => {
+        await generatePRDescription(patches, meta, "", {
+          maxSteps: 4,
+          abortSignal: abort.signal,
+          investigation: investigation(),
+        });
+      });
+
+      const call = lastCall() as Record<string, any>;
+      expect(call.temperature).toBe(0.3);
+      expect(call.abortSignal).toBe(abort.signal);
+      expect(Object.keys(call.tools)).toEqual(["searchCode"]);
+      expect(Boolean(call.output)).toBe(native);
+      // wrapped by the request budget, so every round waits in the optional lane
+      expect(call.model).not.toEqual({ modelId: "fake" });
+      expect(call.prepareStep({ stepNumber: 2 })).toBeUndefined();
+      expect(call.prepareStep({ stepNumber: 3 })).toEqual({ toolChoice: "none", activeTools: [] });
+    },
+  );
+});

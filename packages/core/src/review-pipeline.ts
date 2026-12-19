@@ -1,6 +1,16 @@
 import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { STRUCTURED_OUTPUT_VALIDATION_ERROR_ID } from "./agent/generate.js";
-import { createInvestigationContext } from "./agent/investigation-context.js";
+import {
+  createInvestigationContext,
+  type InvestigationContext,
+} from "./agent/investigation-context.js";
+import {
+  createExploreCodeTool,
+  createFindSymbolTool,
+  createGetFileContextTool,
+  createGitHistoryTool,
+  createSearchCodeTool,
+} from "./agent/tools.js";
 import { runCascadeReview, runMultiCallReview } from "./agent/multi-call.js";
 import type { MultiCallReviewOptions } from "./agent/multi-call.js";
 import { buildPriorContextFromReview } from "./agent/prior-context.js";
@@ -18,6 +28,12 @@ import {
 } from "./agent/risk.js";
 import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
+import { resolveDescriptionBudget, type DescriptionBudget } from "./description/budget.js";
+import {
+  describeCommitRange,
+  untilAborted,
+  type DescriptionToolFactories,
+} from "./description/investigate.js";
 import {
   generatePRDescription,
   isBotGeneratedDescription,
@@ -450,7 +466,6 @@ async function resolveRiskPolicy(
 }
 
 const TITLE_GENERATION_TIMEOUT_MS = 30_000;
-const DESCRIPTION_GENERATION_TIMEOUT_MS = 60_000;
 
 type OptionalOperation =
   "title-draft" | "title-publish" | "description-draft" | "description-publish";
@@ -654,12 +669,39 @@ async function publishTitle(
   }
 }
 
+// the writer may only build these tools, each over a resource the run already owns. reads
+// count as pinned only when they come from the head commit itself, whatever the search scope
+function buildDescriptionToolFactories(
+  investigation: InvestigationContext,
+): DescriptionToolFactories {
+  const { toolCache, gitHistory } = investigation;
+  const pinned = !toolCache.approximate;
+  const graph = () => (pinned ? investigation.peekGraph() : null);
+  return {
+    searchScope: toolCache.scope,
+    pinned,
+    searchCode: () => createSearchCodeTool(toolCache),
+    getFileContext: () => (pinned ? createGetFileContextTool(toolCache) : null),
+    exploreCode: () => {
+      const g = graph();
+      return g ? createExploreCodeTool(toolCache, g) : null;
+    },
+    findSymbol: () => {
+      const g = graph();
+      return g ? createFindSymbolTool(toolCache, g) : null;
+    },
+    gitHistory: () => (gitHistory ? createGitHistoryTool(gitHistory) : null),
+  };
+}
+
 async function draftDescription(
   platform: ReviewPlatform,
   patches: FilePatch[],
   originalMetadata: PRMetadata,
   incremental: boolean,
   investigation: DescriptionInvestigationView,
+  ticketsPromise: Promise<{ tickets: TicketInfo[] }>,
+  budget: DescriptionBudget,
   parentSignal: AbortSignal,
 ): Promise<GenerateDescriptionResult | null> {
   if (
@@ -669,8 +711,17 @@ async function draftDescription(
   ) {
     return null;
   }
-  const { signal, cleanup } = createDeadlineSignal(parentSignal, DESCRIPTION_GENERATION_TIMEOUT_MS);
+  // one deadline for the slot queue, evidence reads and every model round
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, budget.timeoutMs);
   try {
+    // the run resolved these for the review already; failure only drops them from the prompt
+    const tickets = await untilAborted(
+      ticketsPromise.then(
+        (r) => r.tickets,
+        () => [],
+      ),
+      signal,
+    );
     const result = await generatePRDescription(
       patches,
       originalMetadata,
@@ -679,6 +730,8 @@ async function draftDescription(
         incremental,
         abortSignal: signal,
         investigation,
+        tickets,
+        maxSteps: budget.maxSteps,
       },
     );
     if (isSignalAborted(signal)) {
@@ -908,10 +961,17 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   });
   const fetchSourceFile = (path: string) =>
     investigation.toolCache.getFileContent(path).then((r) => r.content);
+  const commitRange = describeCommitRange({
+    checkout: investigation.checkout,
+    gitHistory: investigation.gitHistory,
+    headSha: originalMetadata.headSha,
+  });
   const descriptionView: DescriptionInvestigationView = {
     approximate: investigation.toolCache.approximate,
     getFileContent: fetchSourceFile,
     peekGraph: () => investigation.peekGraph(),
+    tools: buildDescriptionToolFactories(investigation),
+    ...(commitRange && { commitRange }),
   };
 
   const optionalAbort = new AbortController();
@@ -951,6 +1011,8 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   const descriptionEligible =
     platform.generateDescription && shouldGenerateDescription(originalMetadata.description);
   const descriptionGate = deferOptionalModelWork ? requiredModelWorkDone : ticketsPromise;
+  // chosen before the job starts so its single deadline is fixed up front
+  const descriptionBudget = resolveDescriptionBudget(reviewable);
   const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionEligible
     ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
         shouldStart
@@ -960,6 +1022,8 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
               originalMetadata,
               incrementalUsed,
               descriptionView,
+              ticketsPromise,
+              descriptionBudget,
               optionalAbort.signal,
             )
           : null,

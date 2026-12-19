@@ -84,6 +84,12 @@ const PATCH: FilePatch = {
   isBinary: false,
 };
 
+// four files in one directory: the standard description budget of 6 rounds and 60s
+const STANDARD_PATCHES: FilePatch[] = ["a", "b", "c", "d"].map((name) => ({
+  ...PATCH,
+  path: `src/${name}.ts`,
+}));
+
 function finding(overrides: Partial<Finding> = {}): Finding {
   return {
     file: PATCH.path,
@@ -717,7 +723,7 @@ describe("runPrReview title and description", () => {
     expect(order).toEqual(["title-start", "title-end", "description-start"]);
   });
 
-  it("enforces independent 30s title and 60s description abort deadlines", async () => {
+  it("enforces independent 30s title and 60s standard description abort deadlines", async () => {
     vi.useFakeTimers();
     try {
       const titleStarted = deferred();
@@ -766,6 +772,7 @@ describe("runPrReview title and description", () => {
       );
 
       const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
         getPRMetadata: vi.fn().mockResolvedValue({
           ...METADATA,
           title: "rough title",
@@ -800,6 +807,94 @@ describe("runPrReview title and description", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("gives a trivial change one tool-free round and a 15s deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const descStarted = deferred();
+      let descriptionSignal: AbortSignal | undefined;
+      let options: { maxSteps?: number } | undefined;
+      mocks.generatePRDescription.mockImplementationOnce(
+        (_p: FilePatch[], _m: PRMetadata, _e?: string, opts?: any) => {
+          options = opts;
+          descriptionSignal = opts?.abortSignal;
+          descStarted.resolve();
+          return new Promise((_resolve, reject) => {
+            descriptionSignal?.addEventListener("abort", () => reject(new Error("aborted")), {
+              once: true,
+            });
+          });
+        },
+      );
+      const provider = makeProvider({
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+      });
+
+      const runPromise = runPrReview(makePlatform(provider, { generateDescription: true }));
+      await descStarted.promise;
+      expect(options?.maxSteps).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(descriptionSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(descriptionSignal?.aborted).toBe(true);
+
+      await expect(runPromise).resolves.toBe(0);
+      expect(provider.updatePRDescription).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets RUSTY_DESCRIPTION_MAX_STEPS lower the adaptive round cap", async () => {
+    vi.stubEnv("RUSTY_DESCRIPTION_MAX_STEPS", "2");
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "generated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const provider = makeProvider({
+      getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(makePlatform(provider, { generateDescription: true }));
+
+    expect(mocks.generatePRDescription.mock.calls[0][3].maxSteps).toBe(2);
+  });
+
+  it("hands the writer the tickets the run already resolved, fetching them once", async () => {
+    const ticket = {
+      id: "42",
+      source: "github",
+      title: "Linked work",
+      description: "d",
+      acceptanceCriteria: "it works",
+      labels: [],
+    };
+    const fetchTicket = vi.fn(async () => ticket);
+    const getLinkedTicketIds = vi.fn().mockResolvedValue(["42"]);
+    mocks.generatePRDescription.mockResolvedValueOnce({
+      markdown: "generated",
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    await runPrReview(
+      makePlatform(provider, {
+        generateDescription: true,
+        getLinkedTicketIds,
+        buildTicketProviders: () => new Map([["github", { fetchTicket }]]),
+      }),
+    );
+
+    expect(getLinkedTicketIds).toHaveBeenCalledTimes(1);
+    expect(fetchTicket).toHaveBeenCalledTimes(1);
+    expect(mocks.generatePRDescription.mock.calls[0][3].tickets).toEqual([ticket]);
   });
 
   it("rejects late successful title and description drafts after their child deadlines abort", async () => {
@@ -837,6 +932,7 @@ describe("runPrReview title and description", () => {
       );
 
       const provider = makeProvider({
+        getDiff: vi.fn().mockResolvedValue(STANDARD_PATCHES),
         getPRMetadata: vi.fn().mockResolvedValue({
           ...METADATA,
           title: "rough title",
@@ -1955,7 +2051,7 @@ describe("runPrReview shared investigation context", () => {
 
     await runPrReview(emptyDescriptionPlatform(provider, { workspacePath: repo.path }));
 
-    expect(keys).toEqual(["approximate", "getFileContent", "peekGraph"]);
+    expect(keys).toEqual(["approximate", "commitRange", "getFileContent", "peekGraph", "tools"]);
     expect(peeked).toBeNull();
     expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
   });
@@ -2018,6 +2114,77 @@ describe("runPrReview shared investigation context", () => {
     );
 
     expect(view.approximate).toBe(false);
+  });
+
+  it("offers branch-only runs search but no reads and no commit range", async () => {
+    const { headSha: _omitted, ...withoutHead } = METADATA;
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...withoutHead, description: "" }),
+    });
+
+    const view = await captureView(emptyDescriptionPlatform(provider));
+
+    expect(view.tools.pinned).toBe(false);
+    expect(view.tools.searchScope).toBe("remote");
+    expect(view.tools.getFileContext()).toBeNull();
+    expect(view.tools.searchCode()).toBeDefined();
+    expect(view.tools.gitHistory()).toBeNull();
+    expect(view.commitRange).toBeUndefined();
+  });
+
+  it("treats a head-pinned remote read as pinned while search stays on the default branch", async () => {
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    const view = await captureView(emptyDescriptionPlatform(provider));
+
+    expect(view.tools.pinned).toBe(true);
+    expect(view.tools.searchScope).toBe("remote");
+    expect(view.tools.getFileContext()).not.toBeNull();
+    expect(view.tools.exploreCode()).toBeNull();
+    expect(view.commitRange).toBeUndefined();
+  });
+
+  it("gives an exact full-history checkout reads, history and a validated commit range", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi
+        .fn()
+        .mockResolvedValue({ ...METADATA, headSha: repo.headSha, description: "" }),
+    });
+
+    const view = await captureView(
+      emptyDescriptionPlatform(provider, { workspacePath: repo.path }),
+    );
+
+    expect(view.tools.pinned).toBe(true);
+    expect(view.tools.searchScope).toBe("pr-head");
+    expect(view.tools.getFileContext()).not.toBeNull();
+    expect(view.tools.gitHistory()).not.toBeNull();
+    // never builds the graph for the writer
+    expect(view.tools.exploreCode()).toBeNull();
+    expect(mocks.prepareCodeGraph).not.toHaveBeenCalled();
+    expect(view.commitRange).toEqual({
+      repoPath: repo.path,
+      targetSha: repo.headSha,
+      headSha: repo.headSha,
+    });
+  });
+
+  it("does not treat an approximate checkout as pinned", async () => {
+    const repo = await setupRepo();
+    const provider = makeProvider({
+      getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, description: "" }),
+    });
+
+    const view = await captureView(
+      emptyDescriptionPlatform(provider, { workspacePath: repo.path }),
+    );
+
+    expect(view.tools.pinned).toBe(false);
+    expect(view.tools.getFileContext()).toBeNull();
+    expect(view.commitRange).toBeUndefined();
   });
 
   it("keeps a borrowed index alive until the review settles, then disposes it once", async () => {

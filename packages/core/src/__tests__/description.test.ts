@@ -6,8 +6,14 @@ import {
   isBotGeneratedDescription,
   formatDescription,
 } from "../description/generate.js";
-import { buildDescriptionUserMessage } from "../description/prompt.js";
-import type { PRMetadata } from "../types.js";
+import {
+  buildDescriptionSystemPrompt,
+  buildDescriptionUserMessage,
+  formatPathInventory,
+  formatTickets,
+  isTestPath,
+} from "../description/prompt.js";
+import type { PRMetadata, TicketInfo } from "../types.js";
 
 const prMetadata: PRMetadata = {
   id: "42",
@@ -440,5 +446,128 @@ describe("buildDescriptionUserMessage", () => {
     const msg = buildDescriptionUserMessage("diff", prMetadata, existing);
     expect(msg).toContain("Existing Description");
     expect(msg).not.toContain("Description so far");
+  });
+});
+
+describe("description evidence sections", () => {
+  const context = {
+    coverageLine: "3 changed files: 2 shown in full, 1 cut short, 0 left out of the diff.",
+    inventory: "- src/a.ts (+1/-0)",
+    tickets: "T-1: Do the thing",
+    commits: ["feat: first", "fix: second"],
+    testDiff: "## src/a.test.ts\n+it()",
+  };
+
+  it("renders coverage, tickets, commits, paths and tests before the diff, which stays last", () => {
+    const msg = buildDescriptionUserMessage("the-diff", prMetadata, "", { context });
+    const order = [
+      "## Coverage",
+      "Prior description mode: none",
+      "## Linked tickets",
+      "## Commits in this PR",
+      "## Changed paths",
+      "## Changed tests",
+      "## Diff",
+    ].map((h) => msg.indexOf(h));
+    expect(order.every((i) => i > -1)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(msg.trimEnd().endsWith("</untrusted-diff>")).toBe(true);
+  });
+
+  it("reports replace mode for a prior body outside incremental runs", () => {
+    const msg = buildDescriptionUserMessage("d", prMetadata, "old body", { context });
+    expect(msg).toContain("Prior description mode: replace");
+  });
+
+  it("omits the commit section when history could not say", () => {
+    const msg = buildDescriptionUserMessage("d", prMetadata, "", {
+      context: { ...context, commits: undefined },
+    });
+    expect(msg).not.toContain("## Commits in this PR");
+  });
+
+  it("adds investigation rules only when tools are offered", () => {
+    expect(buildDescriptionSystemPrompt()).not.toContain("investigate");
+    expect(buildDescriptionSystemPrompt({ tools: [], searchScope: "pr-head" })).toBe(
+      buildDescriptionSystemPrompt(),
+    );
+    const withTools = buildDescriptionSystemPrompt({
+      tools: ["searchCode", "getFileContext"],
+      searchScope: "pr-head",
+    });
+    expect(withTools).toContain("one concrete question per round");
+    expect(withTools).toContain("evidence against");
+    expect(withTools).not.toContain("default branch");
+  });
+});
+
+describe("formatPathInventory", () => {
+  it("lists every path with its line counts and how the diff shows it", () => {
+    const { text, listed, omitted } = formatPathInventory([
+      { path: "src/a.ts", additions: 2, deletions: 1, shown: "full" },
+      { path: "src/b.ts", additions: 9, deletions: 0, shown: "clipped" },
+      { path: "src/c.ts", additions: 1, deletions: 1, shown: "omitted" },
+      { path: "src/a.test.ts", additions: 3, deletions: 0, shown: "test" },
+    ]);
+    expect(text.split("\n")).toEqual([
+      "- src/a.ts (+2/-1)",
+      "- src/b.ts (+9/-0) [diff clipped]",
+      "- src/c.ts (+1/-1) [diff omitted]",
+      "- src/a.test.ts (+3/-0) [test]",
+    ]);
+    expect([listed, omitted]).toEqual([4, 0]);
+  });
+
+  it("stops at the character limit and counts what it left out", () => {
+    const entries = Array.from({ length: 10 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      additions: 1,
+      deletions: 0,
+      shown: "full" as const,
+    }));
+    const { text, listed, omitted } = formatPathInventory(entries, 60);
+    expect(text.length).toBeLessThanOrEqual(60);
+    expect(listed + omitted).toBe(10);
+    expect(omitted).toBeGreaterThan(0);
+  });
+});
+
+describe("formatTickets", () => {
+  const ticket = (i: number, ac?: string): TicketInfo => ({
+    id: `T-${i}`,
+    source: "jira",
+    title: `title ${i}`,
+    description: "body that is never shown",
+    ...(ac !== undefined && { acceptanceCriteria: ac }),
+    labels: [],
+  });
+
+  it("includes titles and acceptance criteria only", () => {
+    const { text, included } = formatTickets([ticket(1, "must work"), ticket(2)]);
+    expect(text).toBe("T-1: title 1\nAcceptance criteria:\nmust work\n\nT-2: title 2");
+    expect(included).toBe(2);
+  });
+
+  it("stays within the character limit", () => {
+    const tickets = Array.from({ length: 5 }, (_, i) => ticket(i, "x".repeat(50)));
+    const { text, included, omitted } = formatTickets(tickets, 120);
+    expect(text.length).toBeLessThanOrEqual(120);
+    expect(included + omitted).toBe(5);
+    expect(omitted).toBeGreaterThan(0);
+  });
+});
+
+describe("isTestPath", () => {
+  it.each([
+    ["src/__tests__/a.ts", true],
+    ["src/a.test.ts", true],
+    ["src/a.spec.tsx", true],
+    ["tests/test_api.py", true],
+    ["pkg/api_test.go", true],
+    ["src/contest.ts", false],
+    ["src/testing-utils.ts", false],
+    ["src/latest.ts", false],
+  ])("%s → %s", (path, expected) => {
+    expect(isTestPath(path)).toBe(expected);
   });
 });

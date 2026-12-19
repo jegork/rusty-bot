@@ -7,6 +7,7 @@ import type { FilePatch, Finding, PRMetadata, ReviewConfig } from "../types.js";
 interface CapturedCall {
   model: { modelId: string };
   providerOptions?: Record<string, unknown>;
+  tools?: Record<string, unknown>;
 }
 
 const captured: CapturedCall[] = [];
@@ -125,6 +126,42 @@ describe("model:effort suffix reaches generateText", () => {
       expect(call.model.modelId).toBe("openai/gpt-6-luna");
       expect(call.providerOptions).toEqual({ openrouter: { reasoning: { effort: "low" } } });
     }
+  });
+
+  it("description with investigation tools: keeps the effort from RUSTY_LLM_MODEL", async () => {
+    vi.stubEnv("RUSTY_LLM_MODEL", "openrouter/openai/gpt-6-luna:low");
+    const { ToolCache } = await import("../agent/tool-cache.js");
+    const { createSearchCodeTool } = await import("../agent/tools.js");
+    const cache = new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode: async () => [],
+      getFileContent: async () => null,
+    });
+    await expect(
+      generatePRDescription(patches, prMetadata, "", {
+        maxSteps: 3,
+        investigation: {
+          approximate: false,
+          getFileContent: async () => null,
+          peekGraph: () => null,
+          tools: {
+            searchScope: "pr-head",
+            pinned: true,
+            searchCode: () => createSearchCodeTool(cache),
+            getFileContext: () => null,
+            exploreCode: () => null,
+            findSymbol: () => null,
+            gitHistory: () => null,
+          },
+        },
+      }),
+    ).rejects.toThrow(STOP);
+
+    const call = onlyCall();
+    expect(Object.keys(call.tools ?? {})).toEqual(["searchCode"]);
+    expect(call.model.modelId).toBe("openai/gpt-6-luna");
+    expect(call.providerOptions).toEqual({ openrouter: { reasoning: { effort: "low" } } });
   });
 
   it("review: keeps requesty auto_cache when no effort is set", async () => {

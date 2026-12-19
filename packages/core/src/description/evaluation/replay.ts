@@ -15,39 +15,46 @@ import {
   getModelDisplayName,
   resolveModelConfig,
   resolveModelSettings,
+  type ModelConfig,
 } from "../../agent/model.js";
 import { resolveModelConcurrency } from "../../agent/request-budget.js";
 import { ToolCache, type CodeSource } from "../../agent/tool-cache.js";
 import { headShaIncremental, runPrReview, type ReviewPlatform } from "../../review-pipeline.js";
 import { generatePRDescription } from "../generate.js";
-import { buildDescriptionSystemPrompt } from "../prompt.js";
 import { resolveDescriptionBudget } from "../budget.js";
 import { createDescriptionToolFactories } from "../investigate.js";
-import type { FilePatch, GitProvider, PRMetadata, TicketInfo } from "../../types.js";
+import type {
+  DirectoryEntry,
+  FilePatch,
+  GitProvider,
+  PRMetadata,
+  TicketInfo,
+} from "../../types.js";
 import { BASELINE_SHA, type HistoricalCase, type SyntheticCase } from "./cases.js";
 import {
   assignBlind,
-  labelOf,
   planSamples,
-  type BlindKey,
   type PipelineSample,
   type PlannedSample,
   type RoleUsage,
 } from "./score.js";
 import {
+  SAMPLE_REPEATS,
+  blindCase,
   writeRunArtifacts,
   type ArmResult,
-  type BlindCase,
   type CaseRunStatus,
   type PairRecord,
   type RunMetadata,
+  type TransportUsage,
 } from "./report.js";
 
 const run = promisify(execFile);
 
 /**
  * git that reads nothing from the host: hooks export GIT_DIR and friends, and user or system
- * config, attributes and ignores change what diff prints, so all of them are left out
+ * config, attributes and ignores change what diff prints, so all of them are left out. pathspecs
+ * are literal so a path is only ever itself
  */
 export function isolatedGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -60,6 +67,7 @@ export function isolatedGitEnv(): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
+    GIT_LITERAL_PATHSPECS: "1",
     GIT_CONFIG_COUNT: "3",
     GIT_CONFIG_KEY_0: "core.excludesFile",
     GIT_CONFIG_VALUE_0: "/dev/null",
@@ -82,12 +90,19 @@ export async function git(repo: string, args: string[]): Promise<string> {
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
+export async function hasCommit(repo: string, sha: string): Promise<boolean> {
+  if (!FULL_SHA.test(sha)) return false;
+  try {
+    return (
+      (await git(repo, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`])).trim() === sha
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function verifyCommit(repo: string, sha: string): Promise<void> {
-  if (!FULL_SHA.test(sha)) throw new Error(`not a full sha: ${sha}`);
-  const resolved = (
-    await git(repo, ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`])
-  ).trim();
-  if (resolved !== sha) throw new Error(`commit ${sha} is not in this repository`);
+  if (!(await hasCommit(repo, sha))) throw new Error(`commit ${sha} is not in this repository`);
 }
 
 /** the change between a commit and its parent, as the platforms show it */
@@ -97,41 +112,104 @@ export async function readCommitDiff(repo: string, parent: string, sha: string):
   return git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", parent, sha]);
 }
 
+/** a repo path that can only name itself: no leading slash, empty, dot or dot-dot segments */
+function isExactPath(path: string): boolean {
+  return (
+    path !== "" &&
+    !path.startsWith("/") &&
+    !/[\0\n]/.test(path) &&
+    path.split("/").every((s) => s !== "" && s !== "." && s !== "..")
+  );
+}
+
+interface TreeEntry {
+  mode: string;
+  type: string;
+  path: string;
+}
+
+// ls-tree -z prints `<mode> <type> <oid>\t<path>\0`; a path is taken as is, never unquoted
+function parseTree(out: string): TreeEntry[] {
+  return out
+    .split("\0")
+    .filter((r) => r !== "")
+    .flatMap((r) => {
+      const m = /^(\d{6}) (\w+) [0-9a-f]+\t([\s\S]*)$/.exec(r);
+      return m ? [{ mode: m[1], type: m[2], path: m[3] }] : [];
+    });
+}
+
 /** a regular file at exactly this path in a commit, or null; never a link, tree or submodule */
 export async function readBlobAt(repo: string, sha: string, path: string): Promise<string | null> {
-  if (path === "" || path.startsWith("/") || path.split("/").some((s) => s === ".." || s === "")) {
-    return null;
-  }
-  const entry = (await git(repo, ["ls-tree", sha, "--", path])).trim();
-  const match = /^(100644|100755) blob [0-9a-f]+\t(.*)$/.exec(entry);
-  if (match?.[2] !== path) return null;
+  if (!isExactPath(path)) return null;
+  const entries = parseTree(await git(repo, ["ls-tree", "-z", sha, "--", path]));
+  const entry = entries.find((e) => e.path === path);
+  if (entries.length !== 1 || entry?.type !== "blob") return null;
+  if (entry.mode !== "100644" && entry.mode !== "100755") return null;
   return git(repo, ["cat-file", "blob", `${sha}:${path}`]);
+}
+
+/** the entries directly inside a directory of a commit, or null when it is not a directory */
+export async function listDirectoryAt(
+  repo: string,
+  sha: string,
+  path: string,
+): Promise<DirectoryEntry[] | null> {
+  if (!isExactPath(path)) return null;
+  const self = parseTree(await git(repo, ["ls-tree", "-z", sha, "--", path]));
+  if (self.length !== 1 || self[0].path !== path || self[0].type !== "tree") return null;
+  const prefix = `${path}/`;
+  return parseTree(await git(repo, ["ls-tree", "-z", sha, "--", prefix])).flatMap<DirectoryEntry>(
+    (e) => {
+      if (!e.path.startsWith(prefix)) return [];
+      const name = e.path.slice(prefix.length);
+      if (e.type === "tree") return [{ name, type: "dir" as const }];
+      return e.type === "blob" && (e.mode === "100644" || e.mode === "100755")
+        ? [{ name, type: "file" as const }]
+        : [];
+    },
+  );
 }
 
 const MAX_GREP_RESULTS = 20;
 
+/** fixed-string search in one commit; output is NUL-delimited so a path is read exactly */
 export async function grepAt(
   repo: string,
   sha: string,
   query: string,
 ): Promise<{ file: string; line: number; content: string }[]> {
+  if (query === "" || /[\0\n]/.test(query)) return [];
   let out: string;
   try {
-    out = await git(repo, ["grep", "-n", "-I", "-F", "--no-color", "-e", query, sha, "--"]);
+    out = await git(repo, ["grep", "-z", "-n", "-I", "-F", "--no-color", "-e", query, sha, "--"]);
   } catch (err) {
     // git grep exits 1 when nothing matches
     if ((err as { code?: unknown }).code === 1) return [];
     throw err;
   }
+  // each hit is `<sha>:<path>\0<line>\0<content>\n`; the path is read up to its NUL, so a colon or
+  // a line feed in a name cannot shift the fields
   const prefix = `${sha}:`;
-  return out
-    .split("\n")
-    .filter((l) => l.startsWith(prefix))
-    .slice(0, MAX_GREP_RESULTS)
-    .flatMap((l) => {
-      const m = /^([^:]+):(\d+):(.*)$/.exec(l.slice(prefix.length));
-      return m ? [{ file: m[1], line: Number(m[2]), content: m[3] }] : [];
-    });
+  const results: { file: string; line: number; content: string }[] = [];
+  let pos = 0;
+  while (pos < out.length && results.length < MAX_GREP_RESULTS) {
+    if (!out.startsWith(prefix, pos)) break;
+    const pathEnd = out.indexOf("\0", pos + prefix.length);
+    const lineEnd = pathEnd === -1 ? -1 : out.indexOf("\0", pathEnd + 1);
+    const contentEnd = lineEnd === -1 ? -1 : out.indexOf("\n", lineEnd + 1);
+    if (contentEnd === -1) break;
+    const line = Number(out.slice(pathEnd + 1, lineEnd));
+    if (Number.isSafeInteger(line)) {
+      results.push({
+        file: out.slice(pos + prefix.length, pathEnd),
+        line,
+        content: out.slice(lineEnd + 1, contentEnd),
+      });
+    }
+    pos = contentEnd + 1;
+  }
+  return results;
 }
 
 /** the PR head as exact blobs read from pinned git objects */
@@ -145,6 +223,33 @@ export function gitObjectSource(repo: string, sha: string): CodeSource {
   };
 }
 
+/** every way a case's ground truth can be missing or wrong; empty when it all checks out */
+export async function caseEvidenceProblems(repo: string, c: HistoricalCase): Promise<string[]> {
+  if (!(await hasCommit(repo, c.sha)) || !(await hasCommit(repo, c.parent))) {
+    return [`${c.id}: the commit or its parent is not in this repository`];
+  }
+  const problems: string[] = [];
+  if (c.sha === BASELINE_SHA) problems.push(`${c.id}: is the baseline itself`);
+  try {
+    await git(repo, ["merge-base", "--is-ancestor", c.sha, BASELINE_SHA]);
+  } catch {
+    problems.push(`${c.id}: not reachable from the baseline`);
+  }
+  const parents = (await git(repo, ["rev-list", "--parents", "-n", "1", c.sha])).trim().split(" ");
+  if (parents[1] !== c.parent)
+    problems.push(`${c.id}: the recorded parent is not the first parent`);
+  for (const fact of c.facts) {
+    for (const e of fact.evidence) {
+      const content = await readBlobAt(repo, e.side === "after" ? c.sha : c.parent, e.path);
+      const line = content?.split("\n")[e.line - 1];
+      if (!line?.includes(e.contains)) {
+        problems.push(`${c.id}: ${e.path}:${e.line} (${e.side}) does not show the cited text`);
+      }
+    }
+  }
+  return problems;
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);
@@ -153,10 +258,24 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/**
+ * where each metadata field came from. the PR's own body, author and branches are not in git, so
+ * they are marked unknown rather than made up
+ */
+export const METADATA_PROVENANCE = {
+  title: "the commit subject, control characters removed",
+  description: "unknown: not recorded in git; left empty",
+  author: "unknown",
+  branches: "unknown: the target is read at the case's first parent, the source at the commit",
+} as const;
+export const UNKNOWN = "unknown";
+
 /** one case's frozen input; both arms read the same object and get their own copies of it */
 export interface ReplaySnapshot {
   caseId: string;
   headSha: string;
+  /** the target branch's state: the first parent */
+  baseSha: string;
   metadata: PRMetadata;
   patches: FilePatch[];
   /** changed files the default ignore patterns or the binary filter removed */
@@ -165,65 +284,186 @@ export interface ReplaySnapshot {
   maxLength?: number;
 }
 
-function snapshotMetadata(
-  id: string,
-  title: string,
-  description: string,
-  headSha: string,
-): PRMetadata {
+export function sanitizeSubject(subject: string): string {
+  return subject
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+function snapshotMetadata(id: string, title: string, headSha: string): PRMetadata {
   return {
     id,
     title,
-    description,
-    author: "author",
-    sourceBranch: `eval/${id}`,
-    targetBranch: "main",
-    url: `https://example.invalid/eval/${id}`,
+    description: "",
+    author: UNKNOWN,
+    sourceBranch: UNKNOWN,
+    targetBranch: UNKNOWN,
+    url: "",
     headSha,
   };
 }
 
 function freezeSnapshot(
-  caseId: string,
+  fields: Omit<ReplaySnapshot, "patches" | "filteredOut">,
   raw: string,
-  metadata: PRMetadata,
-  tickets: TicketInfo[],
-  maxLength?: number,
 ): ReplaySnapshot {
   const all = parseDiff(raw);
   const patches = filterFiles(all);
-  return deepFreeze({
-    caseId,
-    headSha: metadata.headSha ?? "",
-    metadata,
-    patches,
-    filteredOut: all.length - patches.length,
-    tickets,
-    ...(maxLength !== undefined && { maxLength }),
-  });
+  return deepFreeze({ ...fields, patches, filteredOut: all.length - patches.length });
 }
 
-/** the original metadata with no generated body, and no tickets: none of these commits had one */
+/** the commit's own subject, no generated body, and no tickets: none of these commits had one */
 export async function buildHistoricalSnapshot(
   repo: string,
   c: HistoricalCase,
 ): Promise<ReplaySnapshot> {
   const raw = await readCommitDiff(repo, c.parent, c.sha);
-  return freezeSnapshot(c.id, raw, snapshotMetadata(c.id, c.title, "", c.sha), []);
+  const subject = sanitizeSubject(await git(repo, ["log", "-1", "--format=%s", c.sha]));
+  return freezeSnapshot(
+    {
+      caseId: c.id,
+      headSha: c.sha,
+      baseSha: c.parent,
+      metadata: snapshotMetadata(c.id, subject, c.sha),
+      tickets: [],
+    },
+    raw,
+  );
 }
 
 export function buildSyntheticSnapshot(c: SyntheticCase): ReplaySnapshot {
   const sha = createHash("sha1").update(c.id).digest("hex");
   return freezeSnapshot(
-    c.id,
+    {
+      caseId: c.id,
+      headSha: sha,
+      baseSha: sha,
+      metadata: { ...snapshotMetadata(c.id, c.title, sha), description: c.description },
+      tickets: c.tickets,
+      ...(c.maxLength !== undefined && { maxLength: c.maxLength }),
+    },
     c.diff,
-    snapshotMetadata(c.id, c.title, c.description, sha),
-    c.tickets,
-    c.maxLength,
   );
 }
 
-/** what a run records about model traffic: counts and token totals, never prompts or answers */
+export class BudgetExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BudgetExceededError";
+  }
+}
+
+/** a dispatch the gate would not let through: no context, an unapproved route or a shape it cannot bound */
+export class RefusedDispatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RefusedDispatchError";
+  }
+}
+
+function safeAdd(...values: number[]): number {
+  let total = 0;
+  for (const v of values) {
+    if (!Number.isSafeInteger(v) || v < 0)
+      throw new RangeError("token counts are safe non-negative integers");
+    total += v;
+    if (!Number.isSafeInteger(total))
+      throw new RangeError("token arithmetic left the safe integer range");
+  }
+  return total;
+}
+
+function safeMul(a: number, b: number): number {
+  const product = a * b;
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || !Number.isSafeInteger(product)) {
+    throw new RangeError("token arithmetic left the safe integer range");
+  }
+  return product;
+}
+
+export interface Reservation {
+  readonly tokens: number;
+  settled: boolean;
+}
+
+/**
+ * a hard token bound: every attempt reserves its worst case before it is sent, and a reservation
+ * is released down to the billed usage only when the provider reports it; otherwise it is kept
+ */
+export class TokenLedger {
+  private committed = 0;
+  private outstanding = 0;
+  constructor(readonly max: number) {
+    if (!Number.isSafeInteger(max) || max <= 0)
+      throw new RangeError("a token bound is a safe positive integer");
+  }
+  get spent(): number {
+    return this.committed;
+  }
+  get remaining(): number {
+    return this.max - this.committed - this.outstanding;
+  }
+  assertFits(tokens: number, what: string): void {
+    if (safeAdd(this.committed, this.outstanding, tokens) > this.max) {
+      throw new BudgetExceededError(
+        `${what} could use ${tokens} tokens; ${this.remaining} of ${this.max} remain`,
+      );
+    }
+  }
+  reserve(tokens: number, what: string): Reservation {
+    this.assertFits(tokens, what);
+    this.outstanding += tokens;
+    return { tokens, settled: false };
+  }
+  /** billed usage when known; null keeps the whole reservation */
+  settle(r: Reservation, billed: number | null): void {
+    if (r.settled) return;
+    r.settled = true;
+    this.outstanding -= r.tokens;
+    this.committed = safeAdd(this.committed, billed ?? r.tokens);
+  }
+}
+
+export type DispatchRole = "baseline" | "candidate" | "review" | "optional";
+
+/** one arm's or one sample's dispatch scope: its attempt caps, sub-budget and kill switch */
+export class DispatchContext {
+  readonly controller = new AbortController();
+  closed = false;
+  readonly attemptsLeft: Partial<Record<DispatchRole, number>>;
+  readonly usage: Partial<Record<DispatchRole, TransportUsage>> = {};
+  constructor(
+    readonly kind: "baseline" | "candidate" | "sample",
+    attempts: Partial<Record<DispatchRole, number>>,
+    /** a sample's own review budget; review attempts are bounded by tokens, not by count */
+    readonly reviewLedger?: TokenLedger,
+  ) {
+    this.attemptsLeft = { ...attempts };
+  }
+  close(): void {
+    this.closed = true;
+    this.controller.abort(new RefusedDispatchError("the dispatch scope has closed"));
+  }
+}
+
+const contextStorage = new AsyncLocalStorage<DispatchContext>();
+const roleStorage = new AsyncLocalStorage<string>();
+
+/** runs `fn` in a dispatch scope and closes it after, so a late request from it is refused */
+export async function withDispatchContext<T>(
+  ctx: DispatchContext,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await contextStorage.run(ctx, fn);
+  } finally {
+    ctx.close();
+  }
+}
+
+/** what a run records about model traffic in process: counts and totals, never prompts or answers */
 export class UsageMeter {
   readonly byRole: Record<string, RoleUsage> = {};
   inFlight = 0;
@@ -234,11 +474,15 @@ export class UsageMeter {
   middleware(role: string): LanguageModelMiddleware {
     return {
       specificationVersion: "v3",
+      // the gate refuses streams anyway; refusing here keeps an in-process model honest too
+      wrapStream: () =>
+        Promise.reject(new RefusedDispatchError("streaming is not bounded by the evaluation")),
       wrapGenerate: async ({ doGenerate, params }) => {
         this.inFlight++;
         this.peak = Math.max(this.peak, this.inFlight);
         try {
-          const result = await doGenerate();
+          // the transport reads the role to charge the right budget
+          const result = await roleStorage.run(role, doGenerate);
           const usage = (this.byRole[role] ??= { calls: 0, inputTokens: 0, outputTokens: 0 });
           usage.calls++;
           usage.inputTokens += result.usage.inputTokens.total ?? 0;
@@ -270,13 +514,324 @@ export function meteredModel(model: WrappableModel, role: string): WrappableMode
   return meter ? wrapLanguageModel({ model, middleware: meter.middleware(role) }) : model;
 }
 
-const MAX_REASON_CHARS = 120;
+/** where the approved model's requests may go, and the model id they must name */
+export interface ApprovedTransport {
+  model: string;
+  provider: "anthropic" | "openai" | "openrouter" | "requesty";
+  origin: string;
+  modelId: string;
+}
 
-/** an error's name and its first line, bounded; a prompt or answer never rides along */
+const SUPPORTED_ROUTES: Record<ApprovedTransport["provider"], string> = {
+  anthropic: "https://api.anthropic.com",
+  openai: "https://api.openai.com",
+  openrouter: "https://openrouter.ai",
+  requesty: "https://router.requesty.ai",
+};
+
+/**
+ * the transport of an approved model, or a refusal: only router models whose sdk sends plain JSON
+ * through the global fetch, with a body shape the gate can bound. azure, ollama, google and custom
+ * base urls use other transports or shapes and are refused before anything is sent
+ */
+export function approvedTransport(model: string): ApprovedTransport {
+  const slash = model.indexOf("/");
+  const provider = model.slice(0, slash) as ApprovedTransport["provider"];
+  const modelId = model.slice(slash + 1);
+  if (
+    slash <= 0 ||
+    modelId === "" ||
+    !Object.hasOwn(SUPPORTED_ROUTES, provider) ||
+    model.includes(":")
+  ) {
+    throw new RefusedDispatchError(
+      "the approved model must be an anthropic/, openai/, openrouter/ or requesty/ model without an effort suffix",
+    );
+  }
+  return { model, provider, origin: SUPPORTED_ROUTES[provider], modelId };
+}
+
+/** every resolved model must be the approved one on a bounded route; called before any dispatch */
+export function assertGatedModel(config: ModelConfig, approved: string): void {
+  if (config.type !== "router" || getModelDisplayName(config) !== approved) {
+    throw new RefusedDispatchError("a stage resolved a model other than the approved one");
+  }
+  approvedTransport(approved);
+}
+
+// per-role overrides and route changes; any that would send a request elsewhere stops the run
+const MODEL_OVERRIDES = [
+  "RUSTY_LLM_STRUCTURING_MODEL",
+  "RUSTY_LLM_TRIAGE_MODEL",
+  "RUSTY_JUDGE_MODEL",
+  "RUSTY_REVIEW_MODELS",
+] as const;
+const ROUTE_OVERRIDES = [
+  "RUSTY_LLM_BASE_URL",
+  "RUSTY_OLLAMA_BASE_URL",
+  "RUSTY_AZURE_ANTHROPIC_BASE_URL",
+] as const;
+
+/** the environment pins every stage to the approved model on its plain route */
+export function assertPinnedEnvironment(env: NodeJS.ProcessEnv, approved: string): void {
+  if ((env.RUSTY_LLM_MODEL ?? "").trim() !== approved) {
+    throw new RefusedDispatchError("RUSTY_LLM_MODEL must be the approved model");
+  }
+  for (const key of MODEL_OVERRIDES) {
+    const value = env[key]?.trim() ?? "";
+    if (value !== "" && value.split(",").some((m) => m.trim() !== approved)) {
+      throw new RefusedDispatchError(`${key} names a model other than the approved one`);
+    }
+  }
+  for (const key of ROUTE_OVERRIDES) {
+    if ((env[key]?.trim() ?? "") !== "")
+      throw new RefusedDispatchError(`${key} changes the route; unset it`);
+  }
+  if (env.RUSTY_CODEGRAPH === "true")
+    throw new RefusedDispatchError("RUSTY_CODEGRAPH must be off for replay");
+}
+
+export interface GateLimits {
+  /** the most any attempt may generate; a request asking for more, or for no limit, is clamped */
+  outputCapTokens: number;
+  /** the largest description request body; larger ones are refused rather than sent */
+  maxDescriptionRequestBytes: number;
+  /** tokens added to a body's byte length for the provider's message framing */
+  framingTokens: number;
+  /** a request that has not answered in this long is aborted and its reservation kept */
+  attemptTimeoutMs: number;
+}
+
+export const DEFAULT_GATE_LIMITS: GateLimits = {
+  outputCapTokens: 8_192,
+  maxDescriptionRequestBytes: 400_000,
+  framingTokens: 2_048,
+  attemptTimeoutMs: 600_000,
+};
+
+/** an attempt's worst case: every body byte a token, plus framing and the output cap */
+export function attemptBound(limits: GateLimits, bodyBytes: number): number {
+  return safeAdd(bodyBytes, limits.framingTokens, limits.outputCapTokens);
+}
+
+type BodyShape = "messages" | "responses" | "chat";
+
+function bodyShape(provider: ApprovedTransport["provider"], pathname: string): BodyShape | null {
+  if (provider === "anthropic") return pathname === "/v1/messages" ? "messages" : null;
+  if (provider === "openai" && pathname === "/v1/responses") return "responses";
+  if (pathname.endsWith("/chat/completions")) return "chat";
+  return null;
+}
+
+const OUTPUT_FIELD: Record<BodyShape, readonly string[]> = {
+  messages: ["max_tokens"],
+  responses: ["max_output_tokens"],
+  chat: ["max_completion_tokens", "max_tokens"],
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(textOf).join("\n");
+  const r = asRecord(value);
+  if (!r) return "";
+  return typeof r.text === "string" ? r.text : textOf(r.content);
+}
+
+/** the system text and tool names actually sent, whatever the shape, as one comparable string */
+function promptVariant(shape: BodyShape, body: Record<string, unknown>): string {
+  const messages = Array.isArray(body.messages)
+    ? body.messages
+    : Array.isArray(body.input)
+      ? body.input
+      : [];
+  const system = [
+    textOf(body.system),
+    textOf(body.instructions),
+    ...messages
+      .map(asRecord)
+      .filter((m) => m?.role === "system" || m?.role === "developer")
+      .map((m) => textOf(m?.content)),
+  ].join("\n");
+  const tools = (Array.isArray(body.tools) ? body.tools : [])
+    .map((t) => {
+      const r = asRecord(t);
+      const fn = asRecord(r?.function);
+      const name = r?.name ?? fn?.name;
+      return typeof name === "string" ? name : "";
+    })
+    .sort();
+  return JSON.stringify({ shape, system, tools });
+}
+
+function billedTokens(
+  shape: BodyShape,
+  payload: unknown,
+): { input: number; output: number } | null {
+  const usage = asRecord(asRecord(payload)?.usage);
+  if (!usage) return null;
+  const n = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
+  if (shape === "chat") {
+    const input = n(usage.prompt_tokens);
+    const output = n(usage.completion_tokens);
+    return input === null || output === null ? null : { input, output };
+  }
+  const input = n(usage.input_tokens);
+  const output = n(usage.output_tokens);
+  if (input === null || output === null) return null;
+  // anthropic reports cached prompt tokens apart from the rest; all of them are billed
+  const cached =
+    shape === "messages"
+      ? (n(usage.cache_creation_input_tokens) ?? 0) + (n(usage.cache_read_input_tokens) ?? 0)
+      : 0;
+  return { input: input + cached, output };
+}
+
+function emptyUsage(): TransportUsage {
+  return { attempts: 0, inputTokens: 0, outputTokens: 0, unknownAttempts: 0, retainedTokens: 0 };
+}
+
+/**
+ * the one door every model request of a run goes through: it installs as the global fetch, so
+ * both arms, every retry, tool round and fallback and every pipeline stage pass it. it refuses
+ * what it cannot bound, clamps the output, reserves each attempt's worst case before sending,
+ * keeps the reservation when billed usage is unknown and aborts what stalls
+ */
+export class TransportGate {
+  readonly byRole: Record<string, TransportUsage> = {};
+  readonly promptVariants: Record<string, Record<string, number>> = {};
+  refusals = 0;
+  /** set when a provider billed more than an attempt reserved; nothing is sent after that */
+  halted = false;
+
+  constructor(
+    private readonly next: typeof globalThis.fetch,
+    readonly approved: ApprovedTransport,
+    readonly ledger: TokenLedger,
+    readonly limits: GateLimits = DEFAULT_GATE_LIMITS,
+  ) {}
+
+  private refuse(reason: string): never {
+    this.refusals++;
+    throw new RefusedDispatchError(reason);
+  }
+
+  readonly fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const ctx = contextStorage.getStore();
+    if (this.halted) this.refuse("dispatch halted after a provider billed more than was reserved");
+    if (!ctx || ctx.closed) this.refuse("a request outside an open dispatch scope");
+    const role: DispatchRole | undefined =
+      ctx.kind === "sample" ? (roleStorage.getStore() as DispatchRole | undefined) : ctx.kind;
+    if (role !== "baseline" && role !== "candidate" && role !== "review" && role !== "optional") {
+      this.refuse("a pipeline request with no known role");
+    }
+    if (input instanceof Request) this.refuse("a Request object; the sdk sends a url and a body");
+    const url = new URL(String(input));
+    if (url.origin !== this.approved.origin)
+      this.refuse("a request to a route other than the approved one");
+    if ((init?.method ?? "GET").toUpperCase() !== "POST" || typeof init?.body !== "string") {
+      this.refuse("a request that is not a JSON POST");
+    }
+    const shape = bodyShape(this.approved.provider, url.pathname);
+    if (!shape) this.refuse("an endpoint whose body the gate cannot bound");
+    let body: Record<string, unknown> | null;
+    try {
+      body = asRecord(JSON.parse(init.body) as unknown);
+    } catch {
+      body = null;
+    }
+    if (!body) this.refuse("a body that is not a JSON object");
+    if (body.model !== this.approved.modelId)
+      this.refuse("a request naming a model other than the approved one");
+    if (body.stream === true) this.refuse("a streaming request");
+    const cap = this.limits.outputCapTokens;
+    const fields = OUTPUT_FIELD[shape];
+    const present = fields.find((f) => body[f] !== undefined);
+    if (present !== undefined) {
+      const asked = body[present];
+      if (typeof asked !== "number" || !Number.isSafeInteger(asked) || asked <= 0)
+        this.refuse("an invalid output limit");
+      if (asked > cap) body[present] = cap;
+    } else {
+      body[fields[fields.length - 1]] = cap;
+    }
+    const sent = JSON.stringify(body);
+    const bytes = Buffer.byteLength(sent);
+    if (role !== "review" && bytes > this.limits.maxDescriptionRequestBytes) {
+      this.refuse("a description request larger than its bound");
+    }
+    if (role !== "review") {
+      const left = ctx.attemptsLeft[role] ?? 0;
+      if (left <= 0) this.refuse("the scope has used all its attempts");
+      ctx.attemptsLeft[role] = left - 1;
+    }
+    const bound = attemptBound(this.limits, bytes);
+    const sub = role === "review" ? ctx.reviewLedger : undefined;
+    if (role === "review" && !sub) this.refuse("a review request outside a sample's budget");
+    const reservation = this.ledger.reserve(bound, `a ${role} attempt`);
+    let subReservation: Reservation | undefined;
+    try {
+      subReservation = sub?.reserve(bound, "the sample's review budget");
+    } catch (err) {
+      this.ledger.settle(reservation, 0);
+      throw err;
+    }
+    const usage = (this.byRole[role] ??= emptyUsage());
+    const ctxUsage = (ctx.usage[role] ??= emptyUsage());
+    usage.attempts++;
+    ctxUsage.attempts++;
+    const hash = createHash("sha256").update(promptVariant(shape, body)).digest("hex").slice(0, 16);
+    const variants = (this.promptVariants[role] ??= {});
+    variants[hash] = (variants[hash] ?? 0) + 1;
+
+    let billed: { input: number; output: number } | null = null;
+    try {
+      const signals = [ctx.controller.signal, AbortSignal.timeout(this.limits.attemptTimeoutMs)];
+      if (init.signal) signals.push(init.signal);
+      const res = await this.next(url, { ...init, body: sent, signal: AbortSignal.any(signals) });
+      const text = await res.text();
+      if (res.ok) {
+        try {
+          billed = billedTokens(shape, JSON.parse(text) as unknown);
+        } catch {
+          billed = null;
+        }
+      }
+      const headers = new Headers(res.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(text, { status: res.status, statusText: res.statusText, headers });
+    } finally {
+      const total = billed ? safeAdd(billed.input, billed.output) : null;
+      if (total !== null && total > bound) this.halted = true;
+      for (const u of [usage, ctxUsage]) {
+        if (billed) {
+          u.inputTokens += billed.input;
+          u.outputTokens += billed.output;
+        } else {
+          u.unknownAttempts++;
+          u.retainedTokens += bound;
+        }
+      }
+      this.ledger.settle(reservation, total);
+      if (sub && subReservation) sub.settle(subReservation, total);
+    }
+  };
+}
+
+/** a bounded failure label: the error's class and an http status, never its message */
 export function failureReason(err: unknown): string {
-  const name = err instanceof Error && /^[A-Za-z_]{1,60}$/.test(err.name) ? err.name : "Error";
-  const first = err instanceof Error ? (err.message.split("\n")[0] ?? "") : "";
-  return `${name}: ${first}`.slice(0, MAX_REASON_CHARS);
+  const name =
+    err instanceof Error && /^[A-Za-z_][\w.-]{0,79}$/.test(err.name) ? err.name : "Error";
+  const status = (err as { statusCode?: unknown } | null)?.statusCode;
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+    ? `${name} ${status}`
+    : name;
 }
 
 export function diagramEmitted(markdown: string): boolean {
@@ -302,7 +857,7 @@ async function armResult(
   try {
     const parsed = ArmOutputSchema.safeParse(await draft());
     const durationMs = Math.round(performance.now() - startedAt);
-    if (!parsed.success) return { status: "failed", reason: "malformed result", durationMs };
+    if (!parsed.success) return { status: "failed", reason: "MalformedResult", durationMs };
     return {
       status: "ok",
       markdown: parsed.data.markdown,
@@ -321,6 +876,15 @@ async function armResult(
   }
 }
 
+/** the attempts a candidate draft may make: every tool round and the one tool-free fallback */
+export function candidateAttempts(snapshot: ReplaySnapshot): number {
+  return resolveDescriptionBudget(snapshot.patches).maxSteps + 1;
+}
+
+/** the baseline sdk's own retries: one call and its default two retries */
+export const BASELINE_ATTEMPTS = 3;
+export const DEFAULT_BASELINE_TIMEOUT_MS = 900_000;
+
 export interface CandidateArmOptions {
   /** the repository whose objects back the writer's read-only lookups; none for synthetic cases */
   repo?: string;
@@ -333,6 +897,7 @@ export function runCandidateArm(
 ): Promise<ArmResult> {
   const budget = resolveDescriptionBudget(snapshot.patches);
   const meter = new UsageMeter();
+  const ctx = new DispatchContext("candidate", { candidate: candidateAttempts(snapshot) });
   const investigation = options.repo
     ? (() => {
         const cache = new ToolCache(gitObjectSource(options.repo, snapshot.headSha));
@@ -348,17 +913,22 @@ export function runCandidateArm(
     : undefined;
   return armResult(
     () =>
-      withMeter(meter, () =>
-        generatePRDescription(clone(snapshot.patches), clone(snapshot.metadata), undefined, {
-          stamp: { revision: snapshot.headSha, headSha: snapshot.headSha },
-          maxSteps: budget.maxSteps,
-          tickets: clone(snapshot.tickets),
-          filteredOut: snapshot.filteredOut,
-          diagramFormat: "mermaid",
-          abortSignal: AbortSignal.timeout(budget.timeoutMs),
-          ...(investigation && { investigation }),
-          ...(snapshot.maxLength !== undefined && { maxLength: snapshot.maxLength }),
-        }),
+      withDispatchContext(ctx, () =>
+        withMeter(meter, () =>
+          generatePRDescription(clone(snapshot.patches), clone(snapshot.metadata), undefined, {
+            stamp: { revision: snapshot.headSha, headSha: snapshot.headSha },
+            maxSteps: budget.maxSteps,
+            tickets: clone(snapshot.tickets),
+            filteredOut: snapshot.filteredOut,
+            diagramFormat: "mermaid",
+            abortSignal: AbortSignal.any([
+              AbortSignal.timeout(budget.timeoutMs),
+              ctx.controller.signal,
+            ]),
+            ...(investigation && { investigation }),
+            ...(snapshot.maxLength !== undefined && { maxLength: snapshot.maxLength }),
+          }),
+        ),
       ),
     () => (Object.hasOwn(meter.byRole, "optional") ? meter.byRole.optional : null),
   );
@@ -371,21 +941,45 @@ export interface BaselineModule {
     metadata: PRMetadata,
     existingDescription?: string,
   ): Promise<unknown>;
-  systemPrompt: string;
 }
 
+export class StalledDispatchError extends Error {
+  constructor() {
+    super("the arm did not finish in time and was aborted");
+    this.name = "StalledDispatchError";
+  }
+}
+
+/**
+ * the baseline in its own scope: at most three attempts, and the whole scope is aborted once its
+ * deadline passes, so a stalled transport cannot keep spending or hold the run
+ */
 export function runBaselineArm(
   baseline: BaselineModule,
   snapshot: ReplaySnapshot,
+  timeoutMs = DEFAULT_BASELINE_TIMEOUT_MS,
 ): Promise<ArmResult> {
+  const ctx = new DispatchContext("baseline", { baseline: BASELINE_ATTEMPTS });
   return armResult(
-    () => baseline.generatePRDescription(clone(snapshot.patches), clone(snapshot.metadata)),
+    () =>
+      withDispatchContext(ctx, () => {
+        let timer: NodeJS.Timeout | undefined;
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            ctx.close();
+            reject(new StalledDispatchError());
+          }, timeoutMs);
+        });
+        return Promise.race([
+          baseline.generatePRDescription(clone(snapshot.patches), clone(snapshot.metadata)),
+          deadline,
+        ]).finally(() => clearTimeout(timer));
+      }),
     () => null,
   );
 }
 
 const BASELINE_GENERATE = join("packages", "core", "dist", "description", "generate.js");
-const BASELINE_PROMPT = join("packages", "core", "dist", "description", "prompt.js");
 
 /**
  * the baseline worktree must sit at exactly the baseline release with its tracked files untouched
@@ -400,17 +994,16 @@ export async function verifyBaselineCheckout(
   if (head !== expected) throw new Error(`EVAL_BASE is at ${head}, expected ${expected}`);
   const dirty = (await git(basePath, ["status", "--porcelain", "--untracked-files=no"])).trim();
   if (dirty !== "") throw new Error("EVAL_BASE has modified tracked files");
-  for (const file of [BASELINE_GENERATE, BASELINE_PROMPT]) {
-    await access(join(basePath, file)).catch(() => {
-      throw new Error(`EVAL_BASE has no build output at ${file}; build it in that worktree`);
-    });
-  }
+  await access(join(basePath, BASELINE_GENERATE)).catch(() => {
+    throw new Error(
+      `EVAL_BASE has no build output at ${BASELINE_GENERATE}; build it in that worktree`,
+    );
+  });
 }
 
 export type ModuleImporter = (url: string) => Promise<unknown>;
 
 const BaselineGenerateSchema = z.object({ generatePRDescription: z.function() }).loose();
-const BaselinePromptSchema = z.object({ buildDescriptionSystemPrompt: z.function() }).loose();
 
 export async function loadBaseline(
   basePath: string,
@@ -420,31 +1013,23 @@ export async function loadBaseline(
   const generate = BaselineGenerateSchema.parse(
     await importer(pathToFileURL(join(basePath, BASELINE_GENERATE)).href),
   );
-  const prompt = BaselinePromptSchema.parse(
-    await importer(pathToFileURL(join(basePath, BASELINE_PROMPT)).href),
-  );
   return {
     generatePRDescription:
       generate.generatePRDescription as BaselineModule["generatePRDescription"],
-    systemPrompt: String((prompt.buildDescriptionSystemPrompt as () => unknown)()),
   };
-}
-
-export function promptHash(text: string): string {
-  return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
 export interface CapturedWrite {
   method: string;
   /** the time since the provider was made, so a run can tell when its summary went out */
   atMs: number;
-  /** the written text's length; the text itself stays in memory only for the description */
   chars: number;
 }
 
 /**
- * a provider over one frozen snapshot: reads come from the snapshot and pinned git objects, every
- * write is kept in memory, and the two calls that act on people outside the PR are refused
+ * a provider over one frozen snapshot. the target branch is the case's first parent and the source
+ * its commit, read from pinned git objects; any other ref reads nothing. every write is kept in
+ * memory, and the call that would act on people outside the PR is refused
  */
 export function createCaptureProvider(snapshot: ReplaySnapshot, repo?: string) {
   const startedAt = performance.now();
@@ -454,12 +1039,27 @@ export function createCaptureProvider(snapshot: ReplaySnapshot, repo?: string) {
     writes.push({ method, atMs: Math.round(performance.now() - startedAt), chars: text.length });
     return Promise.resolve();
   };
+  const at = (ref: string): string | null =>
+    ref === snapshot.headSha
+      ? snapshot.headSha
+      : ref === snapshot.metadata.targetBranch
+        ? snapshot.baseSha
+        : null;
+  const read = (path: string, ref: string) => {
+    const sha = at(ref);
+    return repo && sha ? readBlobAt(repo, sha, path) : Promise.resolve(null);
+  };
   const provider: GitProvider = {
     getDiff: () => Promise.resolve(clone(snapshot.patches)),
     getPRMetadata: () => Promise.resolve({ ...clone(snapshot.metadata), description }),
-    getFileContent: (path) =>
-      repo ? readBlobAt(repo, snapshot.headSha, path) : Promise.resolve(null),
-    searchCode: (query) => (repo ? grepAt(repo, snapshot.headSha, query) : Promise.resolve([])),
+    getFileContent: read,
+    readFile: read,
+    listDirectory: (path, ref) => {
+      const sha = at(ref);
+      return repo && sha ? listDirectoryAt(repo, sha, path) : Promise.resolve(null);
+    },
+    // a hosted code search indexes the default branch, which is the target
+    searchCode: (query) => (repo ? grepAt(repo, snapshot.baseSha, query) : Promise.resolve([])),
     readDescriptionSnapshot: () => Promise.resolve({ description, headSha: snapshot.headSha }),
     postSummaryComment: (markdown) => capture("postSummaryComment", markdown),
     postInlineComments: (findings) => capture("postInlineComments", JSON.stringify(findings)),
@@ -501,80 +1101,90 @@ export function samplePlatform(provider: GitProvider, writer: boolean): ReviewPl
   };
 }
 
-/** one full review with cold caches: a new provider, meter and run every time */
+export interface SampleOptions {
+  repo?: string;
+  runReview?: (platform: ReviewPlatform) => Promise<number>;
+  /** the sample's own review budget; omitted only where nothing can be sent */
+  reviewRunTokens?: number;
+}
+
+/**
+ * one full review with cold caches: a new provider, meter and scope every time. the review and the
+ * writer are recorded apart: the review must return 0 and post a summary, and a description must be
+ * written exactly when the writer is on
+ */
 export async function runPipelineSample(
   snapshot: ReplaySnapshot,
   planned: PlannedSample,
-  options: { repo?: string; runReview?: (platform: ReviewPlatform) => Promise<number> } = {},
+  options: SampleOptions = {},
 ): Promise<PipelineSample> {
   const meter = new UsageMeter();
   const { provider, writes } = createCaptureProvider(snapshot, options.repo);
+  const ctx = new DispatchContext(
+    "sample",
+    { optional: candidateAttempts(snapshot) },
+    options.reviewRunTokens === undefined ? undefined : new TokenLedger(options.reviewRunTokens),
+  );
   const startedAt = performance.now();
   let failure: string | undefined;
+  let exitCode: number | null = null;
   try {
-    await withMeter(meter, () =>
-      (options.runReview ?? runPrReview)(samplePlatform(provider, planned.writer === "on")),
+    exitCode = await withDispatchContext(ctx, () =>
+      withMeter(meter, () =>
+        (options.runReview ?? runPrReview)(samplePlatform(provider, planned.writer === "on")),
+      ),
     );
   } catch (err) {
     failure = failureReason(err);
   }
   const summary = writes.find((w) => w.method === "postSummaryComment");
+  const reviewFailure =
+    failure ?? (exitCode !== 0 ? "NonZeroExit" : !summary ? "NoSummaryPosted" : undefined);
   return {
-    ...planned,
-    status: failure === undefined && summary ? "ok" : "failed",
-    ...(failure !== undefined ? { failure } : !summary && { failure: "no summary was posted" }),
+    caseId: planned.caseId,
+    repeat: planned.repeat,
+    writer: planned.writer,
+    order: planned.order,
+    review: {
+      status: reviewFailure === undefined ? "ok" : "failed",
+      exitCode,
+      summaryPosted: summary !== undefined,
+      ...(reviewFailure !== undefined && { failure: reviewFailure }),
+    },
+    description: {
+      expected: planned.writer === "on",
+      written: writes.some((w) => w.method === "updatePRDescription"),
+    },
     summaryMs: summary?.atMs ?? null,
     totalMs: Math.round(performance.now() - startedAt),
     usage: meter.byRole,
     toolCalls: meter.toolCalls,
     timeouts: meter.timeouts,
     peakRequests: meter.peak,
-    descriptionWritten: writes.some((w) => w.method === "updatePRDescription"),
   };
 }
 
-/** a model call's worst case: the writer's diff budget, tool results, system prompt and answer */
-export const DESCRIPTION_CALL_CEILING_TOKENS = 60_000;
-export const SAMPLE_REPEATS = 3;
-
-/** the most a run could spend: every arm and sample at its ceiling */
+/**
+ * the most a run can spend, from bounds the gate enforces: each case's baseline and candidate
+ * attempts at their largest request, and each sample's review budget plus its writer's attempts
+ */
 export function worstCaseTokens(
   snapshots: readonly ReplaySnapshot[],
   reviewRunTokens: number,
+  limits: GateLimits = DEFAULT_GATE_LIMITS,
 ): number {
-  return snapshots.reduce((total, s) => {
-    const steps = resolveDescriptionBudget(s.patches).maxSteps;
-    const pair = DESCRIPTION_CALL_CEILING_TOKENS * (1 + steps);
-    const samples =
-      SAMPLE_REPEATS * (2 * reviewRunTokens + steps * DESCRIPTION_CALL_CEILING_TOKENS);
-    return total + pair + samples;
-  }, 0);
-}
-
-export class BudgetExceededError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "BudgetExceededError";
+  const attempt = attemptBound(limits, limits.maxDescriptionRequestBytes);
+  let total = 0;
+  for (const s of snapshots) {
+    const writer = safeMul(candidateAttempts(s), attempt);
+    total = safeAdd(
+      total,
+      safeMul(BASELINE_ATTEMPTS, attempt),
+      writer,
+      safeMul(SAMPLE_REPEATS, safeAdd(safeMul(2, reviewRunTokens), writer)),
+    );
   }
-}
-
-/** refuses a dispatch whose worst case no longer fits; a run stops rather than thinning its set */
-export class TokenLedger {
-  private used = 0;
-  constructor(private readonly max: number) {}
-  get spent(): number {
-    return this.used;
-  }
-  assertFits(worstCase: number, what: string): void {
-    if (this.used + worstCase > this.max) {
-      throw new BudgetExceededError(
-        `${what} could use ${worstCase} tokens, but only ${this.max - this.used} of ${this.max} remain`,
-      );
-    }
-  }
-  record(tokens: number): void {
-    this.used += tokens;
-  }
+  return total;
 }
 
 export interface LiveApproval {
@@ -584,18 +1194,26 @@ export interface LiveApproval {
   base: string;
   out: string;
   seed: string;
+  baselineTimeoutMs: number;
 }
 
-function positiveInt(raw: string | undefined, name: string): number {
+const MAX_DIGITS = 15;
+
+/** a positive integer that stays exact in a double; anything longer or stranger is refused */
+export function safePositiveInt(raw: string | undefined, name: string): number {
   const value = raw?.trim() ?? "";
-  if (!/^\d+$/.test(value) || Number(value) <= 0)
-    throw new Error(`${name} must be a positive integer`);
+  if (
+    !new RegExp(`^[1-9]\\d{0,${MAX_DIGITS - 1}}$`).test(value) ||
+    !Number.isSafeInteger(Number(value))
+  ) {
+    throw new Error(`${name} must be a positive integer of at most ${MAX_DIGITS} digits`);
+  }
   return Number(value);
 }
 
 /**
- * a live run needs a human to have named the model, confirmed the inputs are sanitized and set a
- * numeric token bound; every missing piece stops it before any model is called
+ * a live run needs a human to have named the model, confirmed the inputs are sanitized and set
+ * numeric token bounds; every missing piece stops it before any model is called
  */
 export function readLiveApproval(env: NodeJS.ProcessEnv, resolvedModel: string): LiveApproval {
   if (env.EVAL_APPROVED_MODEL !== resolvedModel) {
@@ -608,13 +1226,24 @@ export function readLiveApproval(env: NodeJS.ProcessEnv, resolvedModel: string):
   const out = env.EVAL_OUT?.trim() ?? "";
   if (base === "") throw new Error("EVAL_BASE must name the baseline worktree");
   if (out === "") throw new Error("EVAL_OUT must name the private output directory");
+  const seed = env.EVAL_SEED?.trim() ?? "";
   return {
     model: resolvedModel,
-    maxTokens: positiveInt(env.EVAL_MAX_TOKENS, "EVAL_MAX_TOKENS"),
-    reviewRunTokens: positiveInt(env.EVAL_REVIEW_RUN_TOKENS, "EVAL_REVIEW_RUN_TOKENS"),
+    maxTokens: safePositiveInt(env.EVAL_MAX_TOKENS, "EVAL_MAX_TOKENS"),
+    reviewRunTokens: safePositiveInt(env.EVAL_REVIEW_RUN_TOKENS, "EVAL_REVIEW_RUN_TOKENS"),
     base,
     out,
-    seed: env.EVAL_SEED?.trim() ?? new Date().toISOString(),
+    seed:
+      seed === ""
+        ? createHash("sha256")
+            .update(String(Date.now()) + String(Math.random()))
+            .digest("hex")
+            .slice(0, 16)
+        : seed,
+    baselineTimeoutMs:
+      env.EVAL_BASELINE_TIMEOUT_MS === undefined
+        ? DEFAULT_BASELINE_TIMEOUT_MS
+        : safePositiveInt(env.EVAL_BASELINE_TIMEOUT_MS, "EVAL_BASELINE_TIMEOUT_MS"),
   };
 }
 
@@ -632,33 +1261,17 @@ export function sharedSettings(): { model: string; settings: Record<string, unkn
   };
 }
 
-function blindCase(c: HistoricalCase, pair: PairRecord, key: BlindKey): BlindCase {
-  const side = (arm: "baseline" | "candidate") => {
-    const r = pair[arm];
-    return r.status === "ok"
-      ? { failed: false, diagramEmitted: r.diagramEmitted, markdown: r.markdown }
-      : { failed: true, diagramEmitted: false, markdown: null };
-  };
-  const a = labelOf(key, c.id, "baseline") === "A" ? "baseline" : "candidate";
-  return {
-    caseId: c.id,
-    title: c.title,
-    reviewerQuestion: c.reviewerQuestion,
-    requiredFacts: c.facts.map((f) => f.claim),
-    prohibitedClaims: c.prohibitedClaims,
-    diagramUseful: c.diagramUseful,
-    A: side(a),
-    B: side(a === "baseline" ? "candidate" : "baseline"),
-  };
-}
-
 export interface EvaluationDeps {
   /** the candidate checkout, whose git objects hold every case's history */
   repo: string;
   baseline: BaselineModule;
   cases: readonly HistoricalCase[];
   approval: LiveApproval;
+  /** a directory reserveEvalOut made for this run, before anything was spent */
   out: string;
+  /** installed as the global fetch; the run refuses to start without it */
+  gate: TransportGate;
+  mode?: "offline" | "live";
   runReview?: (platform: ReviewPlatform) => Promise<number>;
 }
 
@@ -666,80 +1279,127 @@ export interface EvaluationSummary {
   pairs: number;
   samples: number;
   failedDrafts: number;
-  failedSamples: number;
-  tokensSpent: number;
+  failedReviews: number;
+  stoppedEarly: boolean;
+  tokensCommitted: number;
 }
 
 /**
- * the whole acceptance exercise: every snapshot is read and the worst case checked before the first
- * model call, then the paired drafts, then the writer off and on samples. every outcome, failures
- * included, is written to the private directory with a blank sheet for the rater
+ * the whole acceptance exercise: the gate, the evidence and the worst case are checked before the
+ * first model call, then the paired drafts, then the writer off and on samples. every outcome,
+ * failures included, is written to the reserved private directory with a blank sheet for the rater
  */
 export async function runEvaluation(deps: EvaluationDeps): Promise<EvaluationSummary> {
-  const { repo, baseline, cases, approval, out } = deps;
+  const { repo, baseline, cases, approval, out, gate } = deps;
+  if (globalThis.fetch !== gate.fetch) {
+    throw new RefusedDispatchError(
+      "the transport gate must be the global fetch before anything is sent",
+    );
+  }
+  if (gate.approved.model !== approval.model)
+    throw new RefusedDispatchError("the gate guards another model");
+  const evidence = (await Promise.all(cases.map((c) => caseEvidenceProblems(repo, c)))).flat();
+  if (evidence.length > 0) throw new Error(`case evidence does not hold: ${evidence.join("; ")}`);
   const snapshots = await Promise.all(cases.map((c) => buildHistoricalSnapshot(repo, c)));
-  const worst = worstCaseTokens(snapshots, approval.reviewRunTokens);
-  const ledger = new TokenLedger(approval.maxTokens);
-  ledger.assertFits(worst, `the full set of ${cases.length} cases`);
+  gate.ledger.assertFits(
+    worstCaseTokens(snapshots, approval.reviewRunTokens, gate.limits),
+    `the full set of ${cases.length} cases`,
+  );
 
   const shared = sharedSettings();
-  const key = assignBlind(
-    cases.map((c) => c.id),
-    approval.seed,
-  );
+  const ids = cases.map((c) => c.id);
+  const key = assignBlind(ids, approval.seed);
+  let stoppedEarly = false;
+  const draftBound = attemptBound(gate.limits, gate.limits.maxDescriptionRequestBytes);
   const pairs: PairRecord[] = [];
   const statuses: CaseRunStatus[] = [];
+  const notSent = (): ArmResult => ({
+    status: "failed",
+    reason: "BudgetExceededError",
+    durationMs: 0,
+  });
   for (const [i, c] of cases.entries()) {
     const snapshot = snapshots[i];
-    const steps = resolveDescriptionBudget(snapshot.patches).maxSteps;
-    ledger.assertFits(DESCRIPTION_CALL_CEILING_TOKENS * (1 + steps), `the drafts for ${c.id}`);
-    const base = await runBaselineArm(baseline, snapshot);
-    const candidate = await runCandidateArm(snapshot, { repo });
-    for (const r of [base, candidate]) if (r.status === "ok") ledger.record(r.totalTokens);
+    let base: ArmResult;
+    let candidate: ArmResult;
+    try {
+      gate.ledger.assertFits(
+        safeMul(BASELINE_ATTEMPTS + candidateAttempts(snapshot), draftBound),
+        `the drafts for ${c.id}`,
+      );
+      base = await runBaselineArm(baseline, snapshot, approval.baselineTimeoutMs);
+      candidate = await runCandidateArm(snapshot, { repo });
+    } catch {
+      stoppedEarly = true;
+      base = notSent();
+      candidate = notSent();
+    }
     pairs.push({ caseId: c.id, baseline: base, candidate });
-    const failed = [base, candidate].flatMap((r) => (r.status === "failed" ? [r.reason] : []));
-    statuses.push(
-      failed.length === 0
-        ? { caseId: c.id, status: "drafted" }
-        : {
-            caseId: c.id,
-            status: "failed",
-            reason: failed.join("; "),
-          },
-    );
+    const failures = [base, candidate].flatMap((r) => (r.status === "failed" ? [r.reason] : []));
+    statuses.push({ caseId: c.id, status: failures.length === 0 ? "drafted" : "failed", failures });
   }
 
   const samples: PipelineSample[] = [];
-  for (const planned of planSamples(
-    cases.map((c) => c.id),
-    SAMPLE_REPEATS,
-  )) {
-    const snapshot = snapshots[cases.findIndex((c) => c.id === planned.caseId)];
-    const steps = resolveDescriptionBudget(snapshot.patches).maxSteps;
-    const writerTokens = planned.writer === "on" ? steps * DESCRIPTION_CALL_CEILING_TOKENS : 0;
-    ledger.assertFits(approval.reviewRunTokens + writerTokens, `sample ${planned.order}`);
-    const sample = await runPipelineSample(snapshot, planned, {
-      repo,
-      ...(deps.runReview && { runReview: deps.runReview }),
-    });
-    for (const u of Object.values(sample.usage)) ledger.record(u.inputTokens + u.outputTokens);
+  for (const planned of planSamples(ids, SAMPLE_REPEATS)) {
+    const snapshot = snapshots[ids.indexOf(planned.caseId)];
+    const writerTokens =
+      planned.writer === "on" ? safeMul(candidateAttempts(snapshot), draftBound) : 0;
+    let sample: PipelineSample;
+    try {
+      gate.ledger.assertFits(
+        safeAdd(approval.reviewRunTokens, writerTokens),
+        `sample ${planned.order}`,
+      );
+      sample = await runPipelineSample(snapshot, planned, {
+        repo,
+        reviewRunTokens: approval.reviewRunTokens,
+        ...(deps.runReview && { runReview: deps.runReview }),
+      });
+    } catch {
+      stoppedEarly = true;
+      sample = {
+        ...planned,
+        review: {
+          status: "failed",
+          exitCode: null,
+          summaryPosted: false,
+          failure: "BudgetExceededError",
+        },
+        description: { expected: planned.writer === "on", written: false },
+        summaryMs: null,
+        totalMs: 0,
+        usage: {},
+        toolCalls: 0,
+        timeouts: 0,
+        peakRequests: 0,
+      };
+    }
     samples.push(sample);
   }
 
   const metadata: RunMetadata = {
-    mode: "live",
+    mode: deps.mode ?? "live",
     createdAt: new Date().toISOString(),
     candidateRevision: (await git(repo, ["rev-parse", "HEAD"])).trim(),
     baselineRevision: BASELINE_SHA,
     model: shared.model,
     settings: shared.settings,
-    promptHashes: {
-      baseline: promptHash(baseline.systemPrompt),
-      candidate: promptHash(buildDescriptionSystemPrompt()),
-    },
+    promptVariants: gate.promptVariants,
+    transport: gate.byRole,
     seed: approval.seed,
-    maxTokens: approval.maxTokens,
-    expected: { cases: cases.length, samples: cases.length * SAMPLE_REPEATS * 2 },
+    budget: {
+      maxTokens: approval.maxTokens,
+      reviewRunTokens: approval.reviewRunTokens,
+      outputCapTokens: gate.limits.outputCapTokens,
+      maxDescriptionRequestBytes: gate.limits.maxDescriptionRequestBytes,
+      attemptTimeoutMs: gate.limits.attemptTimeoutMs,
+      baselineTimeoutMs: approval.baselineTimeoutMs,
+    },
+    tokensCommitted: gate.ledger.spent,
+    stoppedEarly: stoppedEarly || gate.halted,
+    plannedCaseIds: ids,
+    repeats: SAMPLE_REPEATS,
+    provenance: { ...METADATA_PROVENANCE },
     cases: statuses,
   };
   await writeRunArtifacts(out, {
@@ -752,11 +1412,9 @@ export async function runEvaluation(deps: EvaluationDeps): Promise<EvaluationSum
   return {
     pairs: pairs.length,
     samples: samples.length,
-    failedDrafts: pairs.reduce(
-      (n, p) => n + [p.baseline, p.candidate].filter((r) => r.status === "failed").length,
-      0,
-    ),
-    failedSamples: samples.filter((s) => s.status === "failed").length,
-    tokensSpent: ledger.spent,
+    failedDrafts: statuses.reduce((n, s) => n + s.failures.length, 0),
+    failedReviews: samples.filter((s) => s.review.status === "failed").length,
+    stoppedEarly: metadata.stoppedEarly,
+    tokensCommitted: gate.ledger.spent,
   };
 }

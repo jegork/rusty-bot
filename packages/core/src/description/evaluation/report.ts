@@ -1,17 +1,25 @@
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { HISTORICAL_CASES, type HistoricalCase } from "./cases.js";
 import {
   BlindKeySchema,
+  FailureLabelSchema,
+  PipelineSampleSchema,
   RatingsSheetSchema,
   RateCardSchema,
+  RoleUsageSchema,
+  assignBlind,
   decide,
+  labelOf,
+  normalizedScore,
+  planSamples,
   priceTokens,
   ratingProblems,
   revealRatings,
   summarizeLatency,
   summarizeQuality,
-  normalizedScore,
   type BlindCaseFacts,
   type BlindKey,
   type CostEstimate,
@@ -19,63 +27,106 @@ import {
   type RateCard,
   type RatingsSheet,
   type RevealedCase,
-  type RoleUsage,
   type Verdict,
 } from "./score.js";
 
-/** one arm's draft for one case; a failure keeps its bounded reason and is never dropped */
-export type ArmResult =
-  | {
-      status: "ok";
-      markdown: string;
-      partial: boolean;
-      diagramEmitted: boolean;
-      durationMs: number;
-      totalTokens: number;
-      /** null when the arm reports only a total, as the baseline does */
-      usage: RoleUsage | null;
-    }
-  | { status: "failed"; reason: string; durationMs: number };
+export const SAMPLE_REPEATS = 3;
+const FullSha = z.string().regex(/^[0-9a-f]{40}$/);
+const Count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const PromptHash = z.string().regex(/^[0-9a-f]{16}$/);
+const DispatchRoleSchema = z.enum(["baseline", "candidate", "review", "optional"]);
 
-export interface PairRecord {
-  caseId: string;
-  baseline: ArmResult;
-  candidate: ArmResult;
-}
+/** one arm's draft for one case; a failure keeps only a bounded label and is never dropped */
+export const ArmResultSchema = z.discriminatedUnion("status", [
+  z
+    .object({
+      status: z.literal("ok"),
+      markdown: z.string().min(1),
+      partial: z.boolean(),
+      diagramEmitted: z.boolean(),
+      durationMs: Count,
+      totalTokens: Count,
+      /** null when the arm reports only a total */
+      usage: RoleUsageSchema.nullable(),
+    })
+    .strict(),
+  z.object({ status: z.literal("failed"), reason: FailureLabelSchema, durationMs: Count }).strict(),
+]);
+export type ArmResult = z.infer<typeof ArmResultSchema>;
 
-export interface CaseRunStatus {
-  caseId: string;
-  /** drafted by both arms, or why a draft or the case's input could not be used */
-  status: "drafted" | "failed" | "skipped";
-  reason?: string;
-}
+export const PairRecordSchema = z
+  .object({ caseId: z.string().min(1), baseline: ArmResultSchema, candidate: ArmResultSchema })
+  .strict();
+export type PairRecord = z.infer<typeof PairRecordSchema>;
 
-/** what a reader needs to reproduce the run; never a credential, prompt or model answer */
-export interface RunMetadata {
-  mode: "offline" | "live";
-  createdAt: string;
-  candidateRevision: string;
-  baselineRevision: string;
-  model: string;
-  settings: Record<string, unknown>;
-  promptHashes: { baseline: string; candidate: string };
-  seed: string;
-  maxTokens: number | null;
-  expected: { cases: number; samples: number };
-  cases: CaseRunStatus[];
-}
+export const CaseRunStatusSchema = z
+  .object({
+    caseId: z.string().min(1),
+    /** drafted by both arms, or the bounded labels of the drafts that failed */
+    status: z.enum(["drafted", "failed"]),
+    failures: z.array(FailureLabelSchema),
+  })
+  .strict();
+export type CaseRunStatus = z.infer<typeof CaseRunStatusSchema>;
+
+/** model traffic as the transport saw it, per role; never a prompt or an answer */
+export const TransportUsageSchema = z
+  .object({
+    attempts: Count,
+    inputTokens: Count,
+    outputTokens: Count,
+    /** attempts whose billed usage is unknown, so their whole reservation was kept */
+    unknownAttempts: Count,
+    retainedTokens: Count,
+  })
+  .strict();
+export type TransportUsage = z.infer<typeof TransportUsageSchema>;
+
+/** what a reader needs to reproduce the run; never a credential, prompt, answer or error text */
+export const RunMetadataSchema = z
+  .object({
+    mode: z.enum(["offline", "live"]),
+    createdAt: z.string().min(1),
+    candidateRevision: FullSha,
+    baselineRevision: FullSha,
+    model: z.string().min(1),
+    settings: z.record(z.string(), z.unknown()),
+    /** hashes of the system prompt and tool names actually sent, counted per role */
+    promptVariants: z.partialRecord(DispatchRoleSchema, z.record(PromptHash, Count)),
+    transport: z.partialRecord(DispatchRoleSchema, TransportUsageSchema),
+    seed: z.string().min(1),
+    budget: z.record(z.string(), Count),
+    tokensCommitted: Count,
+    /** true when dispatch stopped before the plan was done; such a run decides nothing */
+    stoppedEarly: z.boolean(),
+    plannedCaseIds: z.array(z.string().min(1)),
+    repeats: z.literal(SAMPLE_REPEATS),
+    /** what the metadata holds per case, in place of invented history */
+    provenance: z.record(z.string(), z.string()),
+    cases: z.array(CaseRunStatusSchema),
+  })
+  .strict();
+export type RunMetadata = z.infer<typeof RunMetadataSchema>;
+
+const BlindSideSchema = z
+  .object({ failed: z.boolean(), diagramEmitted: z.boolean(), markdown: z.string().nullable() })
+  .strict();
 
 /** what the rater sees for one case: the question, the ground truth, and two unnamed outputs */
-export interface BlindCase {
-  caseId: string;
-  title: string;
-  reviewerQuestion: string;
-  requiredFacts: string[];
-  prohibitedClaims: string[];
-  diagramUseful: boolean;
-  A: { failed: boolean; diagramEmitted: boolean; markdown: string | null };
-  B: { failed: boolean; diagramEmitted: boolean; markdown: string | null };
-}
+export const BlindCaseSchema = z
+  .object({
+    caseId: z.string().min(1),
+    title: z.string(),
+    reviewerQuestion: z.string(),
+    requiredFacts: z.array(z.string()),
+    prohibitedClaims: z.array(z.string()),
+    diagramUseful: z.boolean(),
+    A: BlindSideSchema,
+    B: BlindSideSchema,
+  })
+  .strict();
+export type BlindCase = z.infer<typeof BlindCaseSchema>;
+const BlindOutputsSchema = z.object({ cases: z.array(BlindCaseSchema) }).strict();
 
 export const PRIVATE_DIR = "private";
 export const BLIND_DIR = "blind";
@@ -90,44 +141,82 @@ export const ARTIFACTS = {
   verdict: "verdict.json",
 } as const;
 
+// the transport markers that tell the legacy body from a v2 one; a rater must see neither
+const TRANSPORT_MARKER = /<!--\s*rusty-bot-description[^>]*-->[ \t]*\r?\n?/g;
+
+/** the text a rater sees: the draft without the markers that would name its arm */
+export function blindCopy(markdown: string): string {
+  return markdown.replace(TRANSPORT_MARKER, "").trim();
+}
+
 function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 /**
- * the private output directory: an absolute path outside the checkout, created owner-only. model
- * answers and ratings must never land where a commit could pick them up
+ * a fresh private directory for one run, made before anything is spent: an absolute path outside
+ * the checkout that does not exist yet. mkdir without recursion fails on any existing entry,
+ * a symlink included, so a reused or redirected location is refused rather than written through
  */
-export async function resolveEvalOut(
+export async function reserveEvalOut(
   raw: string | undefined,
   checkoutRoot: string,
 ): Promise<string> {
   const value = raw?.trim() ?? "";
   if (value === "") throw new Error("EVAL_OUT must name the private output directory");
   if (!isAbsolute(value)) throw new Error("EVAL_OUT must be an absolute path");
-  await mkdir(value, { recursive: true, mode: 0o700 });
+  const name = basename(value);
+  if (name === "" || name === "." || name === "..")
+    throw new Error("EVAL_OUT must name a directory");
+  const parent = await realpath(dirname(value)).catch(() => {
+    throw new Error("EVAL_OUT's parent directory must exist");
+  });
+  const out = join(parent, name);
+  if (isInside(await realpath(checkoutRoot), out)) {
+    throw new Error("EVAL_OUT must be outside the checkout");
+  }
+  try {
+    await mkdir(out, { mode: 0o700 });
+  } catch (err) {
+    if ((err as { code?: unknown }).code === "EEXIST") {
+      throw new Error("EVAL_OUT already exists; every run needs a fresh directory");
+    }
+    throw err;
+  }
+  await mkdir(join(out, PRIVATE_DIR), { mode: 0o700 });
+  await mkdir(join(out, BLIND_DIR), { mode: 0o700 });
+  return out;
+}
+
+async function assertRealDirectory(path: string, what: string): Promise<void> {
+  const info = await lstat(path).catch(() => null);
+  if (!info?.isDirectory()) throw new Error(`${what} must be an existing directory, not a link`);
+}
+
+/** an earlier run's directory, for reporting only: it must exist and must not be redirected */
+export async function openEvalOut(raw: string | undefined, checkoutRoot: string): Promise<string> {
+  const value = raw?.trim() ?? "";
+  if (value === "" || !isAbsolute(value)) throw new Error("EVAL_OUT must be an absolute path");
+  await assertRealDirectory(value, "EVAL_OUT");
   const out = await realpath(value);
   if (isInside(await realpath(checkoutRoot), out)) {
     throw new Error("EVAL_OUT must be outside the checkout");
   }
+  await assertRealDirectory(join(out, PRIVATE_DIR), "EVAL_OUT/private");
+  await assertRealDirectory(join(out, BLIND_DIR), "EVAL_OUT/blind");
   return out;
 }
 
-// records are write-once so a second run never overwrites the first run's results or a rater's
-// work; the report and verdict are derived from them and may be redone after the sheet is fixed
+// records are write-once so nothing overwrites a run's results or a rater's work; the report and
+// verdict are derived from them and may be redone after the sheet is fixed
 async function writeJson(
   out: string,
   file: string,
   value: unknown,
   flag: "wx" | "w" = "wx",
 ): Promise<void> {
-  await mkdir(join(out, file, ".."), { recursive: true, mode: 0o700 });
   await writeFile(join(out, file), JSON.stringify(value, null, 2) + "\n", { flag, mode: 0o600 });
-}
-
-async function readJson(out: string, file: string): Promise<unknown> {
-  return JSON.parse(await readFile(join(out, file), "utf8")) as unknown;
 }
 
 export interface RunArtifacts {
@@ -138,11 +227,12 @@ export interface RunArtifacts {
   outputs: BlindCase[];
 }
 
-/** a blank sheet: every label is null, and a failed output stays null */
+/** a blank sheet: every label is null until a person rates it; a failed output stays null */
 export function ratingsTemplate(outputs: readonly BlindCase[]): RatingsSheet {
   return { cases: outputs.map((c) => ({ caseId: c.caseId, A: null, B: null })) };
 }
 
+/** writes into a directory reserveEvalOut made for this run */
 export async function writeRunArtifacts(out: string, artifacts: RunArtifacts): Promise<void> {
   await writeJson(out, ARTIFACTS.run, artifacts.run);
   await writeJson(out, ARTIFACTS.key, artifacts.key);
@@ -150,6 +240,27 @@ export async function writeRunArtifacts(out: string, artifacts: RunArtifacts): P
   await writeJson(out, ARTIFACTS.samples, artifacts.samples);
   await writeJson(out, ARTIFACTS.outputs, { cases: artifacts.outputs });
   await writeJson(out, ARTIFACTS.ratings, ratingsTemplate(artifacts.outputs));
+}
+
+/** the rater's view of one case, built only from the manifest and the drafts' blind copies */
+export function blindCase(c: HistoricalCase, pair: PairRecord, key: BlindKey): BlindCase {
+  const side = (arm: "baseline" | "candidate") => {
+    const r = pair[arm];
+    return r.status === "ok"
+      ? { failed: false, diagramEmitted: r.diagramEmitted, markdown: blindCopy(r.markdown) }
+      : { failed: true, diagramEmitted: false, markdown: null };
+  };
+  const aArm = labelOf(key, c.id, "baseline") === "A" ? "baseline" : "candidate";
+  return {
+    caseId: c.id,
+    title: c.title,
+    reviewerQuestion: c.reviewerQuestion,
+    requiredFacts: c.facts.map((f) => f.claim),
+    prohibitedClaims: c.prohibitedClaims,
+    diagramUseful: c.diagramUseful,
+    A: side(aArm),
+    B: side(aArm === "baseline" ? "candidate" : "baseline"),
+  };
 }
 
 const CHARS_TO_ENTITY: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
@@ -162,138 +273,184 @@ export function escapeMarkdown(text: string): string {
     .replace(/[\\`*_{}[\]()#+\-.!|~]/g, (c) => `\\${c}`);
 }
 
-const BlindCaseSchema = z
-  .object({
-    caseId: z.string(),
-    diagramUseful: z.boolean(),
-    A: z.object({ failed: z.boolean(), diagramEmitted: z.boolean() }).loose(),
-    B: z.object({ failed: z.boolean(), diagramEmitted: z.boolean() }).loose(),
-  })
-  .loose();
-
-export interface ReportInput {
+/** records that passed every check; aggregation only ever sees these */
+export interface ValidRun {
   run: RunMetadata;
   key: BlindKey;
   pairs: PairRecord[];
   samples: PipelineSample[];
+  outputs: BlindCase[];
+  ratings: RatingsSheet;
   facts: BlindCaseFacts[];
-  ratings: RatingsSheet | null;
-  /** problems found while reading the artifacts */
-  problems: string[];
 }
 
-/** reads a finished run back; a missing or malformed artifact is a problem, never a guess */
-export async function readRunArtifacts(out: string): Promise<ReportInput> {
+export type RunCheck = { ok: true; run: ValidRun } | { ok: false; problems: string[] };
+
+// an issue's code and path only: never a value or key from the file, and never which arm, so a
+// broken report cannot unblind the sheet
+function schemaProblems(file: string, error: z.ZodError): string[] {
+  return error.issues.slice(0, 3).map((i) => {
+    const path = i.path
+      .map((s) =>
+        typeof s === "number"
+          ? String(s)
+          : s === "baseline" || s === "candidate"
+            ? "arm"
+            : typeof s === "string" && /^[a-zA-Z]{1,40}$/.test(s)
+              ? s
+              : "?",
+      )
+      .join(".");
+    return `${file}: invalid record at ${path || "top level"} (${i.code})`;
+  });
+}
+
+function keyOf(s: { caseId: string; repeat: number; writer: string; order: number }): string {
+  return `${s.caseId}|${s.repeat}|${s.writer}|${s.order}`;
+}
+
+/**
+ * every check the records must pass before anything is revealed: schemas, the exact planned cases
+ * in order, the blind key recomputed from its seed, one pair per case, exactly the planned samples
+ * and the blind sheet agreeing with the private records. problems never name an arm
+ */
+export function checkRun(
+  raw: Record<keyof typeof ARTIFACTS, unknown>,
+  cases: readonly HistoricalCase[],
+): RunCheck {
   const problems: string[] = [];
-  const read = async <T>(file: string, parse: (v: unknown) => T): Promise<T | null> => {
-    try {
-      return parse(await readJson(out, file));
-    } catch (err) {
-      problems.push(`${file}: ${err instanceof Error ? err.message.split("\n")[0] : "unreadable"}`);
-      return null;
+  const parse = <T>(file: string, schema: z.ZodType<T>, value: unknown): T | null => {
+    const parsed = schema.safeParse(value);
+    if (parsed.success) return parsed.data;
+    problems.push(...schemaProblems(file, parsed.error));
+    return null;
+  };
+  const run = parse(ARTIFACTS.run, RunMetadataSchema, raw.run);
+  const key = parse(ARTIFACTS.key, BlindKeySchema, raw.key);
+  const pairs = parse(ARTIFACTS.pairs, z.array(PairRecordSchema), raw.pairs);
+  const samples = parse(ARTIFACTS.samples, z.array(PipelineSampleSchema), raw.samples);
+  const outputs = parse(ARTIFACTS.outputs, BlindOutputsSchema, raw.outputs);
+  const ratings = parse(ARTIFACTS.ratings, RatingsSheetSchema, raw.ratings);
+  if (!run || !key || !pairs || !samples || !outputs || !ratings) return { ok: false, problems };
+
+  const ids = cases.map((c) => c.id);
+  if (!isDeepStrictEqual(run.plannedCaseIds, ids)) {
+    problems.push("the run's planned cases are not the manifest's cases in order");
+  }
+  if (run.stoppedEarly) problems.push("the run stopped before its plan was done");
+  if (
+    key.seed !== run.seed ||
+    !isDeepStrictEqual(key.entries, assignBlind(ids, run.seed).entries)
+  ) {
+    problems.push("the blind key does not match the assignment its seed gives");
+  }
+
+  const pairCount = new Map<string, number>();
+  for (const p of pairs) pairCount.set(p.caseId, (pairCount.get(p.caseId) ?? 0) + 1);
+  for (const id of ids) {
+    const n = pairCount.get(id) ?? 0;
+    if (n !== 1) problems.push(`${id}: expected one pair of drafts, found ${n}`);
+  }
+  for (const id of pairCount.keys())
+    if (!ids.includes(id)) problems.push(`${id}: drafts for an unplanned case`);
+
+  const planned = new Set(planSamples(ids, SAMPLE_REPEATS).map(keyOf));
+  const seen = new Set<string>();
+  for (const s of samples) {
+    const k = keyOf(s);
+    if (!planned.has(k)) problems.push(`sample ${s.order}: not in the plan`);
+    else if (seen.has(k)) problems.push(`sample ${s.order}: recorded more than once`);
+    seen.add(k);
+    if (s.description.expected !== (s.writer === "on")) {
+      problems.push(`sample ${s.order}: the writer expectation does not match its setting`);
     }
-  };
-  const run = await read(ARTIFACTS.run, (v) => v as RunMetadata);
-  const key = await read(ARTIFACTS.key, (v) => BlindKeySchema.parse(v));
-  const pairs = await read(ARTIFACTS.pairs, (v) => z.array(z.unknown()).parse(v) as PairRecord[]);
-  const samples = await read(
-    ARTIFACTS.samples,
-    (v) => z.array(z.unknown()).parse(v) as PipelineSample[],
-  );
-  const outputs = await read(ARTIFACTS.outputs, (v) =>
-    z.object({ cases: z.array(BlindCaseSchema) }).parse(v),
-  );
-  const ratings = await read(ARTIFACTS.ratings, (v) => RatingsSheetSchema.parse(v));
-  if (!run || !key)
-    throw new Error(`the run's private records are unusable: ${problems.join("; ")}`);
-  return {
-    run,
-    key,
-    pairs: pairs ?? [],
-    samples: samples ?? [],
-    facts: (outputs?.cases ?? []).map((c) => ({
-      caseId: c.caseId,
-      diagramUseful: c.diagramUseful,
-      A: { failed: c.A.failed, diagramEmitted: c.A.diagramEmitted },
-      B: { failed: c.B.failed, diagramEmitted: c.B.diagramEmitted },
-    })),
-    ratings,
-    problems,
-  };
+    const succeeded =
+      s.review.exitCode === 0 && s.review.summaryPosted && s.review.failure === undefined;
+    if ((s.review.status === "ok") !== succeeded) {
+      problems.push(`sample ${s.order}: the review status does not match its outcome`);
+    }
+  }
+  const missing = [...planned].filter((k) => !seen.has(k)).length;
+  if (missing > 0) problems.push(`${missing} planned samples are missing`);
+
+  const statusCount = new Map<string, number>();
+  for (const st of run.cases) statusCount.set(st.caseId, (statusCount.get(st.caseId) ?? 0) + 1);
+  const outputById = new Map<string, BlindCase[]>();
+  for (const o of outputs.cases) outputById.set(o.caseId, [...(outputById.get(o.caseId) ?? []), o]);
+  for (const c of cases) {
+    const pair = pairs.find((p) => p.caseId === c.id);
+    const status = run.cases.find((st) => st.caseId === c.id);
+    if (statusCount.get(c.id) !== 1 || !status) {
+      problems.push(`${c.id}: expected one status`);
+    } else if (pair) {
+      const failures = [pair.baseline, pair.candidate].flatMap((r) =>
+        r.status === "failed" ? [r.reason] : [],
+      );
+      const expected = failures.length === 0 ? "drafted" : "failed";
+      if (
+        status.status !== expected ||
+        !isDeepStrictEqual([...status.failures].sort(), [...failures].sort())
+      ) {
+        problems.push(`${c.id}: the status does not match the drafts`);
+      }
+    }
+    const blind = outputById.get(c.id) ?? [];
+    if (blind.length !== 1) {
+      problems.push(`${c.id}: expected one blind case, found ${blind.length}`);
+    } else if (pair && !isDeepStrictEqual(blind[0], blindCase(c, pair, key))) {
+      problems.push(`${c.id}: the blind sheet does not match the private records`);
+    }
+  }
+  for (const id of outputById.keys())
+    if (!ids.includes(id)) problems.push(`${id}: blind case for an unplanned case`);
+
+  const facts: BlindCaseFacts[] = outputs.cases.map((o) => ({
+    caseId: o.caseId,
+    diagramUseful: o.diagramUseful,
+    A: { failed: o.A.failed, diagramEmitted: o.A.diagramEmitted },
+    B: { failed: o.B.failed, diagramEmitted: o.B.diagramEmitted },
+  }));
+  if (problems.length === 0) problems.push(...ratingProblems(facts, ratings));
+  if (problems.length > 0) return { ok: false, problems };
+  return { ok: true, run: { run, key, pairs, samples, outputs: outputs.cases, ratings, facts } };
 }
 
 export interface CostLine {
-  component: string;
+  role: string;
   estimate: CostEstimate;
 }
 
-export interface ReportResult {
-  verdict: Verdict;
-  revealed: RevealedCase[] | null;
-  costs: CostLine[];
+export type ReportResult =
+  | { verdict: Extract<Verdict, { status: "broken" }>; revealed: null; costs: null }
+  | { verdict: Verdict; revealed: RevealedCase[]; costs: CostLine[] };
+
+/** the cost per role as the transport counted it; unknown billed usage leaves the price unknown */
+export function costLines(run: RunMetadata, rateCard?: RateCard): CostLine[] {
+  return Object.entries(run.transport).map(([role, u]): CostLine => {
+    const estimate: CostEstimate =
+      u.unknownAttempts > 0
+        ? {
+            status: "unknown",
+            reason: `${u.unknownAttempts} attempts with unknown billed usage; ${u.retainedTokens} tokens kept reserved`,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+          }
+        : priceTokens(run.model, u, rateCard);
+    return { role, estimate };
+  });
 }
 
-function sumUsage(usages: (RoleUsage | null | undefined)[]): {
-  inputTokens: number;
-  outputTokens: number;
-} {
-  return usages.reduce<{ inputTokens: number; outputTokens: number }>(
-    (n, u) => ({
-      inputTokens: n.inputTokens + (u?.inputTokens ?? 0),
-      outputTokens: n.outputTokens + (u?.outputTokens ?? 0),
-    }),
-    { inputTokens: 0, outputTokens: 0 },
-  );
-}
-
-/** the verdict from a run's records and the rater's sheet, with the key revealed only if complete */
-export function evaluateRun(input: ReportInput, rateCard?: RateCard): ReportResult {
-  const problems = [...input.problems];
-  const expectedIds = input.run.cases.map((c) => c.caseId);
-  for (const id of expectedIds) {
-    if (!input.pairs.some((p) => p.caseId === id)) problems.push(`${id}: no paired drafts`);
-    if (!input.facts.some((f) => f.caseId === id)) problems.push(`${id}: no blind outputs`);
+/** the verdict from validated records; anything that fails a check is broken and reveals nothing */
+export function evaluateRun(check: RunCheck, rateCard?: RateCard): ReportResult {
+  if (!check.ok) {
+    return { verdict: { status: "broken", problems: check.problems }, revealed: null, costs: null };
   }
-  const ratingIssues = input.ratings ? ratingProblems(input.facts, input.ratings) : [];
-  problems.push(...ratingIssues);
-  const complete = input.ratings !== null && ratingIssues.length === 0;
-  const revealed = complete && input.ratings ? revealRatings(input.key, input.ratings) : null;
-  const quality = revealed ? summarizeQuality(revealed) : null;
-  const latency = summarizeLatency(input.samples);
-  const verdict = decide(input.run.expected, quality, latency, problems);
-
-  const ok = (arm: "baseline" | "candidate") =>
-    input.pairs.map((p) => p[arm]).filter((a) => a.status === "ok");
-  const baselineTotal = ok("baseline").reduce((n, a) => n + a.totalTokens, 0);
-  const costs: CostLine[] = [
-    {
-      component: "baseline drafts",
-      // the baseline reports one total, so its split and therefore its price are unknown
-      estimate: {
-        status: "unknown",
-        reason: `no input and output split; ${baselineTotal} tokens in total`,
-        inputTokens: 0,
-        outputTokens: 0,
-      },
-    },
-    {
-      component: "candidate drafts",
-      estimate: priceTokens(
-        input.run.model,
-        sumUsage(ok("candidate").map((a) => a.usage)),
-        rateCard,
-      ),
-    },
-    {
-      component: "pipeline samples",
-      estimate: priceTokens(
-        input.run.model,
-        sumUsage(input.samples.flatMap((s) => Object.values(s.usage))),
-        rateCard,
-      ),
-    },
-  ];
-  return { verdict, revealed, costs };
+  const { run, key, samples, ratings } = check.run;
+  const revealed = revealRatings(key, ratings);
+  const verdict = decide(summarizeQuality(revealed), summarizeLatency(samples));
+  // a harness fault found while deciding is as broken as a bad record: nothing is revealed
+  if (verdict.status === "broken") return { verdict, revealed: null, costs: null };
+  return { verdict, revealed, costs: costLines(run, rateCard) };
 }
 
 function cell(value: string | number | null): string {
@@ -307,108 +464,151 @@ function costCell(e: CostEstimate): string {
     : `${tokens}; price unknown (${escapeMarkdown(e.reason)})`;
 }
 
-export function renderReport(run: RunMetadata, result: ReportResult): string {
-  const { verdict, revealed, costs } = result;
+/**
+ * a broken run's report names its problems and nothing else: no seed, mapping, per-arm figures or
+ * scores, so a rater can still finish the sheet blind
+ */
+export function renderReport(
+  run: RunMetadata | null,
+  result: ReportResult,
+  key: BlindKey | null,
+): string {
   const lines: string[] = ["# Description evaluation", ""];
-  lines.push(
-    `- Candidate revision: ${cell(run.candidateRevision)}`,
-    `- Baseline revision: ${cell(run.baselineRevision)}`,
-    `- Model: ${cell(run.model)}`,
-    `- Prompt hashes: baseline ${cell(run.promptHashes.baseline)}, candidate ${cell(run.promptHashes.candidate)}`,
-    `- Blind seed: ${cell(run.seed)}`,
-    `- Sample size: ${run.expected.cases} cases, ${run.expected.samples} pipeline samples`,
-    "",
-  );
-  if (verdict.status === "broken") {
-    lines.push("## Verdict: broken evaluation", "", "No decision can be drawn from this run.", "");
-    for (const p of verdict.problems) lines.push(`- ${escapeMarkdown(p)}`);
-    lines.push("");
-  } else {
-    lines.push(`## Verdict: ${verdict.decision}`, "");
-    if (verdict.reasons.length === 0) lines.push("Every adoption rule holds.");
-    for (const r of verdict.reasons) lines.push(`- ${escapeMarkdown(r)}`);
-    const q = verdict.quality;
-    const l = verdict.latency;
+  if (run) {
     lines.push(
-      "",
-      "## Quality",
-      "",
-      "| Measure | Baseline | Candidate |",
-      "| --- | --- | --- |",
-      `| Wins, losses, ties | n/a | ${q.wins}, ${q.losses}, ${q.ties} |`,
-      `| Failed drafts | ${q.baselineFailures} | ${q.candidateFailures} |`,
-      `| Mean accuracy (0 to 2, ${q.meanAccuracy.pairedCases} paired cases) | ${cell(q.meanAccuracy.baseline?.toFixed(2) ?? null)} | ${cell(q.meanAccuracy.candidate?.toFixed(2) ?? null)} |`,
-      `| Required facts missed | ${q.baseline.requiredFactsMissed} | ${q.candidate.requiredFactsMissed} |`,
-      `| Unsupported safety claims | ${q.baseline.unsupportedSafetyClaims} | ${q.candidate.unsupportedSafetyClaims} |`,
-      `| Invalid diagrams | ${q.baseline.invalidDiagrams} | ${q.candidate.invalidDiagrams} |`,
-      "",
-      "## Latency",
-      "",
-      "| Measure | Writer off | Writer on |",
-      "| --- | --- | --- |",
-      `| Summary p50 (ms) | ${cell(l.summaryP50.off)} | ${cell(l.summaryP50.on)} |`,
-      `| Summary p95 (ms) | ${cell(l.summaryP95.off)} | ${cell(l.summaryP95.on)} |`,
-      `| Total p95 (ms) | ${cell(l.totalP95.off)} | ${cell(l.totalP95.on)} |`,
-      `| Failures | ${l.failures.off} | ${l.failures.on} |`,
-      `| Timeouts | ${l.timeouts.off} | ${l.timeouts.on} |`,
-      `| Tool calls | ${l.toolCalls.off} | ${l.toolCalls.on} |`,
-      "",
-      `Paired summary delay: p50 ${cell(l.pairedDeltaP50)} ms, p95 ${cell(l.pairedDeltaP95)} ms over ${l.samples} samples, ${l.unpaired} unpaired. Peak concurrent requests: ${l.peakRequests}.`,
+      `- Candidate revision: ${cell(run.candidateRevision)}`,
+      `- Baseline revision: ${cell(run.baselineRevision)}`,
+      `- Model: ${cell(run.model)}`,
+      `- Planned: ${run.plannedCaseIds.length} cases, ${run.plannedCaseIds.length * SAMPLE_REPEATS * 2} pipeline samples`,
       "",
     );
   }
-  lines.push("## Cost", "", "| Component | Usage and price |", "| --- | --- |");
-  for (const c of costs) lines.push(`| ${escapeMarkdown(c.component)} | ${costCell(c.estimate)} |`);
+  const { verdict } = result;
+  if (verdict.status === "broken" || result.revealed === null || !run || !key) {
+    lines.push("## Verdict: broken evaluation", "", "No decision can be drawn from this run.", "");
+    if (verdict.status === "broken")
+      for (const p of verdict.problems) lines.push(`- ${escapeMarkdown(p)}`);
+    return lines.join("\n") + "\n";
+  }
+  lines.push(`- Blind seed: ${cell(run.seed)}`, `- Tokens committed: ${run.tokensCommitted}`, "");
+  lines.push(`## Verdict: ${verdict.decision}`, "");
+  if (verdict.reasons.length === 0) lines.push("Every adoption rule holds.");
+  for (const r of verdict.reasons) lines.push(`- ${escapeMarkdown(r)}`);
+  const q = verdict.quality;
+  const l = verdict.latency;
+  lines.push(
+    "",
+    "## Quality",
+    "",
+    "| Measure | Baseline | Candidate |",
+    "| --- | --- | --- |",
+    `| Wins, losses, ties | n/a | ${q.wins}, ${q.losses}, ${q.ties} |`,
+    `| Failed drafts | ${q.baselineFailures} | ${q.candidateFailures} |`,
+    `| Mean accuracy (0 to 2, ${q.meanAccuracy.pairedCases} paired cases) | ${cell(q.meanAccuracy.baseline?.toFixed(2) ?? null)} | ${cell(q.meanAccuracy.candidate?.toFixed(2) ?? null)} |`,
+    `| Required facts missed | ${q.baseline.requiredFactsMissed} | ${q.candidate.requiredFactsMissed} |`,
+    `| Unsupported safety claims | ${q.baseline.unsupportedSafetyClaims} | ${q.candidate.unsupportedSafetyClaims} |`,
+    `| Invalid diagrams | ${q.baseline.invalidDiagrams} | ${q.candidate.invalidDiagrams} |`,
+    "",
+    "## Latency",
+    "",
+    `Pairs: ${l.pairs.usable} usable, ${l.pairs["introduced-failure"]} with a failure introduced by the writer, ${l.pairs["control-failed"]} lost to a failed control, ${l.pairs["writer-missing"]} with no description written.`,
+    "",
+    "| Measure | Writer off | Writer on |",
+    "| --- | --- | --- |",
+    `| Summary p50 (ms) | ${cell(l.summaryP50.off)} | ${cell(l.summaryP50.on)} |`,
+    `| Summary p95 (ms) | ${cell(l.summaryP95.off)} | ${cell(l.summaryP95.on)} |`,
+    `| Total p95 (ms) | ${cell(l.totalP95.off)} | ${cell(l.totalP95.on)} |`,
+    `| Timeouts | ${l.timeouts.off} | ${l.timeouts.on} |`,
+    `| Tool calls | ${l.toolCalls.off} | ${l.toolCalls.on} |`,
+    "",
+    `Paired summary delay over usable pairs: p50 ${cell(l.pairedDeltaP50)} ms, p95 ${cell(l.pairedDeltaP95)} ms. Peak concurrent requests: ${l.peakRequests}.`,
+    "",
+    "## Cost",
+    "",
+    "| Role | Usage and price |",
+    "| --- | --- |",
+  );
+  for (const c of result.costs)
+    lines.push(`| ${escapeMarkdown(c.role)} | ${costCell(c.estimate)} |`);
   lines.push(
     "",
     "## Cases",
     "",
-    "| Case | Status | Outcome | Baseline | Candidate |",
+    "| Case | Candidate label | Outcome | Baseline | Candidate |",
     "| --- | --- | --- | --- | --- |",
   );
-  for (const c of run.cases) {
-    const r = revealed?.find((x) => x.caseId === c.caseId);
-    const score = (o: RevealedCase["baseline"] | undefined) =>
-      o ? normalizedScore(o).toFixed(2) : null;
+  for (const r of result.revealed) {
+    const score = (o: RevealedCase["baseline"]) => (o ? normalizedScore(o).toFixed(2) : null);
     lines.push(
-      `| ${cell(c.caseId)} | ${cell(c.reason ? `${c.status}: ${c.reason}` : c.status)} | ${cell(r?.outcome ?? null)} | ${cell(score(r?.baseline))} | ${cell(score(r?.candidate))} |`,
+      `| ${cell(r.caseId)} | ${labelOf(key, r.caseId, "candidate")} | ${cell(r.outcome)} | ${cell(score(r.baseline))} | ${cell(score(r.candidate))} |`,
     );
   }
   return lines.join("\n") + "\n";
 }
 
-/** the revealed report and verdict; written only after the sheet and records have been read */
-export async function writeReport(
+async function readRaw(
   out: string,
-  run: RunMetadata,
-  result: ReportResult,
-): Promise<void> {
-  await writeJson(
-    out,
-    ARTIFACTS.verdict,
-    {
-      candidateRevision: run.candidateRevision,
-      baselineRevision: run.baselineRevision,
-      model: run.model,
-      sampleSize: run.expected,
-      verdict: result.verdict,
-      costs: result.costs,
-    },
-    "w",
-  );
-  await writeFile(join(out, ARTIFACTS.report), renderReport(run, result), { mode: 0o600 });
+): Promise<{ raw: Record<keyof typeof ARTIFACTS, unknown>; unreadable: string[] }> {
+  const unreadable: string[] = [];
+  const raw = {} as Record<keyof typeof ARTIFACTS, unknown>;
+  for (const name of ["run", "key", "pairs", "samples", "outputs", "ratings"] as const) {
+    try {
+      raw[name] = JSON.parse(await readFile(join(out, ARTIFACTS[name]), "utf8")) as unknown;
+    } catch {
+      unreadable.push(`${ARTIFACTS[name]}: missing or not JSON`);
+    }
+  }
+  return { raw, unreadable };
+}
+
+export interface ReportOptions {
+  /** the manifest the run was planned from; the historical set unless a test supplies its own */
+  cases?: readonly HistoricalCase[];
+  rateCardPath?: string;
 }
 
 /**
- * the report step after a human rated the blind sheet: validate, reveal, write report.md and
- * verdict.json. a broken evaluation still gets both files, saying why no decision was drawn
+ * the report step after a human rated the blind sheet, reading an existing run's directory only:
+ * validate everything, reveal only a complete run, and write report.md and verdict.json either way
  */
-export async function reportEvaluation(out: string, rateCardPath?: string): Promise<Verdict> {
-  const input = await readRunArtifacts(out);
-  const rateCard = rateCardPath
-    ? RateCardSchema.parse(JSON.parse(await readFile(rateCardPath, "utf8")) as unknown)
+export async function reportEvaluation(out: string, options: ReportOptions = {}): Promise<Verdict> {
+  const cases = options.cases ?? HISTORICAL_CASES;
+  const rateCard = options.rateCardPath
+    ? RateCardSchema.parse(JSON.parse(await readFile(options.rateCardPath, "utf8")) as unknown)
     : undefined;
-  const result = evaluateRun(input, rateCard);
-  await writeReport(out, input.run, result);
+  const { raw, unreadable } = await readRaw(out);
+  const check: RunCheck =
+    unreadable.length > 0 ? { ok: false, problems: unreadable } : checkRun(raw, cases);
+  const result = evaluateRun(check, rateCard);
+  const valid = check.ok && result.revealed !== null ? check.run : null;
+  const meta = RunMetadataSchema.safeParse(raw.run);
+  const run = meta.success ? meta.data : null;
+  const header = run && {
+    candidateRevision: run.candidateRevision,
+    baselineRevision: run.baselineRevision,
+    model: run.model,
+    plannedCases: run.plannedCaseIds.length,
+  };
+  await writeJson(
+    out,
+    ARTIFACTS.verdict,
+    valid
+      ? {
+          ...header,
+          seed: valid.run.seed,
+          tokensCommitted: valid.run.tokensCommitted,
+          verdict: result.verdict,
+          costs: result.costs,
+        }
+      : { ...header, verdict: result.verdict },
+    "w",
+  );
+  await writeFile(
+    join(out, ARTIFACTS.report),
+    renderReport(run, result, valid ? valid.key : null),
+    {
+      mode: 0o600,
+    },
+  );
   return result.verdict;
 }

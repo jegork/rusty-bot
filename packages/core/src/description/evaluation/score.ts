@@ -271,30 +271,44 @@ export function planSamples(caseIds: readonly string[], repeats = 3): PlannedSam
   return planned;
 }
 
-export interface RoleUsage {
-  calls: number;
-  inputTokens: number;
-  outputTokens: number;
-}
+const Count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 
-export interface PipelineSample {
-  caseId: string;
-  repeat: number;
-  writer: WriterSetting;
-  order: number;
-  status: "ok" | "failed";
-  /** a bounded reason, never a prompt or a model answer */
-  failure?: string;
-  /** from the start of the run to the summary comment; null when none was posted */
-  summaryMs: number | null;
-  totalMs: number;
-  /** keyed by request priority: review, or optional for the title and description writers */
-  usage: Record<string, RoleUsage>;
-  toolCalls: number;
-  timeouts: number;
-  peakRequests: number;
-  descriptionWritten: boolean;
-}
+export const RoleUsageSchema = z
+  .object({ calls: Count, inputTokens: Count, outputTokens: Count })
+  .strict();
+export type RoleUsage = z.infer<typeof RoleUsageSchema>;
+
+/** a bounded failure label: an error class and status code, never upstream text */
+export const FailureLabelSchema = z.string().regex(/^[A-Za-z_][\w.-]{0,79}(?: \d{3})?$/);
+
+export const PipelineSampleSchema = z
+  .object({
+    caseId: z.string().min(1),
+    repeat: z.number().int().min(0),
+    writer: z.enum(["off", "on"]),
+    order: z.number().int().min(0),
+    /** the review itself, apart from the writer: it must return 0 and post a summary */
+    review: z
+      .object({
+        status: z.enum(["ok", "failed"]),
+        exitCode: z.number().int().nullable(),
+        summaryPosted: z.boolean(),
+        failure: FailureLabelSchema.optional(),
+      })
+      .strict(),
+    /** whether the run was meant to write a description and whether it did */
+    description: z.object({ expected: z.boolean(), written: z.boolean() }).strict(),
+    /** from the start of the run to the summary comment; null when none was posted */
+    summaryMs: z.number().int().min(0).nullable(),
+    totalMs: z.number().int().min(0),
+    /** keyed by request priority: review, or optional for the title and description writers */
+    usage: z.record(z.string().regex(/^[a-z]+$/), RoleUsageSchema),
+    toolCalls: Count,
+    timeouts: Count,
+    peakRequests: Count,
+  })
+  .strict();
+export type PipelineSample = z.infer<typeof PipelineSampleSchema>;
 
 /** nearest-rank percentile: the smallest value with at least p% of the values at or below it */
 export function nearestRank(values: readonly number[], p: number): number | null {
@@ -304,6 +318,29 @@ export function nearestRank(values: readonly number[], p: number): number | null
   return sorted[Math.ceil((p / 100) * sorted.length) - 1];
 }
 
+/**
+ * what one writer-off and writer-on pair can show. only a usable pair measures the writer: both
+ * reviews succeeded, the control wrote nothing and the treatment wrote its description
+ */
+export type PairClass =
+  /** the writer-off run wrote a description: the harness is broken, not the writer */
+  | "unexpected-write"
+  /** the control review failed, so the pair compares nothing; not blamed on the writer */
+  | "control-failed"
+  /** the control succeeded and the same case failed with the writer on */
+  | "introduced-failure"
+  /** both reviews succeeded but the writer wrote nothing */
+  | "writer-missing"
+  | "usable";
+
+export function classifyPair(off: PipelineSample, on: PipelineSample): PairClass {
+  if (off.description.written) return "unexpected-write";
+  if (off.review.status !== "ok") return "control-failed";
+  if (on.review.status !== "ok") return "introduced-failure";
+  if (!on.description.written) return "writer-missing";
+  return "usable";
+}
+
 export interface PairedDelta {
   caseId: string;
   repeat: number;
@@ -311,46 +348,50 @@ export interface PairedDelta {
   deltaMs: number;
 }
 
-/** only pairs where both runs posted a summary; any other pair is counted, not guessed */
-export function pairedDeltas(samples: readonly PipelineSample[]): {
+export type PairCounts = Record<PairClass, number>;
+
+/** samples grouped by case and repeat; call only on a validated, complete plan */
+export function classifyPairs(samples: readonly PipelineSample[]): {
   deltas: PairedDelta[];
-  unpaired: number;
+  counts: PairCounts;
+  usable: { off: PipelineSample; on: PipelineSample }[];
 } {
-  const key = (s: { caseId: string; repeat: number }) => `${s.caseId}\0${s.repeat}`;
+  const counts: PairCounts = {
+    "unexpected-write": 0,
+    "control-failed": 0,
+    "introduced-failure": 0,
+    "writer-missing": 0,
+    usable: 0,
+  };
   const groups = new Map<string, { off?: PipelineSample; on?: PipelineSample }>();
   for (const s of samples) {
-    const g = groups.get(key(s)) ?? {};
+    const key = `${s.caseId}\0${s.repeat}`;
+    const g = groups.get(key) ?? {};
     g[s.writer] = s;
-    groups.set(key(s), g);
+    groups.set(key, g);
   }
   const deltas: PairedDelta[] = [];
-  let unpaired = 0;
+  const usable: { off: PipelineSample; on: PipelineSample }[] = [];
   for (const { off, on } of groups.values()) {
-    if (
-      off?.status !== "ok" ||
-      on?.status !== "ok" ||
-      off.summaryMs === null ||
-      on.summaryMs === null
-    ) {
-      unpaired++;
-      continue;
-    }
+    if (!off || !on) throw new Error("a pair is missing a run; validate the plan first");
+    const cls = classifyPair(off, on);
+    counts[cls]++;
+    if (cls !== "usable" || off.summaryMs === null || on.summaryMs === null) continue;
+    usable.push({ off, on });
     deltas.push({ caseId: on.caseId, repeat: on.repeat, deltaMs: on.summaryMs - off.summaryMs });
   }
-  return { deltas, unpaired };
+  return { deltas, counts, usable };
 }
 
 export interface LatencySummary {
   samples: number;
-  failures: { off: number; on: number };
-  /** a pair whose writer-on run failed while its writer-off run did not */
-  reviewFailuresIntroduced: number;
+  pairs: PairCounts;
+  /** percentiles over usable pairs only */
   summaryP50: { off: number | null; on: number | null };
   summaryP95: { off: number | null; on: number | null };
   totalP95: { off: number | null; on: number | null };
   pairedDeltaP50: number | null;
   pairedDeltaP95: number | null;
-  unpaired: number;
   peakRequests: number;
   timeouts: { off: number; on: number };
   toolCalls: { off: number; on: number };
@@ -367,42 +408,24 @@ function addUsage(into: Record<string, RoleUsage>, from: Record<string, RoleUsag
 }
 
 export function summarizeLatency(samples: readonly PipelineSample[]): LatencySummary {
+  const { deltas, counts, usable } = classifyPairs(samples);
+  const pick = (writer: WriterSetting, value: (s: PipelineSample) => number | null) =>
+    usable.map((p) => value(p[writer])).filter((v): v is number => v !== null);
   const of = (writer: WriterSetting) => samples.filter((s) => s.writer === writer);
-  const okSummary = (writer: WriterSetting) =>
-    of(writer)
-      .filter((s) => s.status === "ok" && s.summaryMs !== null)
-      .map((s) => s.summaryMs ?? 0);
-  const okTotal = (writer: WriterSetting) =>
-    of(writer)
-      .filter((s) => s.status === "ok")
-      .map((s) => s.totalMs);
-  const { deltas, unpaired } = pairedDeltas(samples);
-  const introduced = samples.filter(
-    (on) =>
-      on.writer === "on" &&
-      on.status === "failed" &&
-      samples.some(
-        (off) =>
-          off.writer === "off" &&
-          off.caseId === on.caseId &&
-          off.repeat === on.repeat &&
-          off.status === "ok",
-      ),
-  ).length;
+  const sum = (writer: WriterSetting, value: (s: PipelineSample) => number) =>
+    of(writer).reduce((n, s) => n + value(s), 0);
   const usage = { off: {}, on: {} };
   for (const s of samples) addUsage(usage[s.writer], s.usage);
-  const sum = (writer: WriterSetting, pick: (s: PipelineSample) => number) =>
-    of(writer).reduce((n, s) => n + pick(s), 0);
+  const percentiles = (value: (s: PipelineSample) => number | null, p: number) => ({
+    off: nearestRank(pick("off", value), p),
+    on: nearestRank(pick("on", value), p),
+  });
   return {
     samples: samples.length,
-    failures: {
-      off: of("off").filter((s) => s.status === "failed").length,
-      on: of("on").filter((s) => s.status === "failed").length,
-    },
-    reviewFailuresIntroduced: introduced,
-    summaryP50: { off: nearestRank(okSummary("off"), 50), on: nearestRank(okSummary("on"), 50) },
-    summaryP95: { off: nearestRank(okSummary("off"), 95), on: nearestRank(okSummary("on"), 95) },
-    totalP95: { off: nearestRank(okTotal("off"), 95), on: nearestRank(okTotal("on"), 95) },
+    pairs: counts,
+    summaryP50: percentiles((s) => s.summaryMs, 50),
+    summaryP95: percentiles((s) => s.summaryMs, 95),
+    totalP95: percentiles((s) => s.totalMs, 95),
     pairedDeltaP50: nearestRank(
       deltas.map((d) => d.deltaMs),
       50,
@@ -411,7 +434,6 @@ export function summarizeLatency(samples: readonly PipelineSample[]): LatencySum
       deltas.map((d) => d.deltaMs),
       95,
     ),
-    unpaired,
     peakRequests: samples.reduce((n, s) => Math.max(n, s.peakRequests), 0),
     timeouts: { off: sum("off", (s) => s.timeouts), on: sum("on", (s) => s.timeouts) },
     toolCalls: { off: sum("off", (s) => s.toolCalls), on: sum("on", (s) => s.toolCalls) },
@@ -474,11 +496,6 @@ export const ADOPTION_RULE = {
   maxP95DelayShare: 0.1,
 } as const;
 
-export interface EvaluationExpectation {
-  cases: number;
-  samples: number;
-}
-
 export type Verdict =
   | {
       status: "complete";
@@ -490,31 +507,24 @@ export type Verdict =
     }
   | {
       status: "broken";
-      /** why no decision can be drawn: missing records or ratings, not a bad result */
+      /** why no decision can be drawn: missing or invalid records or ratings, not a bad result */
       problems: string[];
     };
 
 /**
- * adopt only when every rule holds; any failed draft or failed rule is a revise. an evaluation
- * with missing pairs, samples or ratings is broken rather than negative, so a gap never reads as
- * a verdict either way
+ * adopt only when every rule holds; any failed draft, unusable pair or failed rule is a revise.
+ * call only on records whose plan was validated: a gap or a harness fault is a broken evaluation,
+ * never a verdict either way
  */
-export function decide(
-  expected: EvaluationExpectation,
-  quality: QualitySummary | null,
-  latency: LatencySummary,
-  problems: readonly string[] = [],
-): Verdict {
-  const broken = [...problems];
-  if (!quality) broken.push("the ratings are incomplete");
-  else if (quality.cases !== expected.cases) {
-    broken.push(`expected ${expected.cases} rated cases, found ${quality.cases}`);
+export function decide(quality: QualitySummary, latency: LatencySummary): Verdict {
+  if (latency.pairs["unexpected-write"] > 0) {
+    return {
+      status: "broken",
+      problems: [
+        `${latency.pairs["unexpected-write"]} writer-off runs wrote a description; the harness is not isolating the writer`,
+      ],
+    };
   }
-  if (latency.samples !== expected.samples) {
-    broken.push(`expected ${expected.samples} pipeline samples, found ${latency.samples}`);
-  }
-  if (broken.length > 0 || !quality) return { status: "broken", problems: broken };
-
   const reasons: string[] = [];
   if (quality.wins < ADOPTION_RULE.minWins) {
     reasons.push(`won ${quality.wins} of ${quality.cases}, needs ${ADOPTION_RULE.minWins}`);
@@ -538,19 +548,22 @@ export function decide(
   if (quality.candidate.invalidDiagrams > ADOPTION_RULE.maxInvalidDiagrams) {
     reasons.push(`${quality.candidate.invalidDiagrams} broken diagrams emitted`);
   }
-  if (latency.failures.on > 0 || latency.failures.off > 0) {
+  const pairs = latency.pairs;
+  if (pairs["introduced-failure"] > ADOPTION_RULE.maxReviewFailuresIntroduced) {
+    reasons.push(`${pairs["introduced-failure"]} review failures introduced with the writer on`);
+  }
+  if (pairs["writer-missing"] > 0) {
+    reasons.push(`${pairs["writer-missing"]} writer-on runs wrote no description`);
+  }
+  if (pairs["control-failed"] > 0) {
     reasons.push(
-      `${latency.failures.off + latency.failures.on} pipeline samples failed (${latency.failures.on} with the writer on)`,
+      `${pairs["control-failed"]} comparisons lost to a failed writer-off review, not attributed to the writer`,
     );
   }
-  if (latency.reviewFailuresIntroduced > ADOPTION_RULE.maxReviewFailuresIntroduced) {
-    reasons.push(`${latency.reviewFailuresIntroduced} review failures introduced by the writer`);
-  }
-  if (latency.unpaired > 0) reasons.push(`${latency.unpaired} sample pairs have no summary delay`);
   const offP95 = latency.summaryP95.off;
   const deltaP95 = latency.pairedDeltaP95;
   if (offP95 === null || deltaP95 === null) {
-    reasons.push("no paired summary delay could be measured");
+    reasons.push("no usable pair measured a summary delay");
   } else if (deltaP95 > offP95 * ADOPTION_RULE.maxP95DelayShare) {
     reasons.push(
       `p95 paired summary delay ${deltaP95} ms exceeds ${ADOPTION_RULE.maxP95DelayShare * 100}% of the writer-off p95 ${offP95} ms`,

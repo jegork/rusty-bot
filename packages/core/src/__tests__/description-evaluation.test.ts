@@ -1,10 +1,9 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  BASELINE_SHA,
   CaseClassSchema,
   HISTORICAL_CASES,
   SYNTHETIC_CASES,
@@ -16,11 +15,11 @@ import {
   ADOPTION_RULE,
   armOf,
   assignBlind,
+  classifyPair,
   decide,
   labelOf,
   nearestRank,
   normalizedScore,
-  pairedDeltas,
   planSamples,
   priceTokens,
   ratingProblems,
@@ -30,22 +29,29 @@ import {
   type BlindCaseFacts,
   type OutputRating,
   type PipelineSample,
+  type PlannedSample,
   type RatingsSheet,
   type RevealedCase,
 } from "../description/evaluation/score.js";
 import {
   ARTIFACTS,
+  blindCase,
+  blindCopy,
+  checkRun,
   escapeMarkdown,
   evaluateRun,
+  openEvalOut,
   renderReport,
-  resolveEvalOut,
+  reserveEvalOut,
   writeRunArtifacts,
-  type ReportInput,
+  type PairRecord,
   type RunMetadata,
 } from "../description/evaluation/report.js";
-import { git } from "../description/evaluation/replay.js";
+import { caseEvidenceProblems, git } from "../description/evaluation/replay.js";
+import { stampDescription } from "../description/ownership.js";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
+const SHALLOW = (await git(REPO, ["rev-parse", "--is-shallow-repository"])).trim() === "true";
 
 const tempDirs: string[] = [];
 async function tempDir(): Promise<string> {
@@ -70,23 +76,34 @@ function rating(overrides: Partial<OutputRating> = {}): OutputRating {
   };
 }
 
-function sample(overrides: Partial<PipelineSample>): PipelineSample {
+/** a writer-off or writer-on run whose review and writer both did what the setting asks */
+function sample(
+  overrides: Partial<PipelineSample> & { writer?: "off" | "on" } = {},
+): PipelineSample {
+  const writer = overrides.writer ?? "off";
   return {
     caseId: "c1",
     repeat: 0,
-    writer: "off",
+    writer,
     order: 0,
-    status: "ok",
+    review: { status: "ok", exitCode: 0, summaryPosted: true },
+    description: { expected: writer === "on", written: writer === "on" },
     summaryMs: 1000,
     totalMs: 1200,
     usage: {},
     toolCalls: 0,
     timeouts: 0,
     peakRequests: 1,
-    descriptionWritten: false,
     ...overrides,
   };
 }
+
+const FAILED_REVIEW = {
+  status: "failed" as const,
+  exitCode: null,
+  summaryPosted: false,
+  failure: "Error",
+};
 
 function manifestCopy(): HistoricalCase[] {
   return structuredClone(HISTORICAL_CASES) as HistoricalCase[];
@@ -141,33 +158,25 @@ describe("comparison manifest", () => {
     );
   });
 
-  // history is read from git objects only; a shallow clone holds none of these commits
-  it("backs every case with its own first parent and every fact with the cited line", async () => {
-    const shallow = (await git(REPO, ["rev-parse", "--is-shallow-repository"])).trim() === "true";
-    if (shallow) {
-      expect(shallow).toBe(true);
-      return;
-    }
-    for (const c of HISTORICAL_CASES) {
-      await expect(
-        git(REPO, ["merge-base", "--is-ancestor", c.sha, BASELINE_SHA]),
-        `${c.id} must be reachable from the baseline`,
-      ).resolves.toBe("");
-      expect(c.sha).not.toBe(BASELINE_SHA);
-      const parents = (await git(REPO, ["rev-list", "--parents", "-n", "1", c.sha]))
-        .trim()
-        .split(" ");
-      expect(parents[1], `${c.id} first parent`).toBe(c.parent);
-      for (const fact of c.facts) {
-        for (const e of fact.evidence) {
-          const rev = e.side === "after" ? c.sha : c.parent;
-          const lines = (await git(REPO, ["cat-file", "blob", `${rev}:${e.path}`])).split("\n");
-          expect(lines[e.line - 1], `${c.id} ${e.path}:${e.line} (${e.side})`).toContain(
-            e.contains,
-          );
-        }
-      }
-    }
+  // history is read from git objects only. a shallow clone, as CI checks out, holds none of these
+  // commits, so there the check is skipped by name rather than passed; every local run and every
+  // live run (runEvaluation checks the same evidence first) validates it in full
+  it.skipIf(SHALLOW)(
+    "backs every case with its own first parent and every fact with the cited line",
+    async () => {
+      const problems = (
+        await Promise.all(HISTORICAL_CASES.map((c) => caseEvidenceProblems(REPO, c)))
+      ).flat();
+      expect(problems).toEqual([]);
+    },
+  );
+
+  it.skipIf(SHALLOW)("finds a cited line that does not hold", async () => {
+    const [c] = manifestCopy();
+    c.facts[0].evidence[0].contains = "this text is in no file of the history";
+    expect(await caseEvidenceProblems(REPO, c)).toEqual([
+      expect.stringMatching(/does not show the cited text/),
+    ]);
   });
 });
 
@@ -363,21 +372,55 @@ describe("latency", () => {
     expect(firstOf(ids[0], 1)).toBe("on");
   });
 
-  it("pairs runs by case and repeat and counts the ones it cannot pair", () => {
+  it("classifies a pair by what the control and the writer actually did", () => {
+    const off = sample();
+    const on = sample({ writer: "on" });
+    expect(classifyPair(off, on)).toBe("usable");
+    // a successful summary is not enough: the writer-on run must have written its description
+    expect(
+      classifyPair(off, sample({ writer: "on", description: { expected: true, written: false } })),
+    ).toBe("writer-missing");
+    expect(classifyPair(sample({ description: { expected: false, written: true } }), on)).toBe(
+      "unexpected-write",
+    );
+    expect(classifyPair(sample({ review: FAILED_REVIEW }), on)).toBe("control-failed");
+    expect(
+      classifyPair(
+        sample({ review: FAILED_REVIEW }),
+        sample({ writer: "on", review: FAILED_REVIEW }),
+      ),
+    ).toBe("control-failed");
+    expect(classifyPair(off, sample({ writer: "on", review: FAILED_REVIEW }))).toBe(
+      "introduced-failure",
+    );
+  });
+
+  it("measures delay over usable pairs only and counts the rest by kind", () => {
     const samples = [
-      sample({ writer: "off", summaryMs: 1000 }),
+      sample({ summaryMs: 1000 }),
       sample({ writer: "on", summaryMs: 1080 }),
-      sample({ repeat: 1, writer: "off", summaryMs: 900 }),
-      sample({ repeat: 1, writer: "on", status: "failed", summaryMs: null }),
+      sample({ repeat: 1, summaryMs: 900 }),
+      sample({ repeat: 1, writer: "on", review: FAILED_REVIEW, summaryMs: null }),
+      sample({ repeat: 2, review: FAILED_REVIEW, summaryMs: null }),
+      sample({ repeat: 2, writer: "on", summaryMs: 5000 }),
+      sample({ repeat: 3, summaryMs: 100 }),
+      sample({
+        repeat: 3,
+        writer: "on",
+        summaryMs: 9000,
+        description: { expected: true, written: false },
+      }),
     ];
-    expect(pairedDeltas(samples)).toEqual({
-      deltas: [{ caseId: "c1", repeat: 0, deltaMs: 80 }],
-      unpaired: 1,
-    });
     const l = summarizeLatency(samples);
-    expect(l.reviewFailuresIntroduced).toBe(1);
-    expect(l.failures).toEqual({ off: 0, on: 1 });
+    expect(l.pairs).toEqual({
+      usable: 1,
+      "introduced-failure": 1,
+      "control-failed": 1,
+      "writer-missing": 1,
+      "unexpected-write": 0,
+    });
     expect(l.pairedDeltaP95).toBe(80);
+    expect(l.summaryP95).toEqual({ off: 1000, on: 1080 });
   });
 
   it("sums model usage by role", () => {
@@ -390,16 +433,13 @@ describe("latency", () => {
         },
         peakRequests: 3,
       }),
-      sample({
-        writer: "on",
-        repeat: 1,
-        usage: { review: { calls: 1, inputTokens: 1, outputTokens: 1 } },
-      }),
+      sample({ usage: { review: { calls: 1, inputTokens: 1, outputTokens: 1 } } }),
     ]);
     expect(l.usage.on).toEqual({
-      review: { calls: 3, inputTokens: 101, outputTokens: 11 },
+      review: { calls: 2, inputTokens: 100, outputTokens: 10 },
       optional: { calls: 1, inputTokens: 50, outputTokens: 5 },
     });
+    expect(l.usage.off).toEqual({ review: { calls: 1, inputTokens: 1, outputTokens: 1 } });
     expect(l.peakRequests).toBe(3);
   });
 });
@@ -440,22 +480,16 @@ function fullQuality(wins: number) {
   );
 }
 
-function fullLatency(onDelay: number) {
-  const samples: PipelineSample[] = [];
-  for (let i = 0; i < 12; i++) {
-    for (let repeat = 0; repeat < 3; repeat++) {
-      samples.push(sample({ caseId: `c${i}`, repeat, writer: "off", summaryMs: 1000 }));
-      samples.push(sample({ caseId: `c${i}`, repeat, writer: "on", summaryMs: 1000 + onDelay }));
-    }
-  }
-  return summarizeLatency(samples);
+function fullSamples(onDelay: number): PipelineSample[] {
+  return planSamples(
+    Array.from({ length: 12 }, (_, i) => `c${i}`),
+    3,
+  ).map((p) => sample({ ...p, summaryMs: p.writer === "on" ? 1000 + onDelay : 1000 }));
 }
 
 describe("verdict", () => {
-  const expected = { cases: 12, samples: 72 };
-
   it("adopts only when every rule holds", () => {
-    expect(decide(expected, fullQuality(8), fullLatency(100))).toMatchObject({
+    expect(decide(fullQuality(8), summarizeLatency(fullSamples(100)))).toMatchObject({
       status: "complete",
       decision: "adopt",
       reasons: [],
@@ -463,26 +497,277 @@ describe("verdict", () => {
   });
 
   it("revises on too few wins or too much delay", () => {
-    const fewWins = decide(expected, fullQuality(ADOPTION_RULE.minWins - 1), fullLatency(0));
+    const fewWins = decide(
+      fullQuality(ADOPTION_RULE.minWins - 1),
+      summarizeLatency(fullSamples(0)),
+    );
     expect(fewWins).toMatchObject({ status: "complete", decision: "revise" });
-    const slow = decide(expected, fullQuality(12), fullLatency(101));
+    const slow = decide(fullQuality(12), summarizeLatency(fullSamples(101)));
     expect(slow).toMatchObject({ status: "complete", decision: "revise" });
     expect(slow.status === "complete" && slow.reasons[0]).toMatch(/p95 paired summary delay 101/);
   });
 
   it("revises on any failed draft", () => {
-    const q = fullQuality(12);
-    const withFailure = { ...q, candidateFailures: 1 };
-    expect(decide(expected, withFailure, fullLatency(0))).toMatchObject({ decision: "revise" });
+    const withFailure = { ...fullQuality(12), candidateFailures: 1 };
+    expect(decide(withFailure, summarizeLatency(fullSamples(0)))).toMatchObject({
+      decision: "revise",
+    });
   });
 
-  it("calls missing samples or ratings broken, not negative", () => {
-    expect(decide(expected, null, fullLatency(0))).toEqual({
-      status: "broken",
-      problems: ["the ratings are incomplete"],
-    });
-    const short = decide({ cases: 12, samples: 73 }, fullQuality(12), fullLatency(0));
-    expect(short).toMatchObject({ status: "broken" });
+  it("never adopts when every summary posted but no writer-on run wrote a description", () => {
+    const samples = fullSamples(0).map((s) => ({
+      ...s,
+      description: { ...s.description, written: false },
+    }));
+    const verdict = decide(fullQuality(12), summarizeLatency(samples));
+    expect(verdict).toMatchObject({ status: "complete", decision: "revise" });
+    expect(verdict.status === "complete" && verdict.reasons).toEqual([
+      "36 writer-on runs wrote no description",
+      "no usable pair measured a summary delay",
+    ]);
+  });
+
+  it("names a failed control apart from a failure the writer introduced", () => {
+    const samples = fullSamples(0);
+    samples[0] = { ...samples[0], review: FAILED_REVIEW };
+    samples[2] = { ...samples[2], review: FAILED_REVIEW };
+    const verdict = decide(fullQuality(12), summarizeLatency(samples));
+    expect(verdict.status === "complete" && verdict.reasons).toEqual([
+      "1 review failures introduced with the writer on",
+      "1 comparisons lost to a failed writer-off review, not attributed to the writer",
+    ]);
+  });
+
+  it("calls a writer-off run that wrote a description a broken harness, not a result", () => {
+    const samples = fullSamples(0).map((s) =>
+      s.writer === "off" ? { ...s, description: { ...s.description, written: true } } : s,
+    );
+    expect(decide(fullQuality(12), summarizeLatency(samples))).toMatchObject({ status: "broken" });
+  });
+});
+
+const CASES = HISTORICAL_CASES.slice(0, 2);
+const SEED = "fixed-seed";
+const STAMP = { revision: "a".repeat(40), headSha: "a".repeat(40) };
+
+function okArm(body: string, legacy = false) {
+  return {
+    status: "ok" as const,
+    markdown: legacy
+      ? `<!-- rusty-bot-description -->\n${body}`
+      : stampDescription(STAMP, false, body),
+    partial: false,
+    diagramEmitted: false,
+    durationMs: 5,
+    totalTokens: 10,
+    usage: null,
+  };
+}
+
+function runMetadata(overrides: Partial<RunMetadata> = {}): RunMetadata {
+  return {
+    mode: "offline",
+    createdAt: "2026-12-19T00:00:00.000Z",
+    candidateRevision: "c".repeat(40),
+    baselineRevision: "d".repeat(40),
+    model: "m-1",
+    settings: {},
+    promptVariants: { candidate: { "0123456789abcdef": 2 } },
+    transport: {
+      baseline: {
+        attempts: 2,
+        inputTokens: 100,
+        outputTokens: 10,
+        unknownAttempts: 0,
+        retainedTokens: 0,
+      },
+    },
+    seed: SEED,
+    budget: { maxTokens: 1000 },
+    tokensCommitted: 110,
+    stoppedEarly: false,
+    plannedCaseIds: CASES.map((c) => c.id),
+    repeats: 3,
+    provenance: { title: "the commit subject" },
+    cases: CASES.map((c) => ({ caseId: c.id, status: "drafted" as const, failures: [] })),
+    ...overrides,
+  };
+}
+
+/** every record of a complete two-case run, as JSON values a report would read */
+function records() {
+  const key = assignBlind(
+    CASES.map((c) => c.id),
+    SEED,
+  );
+  const pairs: PairRecord[] = CASES.map((c) => ({
+    caseId: c.id,
+    baseline: okArm(`baseline body for ${c.id}`, true),
+    candidate: okArm(`candidate body for ${c.id}`),
+  }));
+  const outputs = CASES.map((c, i) => blindCase(c, pairs[i], key));
+  const samples = planSamples(
+    CASES.map((c) => c.id),
+    3,
+  ).map((p: PlannedSample) => sample({ ...p }));
+  const ratings: RatingsSheet = {
+    cases: CASES.map((c) => ({
+      caseId: c.id,
+      A: null,
+      B: null,
+      [labelOf(key, c.id, "candidate")]: rating({ diagram: c.diagramUseful ? 2 : null }),
+      [labelOf(key, c.id, "baseline")]: rating({
+        accuracy: 1,
+        diagram: c.diagramUseful ? 2 : null,
+      }),
+    })),
+  };
+  return structuredClone({
+    run: runMetadata(),
+    key,
+    pairs,
+    samples,
+    outputs: { cases: outputs },
+    ratings,
+  }) as Record<
+    "run" | "key" | "pairs" | "samples" | "outputs" | "ratings",
+    // the tests tamper with them as plain JSON
+    any
+  >;
+}
+
+function check(raw: ReturnType<typeof records>) {
+  return checkRun({ ...raw, report: undefined, verdict: undefined }, CASES);
+}
+
+function problemsOf(raw: ReturnType<typeof records>): string[] {
+  const result = check(raw);
+  return result.ok ? [] : result.problems;
+}
+
+describe("run records", () => {
+  it("accepts a complete, consistent run", () => {
+    expect(problemsOf(records())).toEqual([]);
+  });
+
+  it("strips the legacy and the v2 transport markers from the rater's copy only", () => {
+    const raw = records();
+    const blind = JSON.stringify(raw.outputs);
+    expect(blind).not.toContain("rusty-bot-description");
+    expect(JSON.stringify(raw.pairs)).toContain("rusty-bot-description:v2");
+    expect(JSON.stringify(raw.pairs)).toContain("<!-- rusty-bot-description -->");
+    expect(blindCopy("<!-- rusty-bot-description -->\r\nbody")).toBe("body");
+    expect(blindCopy(stampDescription(STAMP, true, "body"))).toBe("body");
+  });
+
+  it("rejects a duplicated pair standing in for a missing one", () => {
+    const raw = records();
+    raw.pairs[1] = structuredClone(raw.pairs[0]);
+    expect(problemsOf(raw)).toEqual(
+      expect.arrayContaining([
+        `${CASES[0].id}: expected one pair of drafts, found 2`,
+        `${CASES[1].id}: expected one pair of drafts, found 0`,
+      ]),
+    );
+  });
+
+  it("rejects a duplicated sample standing in for a missing one", () => {
+    const raw = records();
+    raw.samples[5] = structuredClone(raw.samples[4]);
+    expect(problemsOf(raw)).toEqual(
+      expect.arrayContaining([
+        "sample 4: recorded more than once",
+        "1 planned samples are missing",
+      ]),
+    );
+  });
+
+  it("rejects a missing writer-on sample and a sample moved to another order", () => {
+    const missing = records();
+    missing.samples = missing.samples.filter((s: PipelineSample) => s.order !== 1);
+    expect(problemsOf(missing)).toContain("1 planned samples are missing");
+    const moved = records();
+    moved.samples[2].order = 99;
+    expect(problemsOf(moved)).toContain("sample 99: not in the plan");
+  });
+
+  it("gives a broken verdict for malformed usage instead of throwing", () => {
+    const raw = records();
+    raw.samples[0].usage = { review: { calls: "many", inputTokens: -1 } };
+    const result = evaluateRun(check(raw));
+    expect(result.verdict.status).toBe("broken");
+    expect(result.revealed).toBeNull();
+  });
+
+  it("rejects a review status that its outcome contradicts and a mismatched writer expectation", () => {
+    const status = records();
+    status.samples[0].review = { status: "ok", exitCode: 1, summaryPosted: true };
+    expect(problemsOf(status)).toContain("sample 0: the review status does not match its outcome");
+    const expectation = records();
+    expectation.samples[0].description.expected = true;
+    expect(problemsOf(expectation)).toContain(
+      "sample 0: the writer expectation does not match its setting",
+    );
+  });
+
+  it("checks the blind sheet and the statuses against the private records", () => {
+    const blind = records();
+    blind.outputs.cases[0].A.markdown = "a draft nobody wrote";
+    expect(problemsOf(blind)).toContain(
+      `${CASES[0].id}: the blind sheet does not match the private records`,
+    );
+    const failed = records();
+    failed.outputs.cases[0].B = { failed: true, diagramEmitted: false, markdown: null };
+    expect(problemsOf(failed)).toContain(
+      `${CASES[0].id}: the blind sheet does not match the private records`,
+    );
+    const status = records();
+    status.run.cases[0] = { caseId: CASES[0].id, status: "failed", failures: ["Error"] };
+    expect(problemsOf(status)).toContain(`${CASES[0].id}: the status does not match the drafts`);
+  });
+
+  it("rejects other planned cases, a key that its seed does not give, and an early stop", () => {
+    const order = records();
+    order.run.plannedCaseIds.reverse();
+    expect(problemsOf(order)).toContain(
+      "the run's planned cases are not the manifest's cases in order",
+    );
+    const key = records();
+    key.key.entries[0] = {
+      ...key.key.entries[0],
+      A: key.key.entries[0].B,
+      B: key.key.entries[0].A,
+    };
+    expect(problemsOf(key)).toContain("the blind key does not match the assignment its seed gives");
+    const stopped = records();
+    stopped.run.stoppedEarly = true;
+    expect(problemsOf(stopped)).toContain("the run stopped before its plan was done");
+  });
+
+  it("names neither an arm nor a recorded value when a record is malformed", () => {
+    const raw = records();
+    raw.pairs[0].baseline = {
+      status: "failed",
+      reason: "Error: upstream SECRET-TEXT",
+      durationMs: 1,
+    };
+    const problems = problemsOf(raw);
+    expect(problems.join("\n")).toMatch(/pairs\.json: invalid record at 0\.arm/);
+    expect(problems.join("\n")).not.toMatch(/baseline|candidate|SECRET-TEXT/);
+  });
+
+  it("reveals nothing when deciding finds the harness wrote with the writer off", () => {
+    const raw = records();
+    raw.samples[0].description.written = true;
+    const result = evaluateRun(check(raw));
+    expect(result).toMatchObject({ verdict: { status: "broken" }, revealed: null, costs: null });
+  });
+
+  it("reveals nothing from an incomplete sheet", () => {
+    const raw = records();
+    raw.ratings.cases[0].A = null;
+    const result = evaluateRun(check(raw));
+    expect(result).toMatchObject({ verdict: { status: "broken" }, revealed: null, costs: null });
   });
 });
 
@@ -493,63 +778,107 @@ describe("report", () => {
     );
   });
 
-  it("keeps the output directory outside the checkout and absolute", async () => {
-    await expect(resolveEvalOut(undefined, REPO)).rejects.toThrow(/EVAL_OUT must name/);
-    await expect(resolveEvalOut("relative/out", REPO)).rejects.toThrow(/absolute/);
-    await expect(resolveEvalOut(join(REPO, "packages"), REPO)).rejects.toThrow(/outside/);
-    const dir = await tempDir();
-    const out = await resolveEvalOut(join(dir, "out"), REPO);
-    expect((await stat(out)).mode & 0o777).toBe(0o700);
+  it("renders a broken run with its problems and no seed, mapping, scores or costs", () => {
+    const raw = records();
+    raw.ratings.cases[0].A = null;
+    const result = evaluateRun(check(raw));
+    const md = renderReport(raw.run as RunMetadata, result, null);
+    expect(md).toContain("## Verdict: broken evaluation");
+    expect(md).toMatch(/unscored/);
+    expect(md).not.toContain(SEED);
+    for (const hidden of [
+      "Blind seed",
+      "Tokens committed",
+      "## Quality",
+      "## Cost",
+      "Candidate label",
+    ]) {
+      expect(md).not.toContain(hidden);
+    }
   });
 
-  function runMetadata(caseIds: string[]): RunMetadata {
-    return {
-      mode: "offline",
-      createdAt: "2026-12-19T00:00:00.000Z",
-      candidateRevision: "c".repeat(40),
-      baselineRevision: BASELINE_SHA,
-      model: "m-1",
-      settings: {},
-      promptHashes: { baseline: "b", candidate: "c" },
-      seed: "s",
-      maxTokens: null,
-      expected: { cases: caseIds.length, samples: caseIds.length * 6 },
-      cases: caseIds.map((caseId) => ({ caseId, status: "drafted" })),
+  it("renders a complete run with the seed, labels and an unknown price without a card", () => {
+    const raw = records();
+    const result = evaluateRun(check(raw));
+    expect(result.verdict).toMatchObject({ status: "complete", decision: "revise" });
+    const md = renderReport(raw.run as RunMetadata, result, raw.key);
+    expect(md).toContain(`Blind seed: ${escapeMarkdown(SEED)}`);
+    expect(md).toContain("price unknown");
+    expect(md).toContain("Candidate label");
+  });
+
+  it("keeps a price unknown while any attempt's billed usage is unknown", () => {
+    const raw = records();
+    raw.run.transport.baseline.unknownAttempts = 1;
+    raw.run.transport.baseline.retainedTokens = 500;
+    const card = {
+      version: "v",
+      currency: "USD" as const,
+      models: { "m-1": { inputPerMillionTokens: 1, outputPerMillionTokens: 1 } },
     };
-  }
+    const result = evaluateRun(check(raw), card);
+    expect(result.costs?.[0]).toMatchObject({ role: "baseline", estimate: { status: "unknown" } });
+  });
+});
+
+describe("output directory", () => {
+  it("reserves a fresh private directory outside the checkout", async () => {
+    await expect(reserveEvalOut(undefined, REPO)).rejects.toThrow(/EVAL_OUT must name/);
+    await expect(reserveEvalOut("relative/out", REPO)).rejects.toThrow(/absolute/);
+    await expect(reserveEvalOut(join(REPO, "packages", "fresh-out"), REPO)).rejects.toThrow(
+      /outside/,
+    );
+    await expect(reserveEvalOut(join(await tempDir(), "no", "parent"), REPO)).rejects.toThrow(
+      /parent directory must exist/,
+    );
+    const out = await reserveEvalOut(join(await tempDir(), "out"), REPO);
+    expect((await stat(out)).mode & 0o777).toBe(0o700);
+    expect((await stat(join(out, "private"))).isDirectory()).toBe(true);
+    expect((await stat(join(out, "blind"))).isDirectory()).toBe(true);
+  });
+
+  it("refuses an existing, reused or linked location without writing through it", async () => {
+    const dir = await tempDir();
+    const existing = join(dir, "existing");
+    await mkdir(existing);
+    await expect(reserveEvalOut(existing, REPO)).rejects.toThrow(/already exists/);
+    const out = await reserveEvalOut(join(dir, "used"), REPO);
+    await expect(reserveEvalOut(out, REPO)).rejects.toThrow(/already exists/);
+    const target = join(dir, "target");
+    await mkdir(target);
+    await symlink(target, join(dir, "link"));
+    await expect(reserveEvalOut(join(dir, "link"), REPO)).rejects.toThrow(/already exists/);
+    await symlink(join(dir, "nowhere"), join(dir, "dangling"));
+    await expect(reserveEvalOut(join(dir, "dangling"), REPO)).rejects.toThrow(/already exists/);
+    await expect(lstat(join(dir, "nowhere"))).rejects.toThrow(/ENOENT/);
+    await expect(lstat(join(target, "private"))).rejects.toThrow(/ENOENT/);
+  });
+
+  it("opens an earlier run for reporting only when it is a real directory", async () => {
+    const dir = await tempDir();
+    const out = await reserveEvalOut(join(dir, "out"), REPO);
+    await expect(openEvalOut(out, REPO)).resolves.toBe(out);
+    await symlink(out, join(dir, "link"));
+    await expect(openEvalOut(join(dir, "link"), REPO)).rejects.toThrow(/not a link/);
+    await mkdir(join(dir, "bare"));
+    await expect(openEvalOut(join(dir, "bare"), REPO)).rejects.toThrow(/private/);
+  });
 
   it("writes records once and refuses to overwrite them", async () => {
-    const out = await resolveEvalOut(join(await tempDir(), "out"), REPO);
+    const out = await reserveEvalOut(join(await tempDir(), "out"), REPO);
+    const raw = records();
     const artifacts = {
-      run: runMetadata(["c1"]),
-      key: assignBlind(["c1"], "s"),
-      pairs: [],
-      samples: [],
-      outputs: [],
+      run: raw.run,
+      key: raw.key,
+      pairs: raw.pairs,
+      samples: raw.samples,
+      outputs: raw.outputs.cases,
     };
     await writeRunArtifacts(out, artifacts);
-    expect(JSON.parse(await readFile(join(out, ARTIFACTS.ratings), "utf8"))).toEqual({ cases: [] });
+    expect(JSON.parse(await readFile(join(out, ARTIFACTS.ratings), "utf8"))).toEqual({
+      cases: CASES.map((c) => ({ caseId: c.id, A: null, B: null })),
+    });
     expect((await stat(join(out, ARTIFACTS.key))).mode & 0o777).toBe(0o600);
     await expect(writeRunArtifacts(out, artifacts)).rejects.toThrow(/EEXIST/);
-  });
-
-  it("renders a broken run with its problems and model text escaped", () => {
-    const run = runMetadata(["c<1>"]);
-    const input: ReportInput = {
-      run,
-      key: assignBlind(["c<1>"], "s"),
-      pairs: [],
-      samples: [],
-      facts: [],
-      ratings: null,
-      problems: [],
-    };
-    const result = evaluateRun(input);
-    expect(result.verdict.status).toBe("broken");
-    const md = renderReport(run, result);
-    expect(md).toContain("## Verdict: broken evaluation");
-    expect(md).toContain("c&lt;1&gt;: no paired drafts");
-    expect(md).not.toContain("<1>");
-    expect(md).toContain("price unknown");
   });
 });

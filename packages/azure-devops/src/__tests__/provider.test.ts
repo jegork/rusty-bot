@@ -1063,15 +1063,15 @@ describe("AzureDevOpsProvider", () => {
       { id: 2, sourceRefCommit: { commitId: "c2" }, commonRefCommit: { commitId: "base2" } },
     ];
 
-    function routeFetch(iterations: unknown[]) {
+    const EDIT_ENTRY = { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } };
+    const ADD_ENTRY = { changeType: "add", item: { path: "/src/new.ts", gitObjectType: "blob" } };
+
+    function routeFetch(
+      iterations: unknown[],
+      changes: { changeEntries: unknown[]; nextSkip?: number } = { changeEntries: [EDIT_ENTRY] },
+    ) {
       fetchSpy.mockImplementation((url: string) => {
-        if (/\/iterations\/\d+\/changes/.test(url)) {
-          return mockFetchResponse({
-            changeEntries: [
-              { changeType: "edit", item: { path: "/src/a.ts", gitObjectType: "blob" } },
-            ],
-          });
-        }
+        if (/\/iterations\/\d+\/changes/.test(url)) return mockFetchResponse(changes);
         if (url.includes("/iterations?")) return mockFetchResponse({ value: iterations });
         if (url.includes("/items?")) {
           return mockFileContentResponse(
@@ -1150,6 +1150,73 @@ describe("AzureDevOpsProvider", () => {
       ).rejects.toThrow(/iteration 1 has no merge base/);
       expect(itemUrls().some((u) => u.includes("version=main"))).toBe(false);
     });
+
+    it("reads a pinned additions-only iteration without a merge base at its source commit alone", async () => {
+      routeFetch([{ id: 1, sourceRefCommit: { commitId: "c1" } }], {
+        changeEntries: [
+          ADD_ENTRY,
+          { changeType: "edit", item: { path: "/src", gitObjectType: "tree" } },
+        ],
+      });
+
+      const patches = await provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" });
+
+      expect(patches.map((p) => [p.path, p.additions, p.deletions])).toEqual([
+        ["src/new.ts", 1, 0],
+      ]);
+      expect(isDiffIncomplete(patches)).toBe(false);
+      expect(itemUrls()).toHaveLength(1);
+      expect(itemUrls()[0]).toContain("version=c1");
+      expect(itemUrls()[0]).toContain("versionDescriptor.versionType=commit");
+    });
+
+    it.each([
+      ["an edit beside an addition", { changeEntries: [ADD_ENTRY, EDIT_ENTRY] }],
+      [
+        "a rename",
+        {
+          changeEntries: [
+            {
+              changeType: "rename, edit",
+              originalPath: "/src/old.ts",
+              item: { path: "/src/a.ts", gitObjectType: "blob" },
+            },
+          ],
+        },
+      ],
+      [
+        "an add reported as a rename",
+        {
+          changeEntries: [
+            {
+              changeType: "add, rename",
+              originalPath: "/src/old.ts",
+              item: { path: "/src/a.ts", gitObjectType: "blob" },
+            },
+          ],
+        },
+      ],
+      [
+        "a deletion beside an addition",
+        {
+          changeEntries: [
+            ADD_ENTRY,
+            { changeType: "delete", item: { path: "/src/gone.ts", gitObjectType: "blob" } },
+          ],
+        },
+      ],
+      ["an addition whose listing continues", { changeEntries: [ADD_ENTRY], nextSkip: 100 }],
+    ])(
+      "fails closed without a merge base on %s, before reading any file",
+      async (_case, changes) => {
+        routeFetch([{ id: 1, sourceRefCommit: { commitId: "c1" } }], changes);
+
+        await expect(
+          provider.getDiffAtIteration({ iterationId: "1", headSha: "c1" }),
+        ).rejects.toThrow(/iteration 1 has no merge base/);
+        expect(itemUrls()).toEqual([]);
+      },
+    );
 
     it("leaves the review's inline anchors alone during and after a writer read", async () => {
       const target = "    const value = compute();";

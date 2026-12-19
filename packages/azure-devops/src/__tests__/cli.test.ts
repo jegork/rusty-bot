@@ -562,6 +562,67 @@ describe("iteration revision checks through the real adapter", () => {
         reviewDiffs.some((d) => d.includes("## src/a.ts") && d.includes(`+line from ${HEAD}`)),
       ).toBe(true);
     });
+
+    describe("a marked run whose current iteration has no merge base", () => {
+      const ADD = [{ changeType: "add", item: { path: "/src/a.ts", gitObjectType: "blob" } }];
+      // the marker's iteration knows its base; the current one, pinned at HEAD, does not
+      const noBaseAt = (id: number, sha: string): Iteration => ({
+        id,
+        sourceRefCommit: { commitId: sha },
+      });
+      const changeReads = () =>
+        vi
+          .mocked(fetch)
+          .mock.calls.map(([url]) => url as string)
+          .filter((u) => u.includes("/changes?"));
+
+      beforeEach(() => {
+        ownTheModelEnv();
+        vi.stubEnv("RUSTY_GENERATE_DESCRIPTION", "false");
+        world.head = HEAD;
+        world.iterations = [at(5, "sha5"), noBaseAt(7, HEAD)];
+      });
+
+      it("reviews the whole additions-only PR pinned at the captured iteration", async () => {
+        world.changes = ADD;
+        world.allowWrites = true;
+
+        await expect(runPrReview(platform())).resolves.toBe(0);
+
+        // the unknown merge base sends the run to a whole-PR read, never the marker's delta
+        expect(changeReads().some((u) => u.includes("$compareTo"))).toBe(false);
+        expect(changeReads().every((u) => u.includes("/iterations/7/changes?"))).toBe(true);
+        // the addition is read at the pinned commit alone: no moving branch, no target tip
+        const reads = itemReads().filter((u) => u.includes("src%2Fa.ts"));
+        expect(reads.length).toBeGreaterThan(0);
+        expect(reads.every((u) => u.includes(`version=${HEAD}`))).toBe(true);
+        expect(
+          itemReads().some((u) => u.includes("versionType=branch") && u.includes("src%2Fa.ts")),
+        ).toBe(false);
+        const summary = writes.find((w) => w.method === "POST" && w.body.includes(BOT));
+        expect(summary?.body).toContain("rusty-bot:last-iteration:7");
+        expect(summary?.body).toContain(
+          "could not verify whether main was merged in since the last review",
+        );
+      });
+
+      it.each([
+        ["an edit", EDIT],
+        [
+          "an edit beside an addition",
+          [...ADD, { changeType: "edit", item: { path: "/src/b.ts", gitObjectType: "blob" } }],
+        ],
+      ])(
+        "stops before any write on %s, which needs the missing old side",
+        async (_case, changes) => {
+          world.changes = changes;
+
+          await expect(runPrReview(platform())).rejects.toThrow(/iteration 7 has no merge base/);
+          expect(itemReads().some((u) => u.includes("src%2Fa.ts"))).toBe(false);
+          expect(writes).toEqual([]);
+        },
+      );
+    });
   });
 
   describe("incremental delta at the captured head", () => {

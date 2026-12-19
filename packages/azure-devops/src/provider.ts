@@ -85,6 +85,21 @@ function hasContinuation(changes: { nextSkip?: number; nextTop?: number }): bool
   return (changes.nextSkip ?? 0) > 0 || (changes.nextTop ?? 0) > 0;
 }
 
+// a complete listing of plain additions reads no old side, so it can do without a merge base
+function isAdditionsOnly(changes: z.infer<typeof AdoChangesSchema>): boolean {
+  if (hasContinuation(changes)) return false;
+  return changes.changeEntries.every((entry) => {
+    if (!entry.item?.path || entry.item.gitObjectType === "tree") return true;
+    const type = entry.changeType;
+    return (
+      type.includes("add") &&
+      !type.includes("rename") &&
+      !type.includes("delete") &&
+      !type.includes("sourceRename")
+    );
+  });
+}
+
 export function truncatePRDescription(
   description: string,
   maxLength: number = ADO_MAX_PR_DESCRIPTION_LENGTH,
@@ -487,21 +502,25 @@ export class AzureDevOpsProvider implements GitProvider {
     // on, its tip would show the target's newer commits as this PR's deletions
     const mergeBase = lastIteration.commonRefCommit?.commitId;
     const captured = pin.iterationId !== undefined || pin.headSha !== undefined;
-    if (captured && sourceCommit && !mergeBase) {
-      throw new Error(
-        `iteration ${lastIteration.id} has no merge base to diff its source commit against`,
-      );
-    }
-    const readOld = (path: string) =>
-      mergeBase
-        ? this.getFileContentByCommit(path, mergeBase, signal)
-        : this.getFileContentByVersion(path, targetRef, signal);
+    const lacksMergeBase = captured && sourceCommit !== undefined && !mergeBase;
+    const readOld = (path: string) => {
+      if (mergeBase) return this.getFileContentByCommit(path, mergeBase, signal);
+      // a captured pin never falls back to the moving target tip
+      if (lacksMergeBase) return Promise.resolve(null);
+      return this.getFileContentByVersion(path, targetRef, signal);
+    };
 
     const changes = await this.request(
       `${this.baseUrl}/pullRequests/${this.pullRequestId}/iterations/${lastIteration.id}/changes?${API_VERSION}`,
       AdoChangesSchema,
       init,
     );
+    // checked before any file is read, and outside the per-file catch, so it cannot degrade
+    if (lacksMergeBase && !isAdditionsOnly(changes)) {
+      throw new Error(
+        `iteration ${lastIteration.id} has no merge base to diff its source commit against`,
+      );
+    }
 
     const patches: FilePatch[] = [];
     // deletions are not shown and a continuation means the listing stopped early: the read is

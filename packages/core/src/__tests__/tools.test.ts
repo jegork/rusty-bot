@@ -170,6 +170,26 @@ describe("createSearchCodeTool", () => {
     expect(out.note).toContain("failed");
   });
 
+  it("reports a search held back from the platform as unavailable, not rate limited", async () => {
+    const searchCode = vi.fn(async () => [] as { file: string; line: number; content: string }[]);
+    const cache = new ToolCache({
+      scope: "remote",
+      approximate: false,
+      searchCode,
+      getFileContent: async () => null,
+    });
+    const out = await run(cache.cacheOnlyHostedSearch(() => false));
+
+    expect(out.unavailable).toBe(true);
+    expect(out.note).toContain("NOT evidence");
+    expect(out.note).toContain("(unavailable)");
+    expect(out.note).not.toContain("rate_limited");
+    expect(searchCode).not.toHaveBeenCalled();
+    // a held-back search starts no cooldown, so the review's own search still runs
+    await cache.searchCode("foo");
+    expect(searchCode).toHaveBeenCalledTimes(1);
+  });
+
   it("rethrows errors that are not SearchUnavailableError", async () => {
     await expect(
       run({
@@ -545,13 +565,33 @@ describe("gitHistory tool", () => {
   });
 
   it("passes trimmed values and returns the log", async () => {
-    const result = { commits: [], truncated: true };
+    const result = { commits: [], truncated: false };
     const history = fakeHistory(vi.fn(async () => result));
 
     expect(await run(createGitHistoryTool(history), { path: " a/b ", query: " abc123 " })).toBe(
       result,
     );
     expect(history.log).toHaveBeenCalledWith({ path: "a/b", query: "abc123" });
+  });
+
+  it("says a truncated list is incomplete rather than letting it read as exhaustive", async () => {
+    const history = fakeHistory(vi.fn(async () => ({ commits: [], truncated: true })));
+
+    const out = await run(createGitHistoryTool(history), { query: "x" });
+
+    expect(out).toMatchObject({ commits: [], truncated: true });
+    expect(out.note).toContain("incomplete");
+  });
+
+  it("offers content search only when path lookups are off, ignoring a stray path", async () => {
+    const history = fakeHistory(vi.fn(async () => ({ commits: [], truncated: false })));
+    const t = createGitHistoryTool(history, { pathLookups: false });
+
+    expect(t.description).not.toContain("Give path");
+    await expect(run(t, { path: "a/b" })).resolves.toMatchObject({ error: "give query" });
+    await run(t, { path: "a/b", query: "abc" });
+    expect(history.log).toHaveBeenCalledTimes(1);
+    expect(history.log).toHaveBeenCalledWith({ path: undefined, query: "abc" });
   });
 
   it("reports a failed lookup as unknown, not as no matches", async () => {

@@ -17,6 +17,11 @@ export interface CodeSource {
   approximate: boolean;
   searchCode(query: string): Promise<CodeSearchResult[]>;
   getFileContent(path: string): Promise<string | null>;
+  /**
+   * a regular file at exactly this path, or null; never a directory, a link or another name.
+   * absent when the source cannot promise that, as a hosted contents API that resolves links
+   */
+  readBlob?(path: string): Promise<string | null>;
 }
 
 // file reads follow `ref`; search always hits the platform's default-branch index
@@ -45,12 +50,23 @@ export function readsPrFiles(cache: ToolCache, sourceRef: string | undefined): b
   return cache.scope === "pr-head" || !cache.approximate || Boolean(sourceRef);
 }
 
+/** the one capability the search tool needs; a ToolCache is one */
+export interface CodeSearch {
+  readonly scope: SearchScope;
+  readonly approximate: boolean;
+  searchCode(query: string): Promise<{
+    results: { file: string; line: number; content: string }[];
+    count: number;
+  }>;
+}
+
 export function checkoutCodeSource(checkout: RepoCheckout): CodeSource {
   return {
     scope: "pr-head",
     approximate: checkout.approximate,
     searchCode: (query) => checkout.grep(query),
     getFileContent: (path) => checkout.readFile(path),
+    readBlob: (path) => checkout.readBlob(path),
   };
 }
 
@@ -60,6 +76,7 @@ export class ToolCache {
     Promise<{ results: { file: string; line: number; content: string }[]; count: number }>
   >();
   private fileCache = new Map<string, Promise<{ content: string | null }>>();
+  private blobCache = new Map<string, Promise<{ content: string | null }>>();
   private exploreCache = new Map<string, Promise<{ content: string | null }>>();
   private symbolCache = new Map<string, Promise<{ content: string | null }>>();
   private skillCache = new Map<string, Promise<string | null>>();
@@ -68,10 +85,13 @@ export class ToolCache {
 
   readonly scope: SearchScope;
   readonly approximate: boolean;
+  /** true when getBlobContent can answer: only a source that reads exact blobs */
+  readonly exactBlobs: boolean;
 
   constructor(private source: CodeSource) {
     this.scope = source.scope;
     this.approximate = source.approximate;
+    this.exactBlobs = source.readBlob !== undefined;
   }
 
   searchCode(query: string) {
@@ -103,6 +123,20 @@ export class ToolCache {
     const p = shareRead(this.fileCache, path, () => this.source.getFileContent(path));
     p.then(
       ({ content }) => this.retainBody(this.fileCache, path, p, content),
+      () => undefined,
+    );
+    return p;
+  }
+
+  /** a regular file at exactly `path`; null without an exact-blob source */
+  getBlobContent(path: string) {
+    const readBlob = this.source.readBlob?.bind(this.source);
+    if (!readBlob) return Promise.resolve({ content: null });
+    const existing = this.blobCache.get(path);
+    if (existing) return existing;
+    const p = shareRead(this.blobCache, path, () => readBlob(path));
+    p.then(
+      ({ content }) => this.retainBody(this.blobCache, path, p, content),
       () => undefined,
     );
     return p;
@@ -143,6 +177,27 @@ export class ToolCache {
 
   findSymbol(graph: CodeGraphIndex, name: string) {
     return shareRead(this.symbolCache, name, () => graph.node(name));
+  }
+
+  /** a search this cache already holds or has in flight; never starts one */
+  peekSearch(query: string) {
+    return this.searchCache.get(query);
+  }
+
+  /**
+   * search only, answered from what this cache already holds until `live()` is true, so optional
+   * work never spends the platform's search quota while required review still needs it. a miss
+   * is reported as unavailable, not as no match. local searches are never held back
+   */
+  cacheOnlyHostedSearch(live: () => boolean): CodeSearch {
+    return {
+      scope: this.scope,
+      approximate: this.approximate,
+      searchCode: (query) =>
+        this.scope !== "remote" || live()
+          ? this.searchCode(query)
+          : (this.peekSearch(query) ?? Promise.reject(new SearchUnavailableError("unavailable"))),
+    };
   }
 }
 

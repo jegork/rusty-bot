@@ -124,6 +124,7 @@ See [OpenGrep pre-scan](/guides/opengrep/).
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RUSTY_GENERATE_DESCRIPTION` | `false` | Generate a PR description when it's empty or a placeholder |
+| `RUSTY_DESCRIPTION_MAX_STEPS` | adaptive | Lowers the description writer's model-round cap, which is otherwise picked from the size and spread of the diff (1 to 12). Whole numbers from `1` to `12`; `1` turns its tools off; other values are ignored and the adaptive cap applies |
 
 See [PR description generation](/guides/pr-description/).
 

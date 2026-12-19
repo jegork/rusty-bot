@@ -18,13 +18,28 @@ import {
 } from "./agent/risk.js";
 import type { RiskLabelResult } from "./agent/risk.js";
 import { fetchConventionFile } from "./convention-file.js";
+import { resolveDescriptionBudget, type DescriptionBudget } from "./description/budget.js";
+import type { DiagramFormat } from "./description/diagram.js";
+import {
+  createDescriptionToolFactories,
+  descriptionPathGuard,
+  describeCommitRange,
+  untilAborted,
+} from "./description/investigate.js";
 import {
   generatePRDescription,
-  isBotGeneratedDescription,
-  shouldGenerateDescription,
+  isDiffIncomplete,
   type DescriptionInvestigationView,
   type GenerateDescriptionResult,
 } from "./description/generate.js";
+import {
+  authorIntentText,
+  classifyDescription,
+  isReplaceable,
+  isStampable,
+  type DescriptionOwnership,
+  type DescriptionStamp,
+} from "./description/ownership.js";
 import { filterAnchorableFindings } from "./diff/anchor.js";
 import { expandContext } from "./diff/context.js";
 import { filterFiles } from "./diff/filter.js";
@@ -157,7 +172,16 @@ export interface IncrementalStrategy {
     metadata: PRMetadata,
   ): Promise<{ patches: FilePatch[]; revision: string | null }>;
   /** whether `current` is still the PR's latest revision; checked before old threads close. may throw */
-  isStillCurrent?(current: string): Promise<boolean>;
+  isStillCurrent?(current: string, signal?: AbortSignal): Promise<boolean>;
+  /**
+   * the whole PR at `current` for the description writer alone, with the revision it was read at.
+   * must not touch state the review's writes rely on, such as inline-comment anchors
+   */
+  readWriterBaseline?(
+    current: string,
+    metadata: PRMetadata,
+    signal: AbortSignal,
+  ): Promise<{ patches: FilePatch[]; revision: string | null }>;
 }
 
 export function headShaIncremental(provider: GitProvider): IncrementalStrategy {
@@ -334,6 +358,8 @@ export interface ReviewPlatform {
   incrementalReview: boolean;
   renameTitleToConventional: boolean;
   generateDescription: boolean;
+  /** how a generated description shows its diagram; text unless the platform renders mermaid */
+  descriptionDiagramFormat?: DiagramFormat;
   maxTokens: number;
   /** where the CI job checked out the repository, if anywhere */
   workspacePath: string | undefined;
@@ -450,7 +476,6 @@ async function resolveRiskPolicy(
 }
 
 const TITLE_GENERATION_TIMEOUT_MS = 30_000;
-const DESCRIPTION_GENERATION_TIMEOUT_MS = 60_000;
 
 type OptionalOperation =
   "title-draft" | "title-publish" | "description-draft" | "description-publish";
@@ -579,13 +604,10 @@ function createDeadlineSignal(
   };
 }
 
-function buildReviewMetadata(original: PRMetadata): PRMetadata {
-  if (!isBotGeneratedDescription(original.description)) {
-    return { ...original };
-  }
-  // exclude bot-written descriptions from review prompts and ticket extraction
-  // so generated prose cannot act as author intent on reruns
-  return { ...original, description: "" };
+// generated prose, and anything opening with a bot marker, must not act as author intent on
+// reruns: it is kept out of review prompts and ticket extraction. a plain human body is kept
+function buildReviewMetadata(original: PRMetadata, ownership: DescriptionOwnership): PRMetadata {
+  return { ...original, description: authorIntentText(ownership) };
 }
 
 async function draftTitle(
@@ -654,33 +676,291 @@ async function publishTitle(
   }
 }
 
+type DescriptionSkipReason =
+  | "protected"
+  | "unknown-revision"
+  | "baseline-unavailable"
+  | "baseline-timeout"
+  | "baseline-empty"
+  | "baseline-mismatch"
+  | "no-snapshot-capability"
+  | "snapshot-failed"
+  | "preflight-timeout"
+  | "body-changed"
+  | "head-moved"
+  | "revision-moved"
+  | "revision-check-failed"
+  | "cancelled";
+
+function skipDescription(reason: DescriptionSkipReason, extra?: Record<string, unknown>): null {
+  log.info({ reason, ...extra }, "skipped the description update");
+  return null;
+}
+
+function refuseWrite(reason: DescriptionSkipReason): false {
+  skipDescription(reason);
+  return false;
+}
+
+// one ceiling for every optional read on either side of the draft; a read that settles after it
+// is ignored rather than awaited, so it never delays the run or feeds a write
+const DESCRIPTION_READ_TIMEOUT_MS = 15_000;
+
+/** what the writer is given: one complete baseline, or a verified briefing and the delta since */
+interface DescriptionInput {
+  patches: FilePatch[];
+  /** changed files the ignore patterns removed; counted, never named. binaries are not among them */
+  filteredOut: number;
+  /** the earlier briefing, header stripped; present only when `patches` is the delta since it */
+  priorBriefing?: string;
+  /** the read is known to leave changes out, so the result is marked partial */
+  incomplete: boolean;
+  stamp: DescriptionStamp;
+  budget: DescriptionBudget;
+}
+
+interface DescriptionJob extends DescriptionInput {
+  view: DescriptionInvestigationView;
+  ticketsPromise: Promise<{ tickets: TicketInfo[] }>;
+}
+
+interface BaselineContext {
+  platform: ReviewPlatform;
+  ownership: DescriptionOwnership;
+  metadata: PRMetadata;
+  scope: ReviewScope;
+  /** the review's own read, before any filter */
+  rawPatches: FilePatch[];
+  /** the revision the review's read was verified at */
+  readAt: string | null;
+  lastReviewed: string | null;
+  current: string | null;
+  isHidden: (path: string) => boolean;
+  signal: AbortSignal;
+}
+
+// the writer's path decision, shared with its tools, without the review's binary filter: a
+// binary is listed, just not shown. the budget is chosen here, once, from the unfiltered input
+function writerInput(
+  raw: FilePatch[],
+  stamp: DescriptionStamp,
+  isHidden: (path: string) => boolean,
+  priorBriefing?: string,
+): DescriptionInput {
+  const patches = raw.filter((p) => !isHidden(p.path));
+  return {
+    patches,
+    filteredOut: raw.length - patches.length,
+    ...(priorBriefing !== undefined && { priorBriefing }),
+    incomplete: isDiffIncomplete(raw),
+    stamp,
+    budget: resolveDescriptionBudget(raw),
+  };
+}
+
+/** a rendered briefing with no section below its summary; only that one can be carried over */
+function isSummaryOnly(body: string): boolean {
+  return !/^## /m.test(body) && !body.includes("\n_");
+}
+
+/**
+ * an earlier briefing may be extended with the delta only when it is untouched, complete, holds
+ * nothing but its summary (sections cite evidence ids the delta cannot supply again) and was
+ * written for exactly the revision the delta starts from. on sha platforms the revision is the
+ * head, so the two recorded fields must agree; an azure devops iteration id is compared as is
+ */
+function canAugment(
+  ownership: DescriptionOwnership,
+  lastReviewed: string | null,
+  stamp: DescriptionStamp,
+): ownership is Extract<DescriptionOwnership, { kind: "unchanged-generated" }> {
+  if (ownership.kind !== "unchanged-generated" || ownership.partial || !lastReviewed) return false;
+  if (ownership.stamp.revision !== lastReviewed || !isSummaryOnly(ownership.body)) return false;
+  return !isShaRevision(stamp) || ownership.stamp.headSha === ownership.stamp.revision;
+}
+
+function isShaRevision(stamp: DescriptionStamp): boolean {
+  return stamp.revision === stamp.headSha;
+}
+
+/**
+ * a force push can drop changes the earlier briefing described without any removal showing in a
+ * three-dot delta, so the delta is trusted only when the earlier head is an ancestor of this one
+ */
+async function isAncestor(
+  provider: GitProvider,
+  earlier: string,
+  later: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!provider.getMergeBase) return false;
+  try {
+    return (await provider.getMergeBase(earlier, later, signal)) === earlier;
+  } catch {
+    return false;
+  }
+}
+
+class BaselineMismatchError extends Error {
+  constructor() {
+    super("the full diff could not be tied to the captured revision");
+    this.name = "BaselineMismatchError";
+  }
+}
+
+/** a whole-PR read for the writer alone, at the captured revision and through side-effect-free reads */
+async function readWriterBaseline(
+  platform: ReviewPlatform,
+  metadata: PRMetadata,
+  current: string,
+  signal: AbortSignal,
+): Promise<FilePatch[]> {
+  const { provider, incremental } = platform;
+  if (incremental.readWriterBaseline) {
+    const { patches, revision } = await incremental.readWriterBaseline(current, metadata, signal);
+    if (revision !== current) throw new BaselineMismatchError();
+    return patches;
+  }
+  if (!provider.readFullDiff) throw new Error("no side-effect-free diff read");
+  const patches = await provider.readFullDiff(signal);
+  // a read that settled after the deadline starts no recheck: its result is dropped anyway
+  signal.throwIfAborted();
+  // the live endpoint is tied to the captured head only by a side-effect-free recheck after it
+  const expected = { headSha: metadata.headSha ?? "", targetBranch: metadata.targetBranch };
+  const drift = provider.checkRevisionUnchanged
+    ? await provider.checkRevisionUnchanged(expected, signal)
+    : describeMetadataDrift(expected, await provider.getPRMetadata(signal));
+  if (drift) throw new BaselineMismatchError();
+  return patches;
+}
+
+type CutoffResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; reason: "timeout" }
+  | { ok: false; reason: "aborted" }
+  | { ok: false; reason: "failed"; error: unknown };
+
+function isTimeout(reason: unknown): boolean {
+  return reason instanceof DOMException && reason.name === "TimeoutError";
+}
+
+/** settles at the first of the work or the signal; a later settle of the work is dropped */
+function withCutoff<T>(work: Promise<T>, signal: AbortSignal): Promise<CutoffResult<T>> {
+  return new Promise<CutoffResult<T>>((resolve) => {
+    let done = false;
+    const finish = (result: CutoffResult<T>) => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = () =>
+      finish({ ok: false, reason: isTimeout(signal.reason) ? "timeout" : "aborted" });
+    work.then(
+      (value) => finish({ ok: true, value }),
+      (error: unknown) => finish({ ok: false, reason: "failed", error }),
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** the delta when it can be trusted to extend the earlier briefing, else one whole-PR read */
+async function chooseIncrementalInput(
+  ctx: BaselineContext,
+  stamp: DescriptionStamp,
+  signal: AbortSignal,
+): Promise<DescriptionInput | DescriptionSkipReason> {
+  const { ownership } = ctx;
+  if (
+    canAugment(ownership, ctx.lastReviewed, stamp) &&
+    !isDiffIncomplete(ctx.rawPatches) &&
+    (!isShaRevision(stamp) ||
+      (await isAncestor(ctx.platform.provider, ownership.stamp.revision, stamp.revision, signal)))
+  ) {
+    return writerInput(ctx.rawPatches, stamp, ctx.isHidden, ownership.body);
+  }
+  if (signal.aborted) return "cancelled";
+  let full: FilePatch[];
+  try {
+    full = await readWriterBaseline(ctx.platform, ctx.metadata, stamp.revision, signal);
+  } catch (err) {
+    if (isSignalAborted(signal)) return isTimeout(signal.reason) ? "baseline-timeout" : "cancelled";
+    return err instanceof BaselineMismatchError ? "baseline-mismatch" : "baseline-unavailable";
+  }
+  const input = writerInput(full, stamp, ctx.isHidden);
+  return input.patches.length === 0 ? "baseline-empty" : input;
+}
+
+/**
+ * the input the description is written from, chosen apart from the review's scope: a full run
+ * reuses the review's read, an eligible incremental run extends the verified briefing with the
+ * delta, and any other run reads the whole PR once. null skips the optional update
+ */
+async function selectDescriptionBaseline(ctx: BaselineContext): Promise<DescriptionInput | null> {
+  const { ownership, metadata } = ctx;
+  if (!isReplaceable(ownership)) {
+    return skipDescription("protected", {
+      ownership: ownership.kind === "protected" ? ownership.reason : ownership.kind,
+    });
+  }
+  const full = ctx.scope.mode === "full";
+  // a full read verified at the revision it picked (azure devops after an unread latest
+  // iteration) is stamped with that revision; the review's own marker is left as it was
+  const revision = full ? (ctx.readAt ?? ctx.current) : ctx.current;
+  const stamp = { revision: revision ?? "", headSha: metadata.headSha ?? "" };
+  // a body that cannot record its revision could never be recognized again, so no tokens go to it
+  if (!isStampable(stamp)) return skipDescription("unknown-revision");
+  if (full) {
+    // nothing the writer may show, so no model call: a placeholder stays a placeholder
+    const input = writerInput(ctx.rawPatches, stamp, ctx.isHidden);
+    return input.patches.length === 0 ? skipDescription("baseline-empty") : input;
+  }
+  const { signal, cleanup } = createDeadlineSignal(ctx.signal, DESCRIPTION_READ_TIMEOUT_MS);
+  try {
+    const chosen = await withCutoff(chooseIncrementalInput(ctx, stamp, signal), signal);
+    if (!chosen.ok) {
+      if (chosen.reason === "timeout") return skipDescription("baseline-timeout");
+      if (chosen.reason === "aborted") return skipDescription("cancelled");
+      return skipDescription("baseline-unavailable");
+    }
+    return typeof chosen.value === "string" ? skipDescription(chosen.value) : chosen.value;
+  } finally {
+    cleanup?.();
+  }
+}
+
+// only called for jobs selectDescriptionBaseline admitted
 async function draftDescription(
   platform: ReviewPlatform,
-  patches: FilePatch[],
   originalMetadata: PRMetadata,
-  incremental: boolean,
-  investigation: DescriptionInvestigationView,
+  job: DescriptionJob,
   parentSignal: AbortSignal,
 ): Promise<GenerateDescriptionResult | null> {
-  if (
-    !platform.generateDescription ||
-    !shouldGenerateDescription(originalMetadata.description) ||
-    parentSignal.aborted
-  ) {
-    return null;
-  }
-  const { signal, cleanup } = createDeadlineSignal(parentSignal, DESCRIPTION_GENERATION_TIMEOUT_MS);
+  if (parentSignal.aborted) return null;
+  // one deadline for the slot queue, evidence reads and every model round
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, job.budget.timeoutMs);
   try {
-    const result = await generatePRDescription(
-      patches,
-      originalMetadata,
-      originalMetadata.description,
-      {
-        incremental,
-        abortSignal: signal,
-        investigation,
-      },
+    // the run resolved these for the review already; failure only drops them from the prompt
+    const tickets = await untilAborted(
+      job.ticketsPromise.then(
+        (r) => r.tickets,
+        () => [],
+      ),
+      signal,
     );
+    const maxLength = platform.provider.maxDescriptionLength;
+    const result = await generatePRDescription(job.patches, originalMetadata, job.priorBriefing, {
+      stamp: job.stamp,
+      ...(maxLength !== undefined && { maxLength }),
+      abortSignal: signal,
+      investigation: job.view,
+      tickets,
+      maxSteps: job.budget.maxSteps,
+      filteredOut: job.filteredOut,
+      ...(job.incomplete && { incompleteInput: true }),
+      diagramFormat: platform.descriptionDiagramFormat ?? "text",
+    });
     if (isSignalAborted(signal)) {
       if (!isSignalAborted(parentSignal)) {
         log.warn(
@@ -704,22 +984,78 @@ async function draftDescription(
   }
 }
 
+/** null when the description and revision are as captured, else why the write must not happen */
+async function preflightDescription(
+  platform: ReviewPlatform,
+  readSnapshot: (signal: AbortSignal) => Promise<{ description: string; headSha: string | null }>,
+  captured: { description: string; headSha: string; revision: string },
+  signal: AbortSignal,
+): Promise<DescriptionSkipReason | null> {
+  let snapshot: { description: string; headSha: string | null };
+  try {
+    snapshot = await readSnapshot(signal);
+  } catch {
+    return signal.aborted ? "cancelled" : "snapshot-failed";
+  }
+  if (signal.aborted) return "cancelled";
+  if (snapshot.description !== captured.description) return "body-changed";
+  if (snapshot.headSha !== captured.headSha) return "head-moved";
+  const { incremental } = platform;
+  if (incremental.isStillCurrent) {
+    try {
+      if (!(await incremental.isStillCurrent(captured.revision, signal))) return "revision-moved";
+    } catch {
+      return isSignalAborted(signal) ? "cancelled" : "revision-check-failed";
+    }
+  }
+  return null;
+}
+
+/**
+ * rereads the description and head right before the write and replaces the body only when
+ * neither changed since the run captured them. both rereads share one deadline and the run's
+ * abort, and the write starts only if they finished inside it. this narrows the window but is
+ * not a compare-and-swap: none of the platforms offers a conditional description update, so an
+ * edit landing between the reread and the write is still overwritten. the write is one attempt
+ */
 async function publishDescription(
   platform: ReviewPlatform,
   result: GenerateDescriptionResult,
-): Promise<void> {
+  captured: { description: string; headSha: string; revision: string },
+  parentSignal: AbortSignal,
+): Promise<boolean> {
+  const { provider } = platform;
+  if (!provider.readDescriptionSnapshot) return refuseWrite("no-snapshot-capability");
+  const readSnapshot = provider.readDescriptionSnapshot.bind(provider);
+  const { signal, cleanup } = createDeadlineSignal(parentSignal, DESCRIPTION_READ_TIMEOUT_MS);
+  let verdict: CutoffResult<DescriptionSkipReason | null>;
   try {
-    await platform.provider.updatePRDescription(result.markdown);
-    log.info(
-      { model: result.modelUsed, tokens: result.tokenCount },
-      `generated ${platform.label} description`,
+    verdict = await withCutoff(
+      preflightDescription(platform, readSnapshot, captured, signal),
+      signal,
     );
+  } finally {
+    cleanup?.();
+  }
+  if (!verdict.ok) {
+    return refuseWrite(verdict.reason === "timeout" ? "preflight-timeout" : "cancelled");
+  }
+  if (verdict.value) return refuseWrite(verdict.value);
+  if (isSignalAborted(signal)) return refuseWrite("cancelled");
+  try {
+    await provider.updatePRDescription(result.markdown);
   } catch (err) {
     log.warn(
       summarizeOptionalFailure("description-publish", err),
       `failed to generate ${platform.label} description, continuing with review`,
     );
+    return false;
   }
+  log.info(
+    { model: result.modelUsed, tokens: result.tokenCount, partial: result.partial },
+    `generated ${platform.label} description`,
+  );
+  return true;
 }
 
 async function resolveTickets(platform: ReviewPlatform, metadata: PRMetadata) {
@@ -785,7 +1121,11 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
 
   const rawMetadata = await provider.getPRMetadata();
   const originalMetadata: PRMetadata = Object.freeze({ ...rawMetadata });
-  const reviewMetadata: PRMetadata = Object.freeze(buildReviewMetadata(originalMetadata));
+  // the raw body stays in originalMetadata for the recheck right before a description write
+  const ownership = classifyDescription(originalMetadata.description);
+  const reviewMetadata: PRMetadata = Object.freeze(
+    buildReviewMetadata(originalMetadata, ownership),
+  );
   log.info(
     {
       prId: originalMetadata.id,
@@ -908,18 +1248,17 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
   });
   const fetchSourceFile = (path: string) =>
     investigation.toolCache.getFileContent(path).then((r) => r.content);
-  const descriptionView: DescriptionInvestigationView = {
-    approximate: investigation.toolCache.approximate,
-    getFileContent: fetchSourceFile,
-    peekGraph: () => investigation.peekGraph(),
-  };
 
   const optionalAbort = new AbortController();
   const deferOptionalModelWork =
     (getActiveRequestBudget()?.capacity ?? DEFAULT_MODEL_CONCURRENCY) === 1;
   let releaseDeferredOptional!: () => void;
+  let requiredReviewDone = false;
   const requiredModelWorkDone = new Promise<void>((resolve) => {
-    releaseDeferredOptional = resolve;
+    releaseDeferredOptional = () => {
+      requiredReviewDone = true;
+      resolve();
+    };
   });
 
   const languageSummary = summarizeLanguages(reviewable);
@@ -948,23 +1287,64 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
 
   // start description drafting once tickets resolve (or after required model work at concurrency 1),
   // without waiting on scan or skills
-  const descriptionEligible =
-    platform.generateDescription && shouldGenerateDescription(originalMetadata.description);
   const descriptionGate = deferOptionalModelWork ? requiredModelWorkDone : ticketsPromise;
-  const descriptionDraftPromise: Promise<GenerateDescriptionResult | null> = descriptionEligible
-    ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then((shouldStart) =>
-        shouldStart
-          ? draftDescription(
-              platform,
-              reviewable,
-              originalMetadata,
-              incrementalUsed,
-              descriptionView,
-              optionalAbort.signal,
-            )
-          : null,
-      )
+  // the writer's input is chosen apart from the review's scope; its budget is fixed once from
+  // that input, before the job starts, so its single deadline is known up front
+  const descriptionInputPromise: Promise<DescriptionInput | null> = platform.generateDescription
+    ? selectDescriptionBaseline({
+        platform,
+        ownership,
+        metadata: originalMetadata,
+        scope,
+        rawPatches,
+        readAt,
+        lastReviewed,
+        current,
+        isHidden: descriptionPathGuard(config.ignorePatterns),
+        signal: optionalAbort.signal,
+      }).catch(() => skipDescription("baseline-unavailable"))
     : Promise.resolve(null);
+  // tools and commit range exist only for a run that drafts
+  const descriptionJobPromise: Promise<DescriptionJob | null> = descriptionInputPromise.then(
+    (input) => {
+      if (!input) return null;
+      const commitRange = describeCommitRange({
+        checkout: investigation.checkout,
+        gitHistory: investigation.gitHistory,
+        headSha: originalMetadata.headSha,
+      });
+      return {
+        ...input,
+        ticketsPromise,
+        view: {
+          approximate: investigation.toolCache.approximate,
+          getFileContent: fetchSourceFile,
+          tools: createDescriptionToolFactories(investigation, {
+            requiredReviewDone: () => requiredReviewDone,
+            ignorePatterns: config.ignorePatterns,
+          }),
+          ...(commitRange && { commitRange }),
+        },
+      };
+    },
+  );
+  const descriptionDraftPromise: Promise<{
+    result: GenerateDescriptionResult;
+    stamp: DescriptionStamp;
+  } | null> = descriptionJobPromise.then((job) =>
+    job
+      ? waitForGateOrAbort(descriptionGate, optionalAbort.signal).then(async (shouldStart) => {
+          if (!shouldStart) return null;
+          const result = await draftDescription(
+            platform,
+            originalMetadata,
+            job,
+            optionalAbort.signal,
+          );
+          return result && { result, stamp: job.stamp };
+        })
+      : null,
+  );
 
   // serialize optional PR writes (title then body) independently of review publication
   const optionalWorkPromise: Promise<void> = (async () => {
@@ -974,7 +1354,16 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
     }
     const descriptionDraft = await descriptionDraftPromise;
     if (descriptionDraft && !isSignalAborted(optionalAbort.signal)) {
-      await publishDescription(platform, descriptionDraft);
+      await publishDescription(
+        platform,
+        descriptionDraft.result,
+        {
+          description: originalMetadata.description,
+          headSha: descriptionDraft.stamp.headSha,
+          revision: descriptionDraft.stamp.revision,
+        },
+        optionalAbort.signal,
+      );
     }
   })();
   optionalWorkPromise.catch(() => undefined);

@@ -498,6 +498,19 @@ describe("ToolCache over a checkout source", () => {
     await expect(cache.searchCode("headOnly")).resolves.toMatchObject({ count: 1 });
   });
 
+  it("offers exact blob reads from a checkout, shared and never a directory listing", async () => {
+    const checkout = await setupCheckout();
+    const readBlob = vi.spyOn(checkout, "readBlob");
+    const cache = new ToolCache(checkoutCodeSource(checkout));
+
+    expect(cache.exactBlobs).toBe(true);
+    const [a, b] = await Promise.all([cache.getBlobContent("a.ts"), cache.getBlobContent("a.ts")]);
+    expect(a).toEqual({ content: "export const headOnly = 1;\n" });
+    expect(b).toEqual(a);
+    expect(readBlob).toHaveBeenCalledTimes(1);
+    await expect(cache.getBlobContent("")).resolves.toEqual({ content: null });
+  });
+
   it("returns null for a path outside the tree instead of throwing", async () => {
     const cache = new ToolCache(checkoutCodeSource(await setupCheckout()));
 
@@ -520,6 +533,15 @@ describe("providerCodeSource", () => {
     expect(provider.getFileContent.mock.calls[0]).toHaveLength(2);
   });
 
+  it("never claims exact blob reads, since a hosted read can resolve a link", async () => {
+    const provider = makeProvider();
+    const cache = new ToolCache(providerCodeSource(provider as any, "abc123", "commit"));
+
+    expect(cache.exactBlobs).toBe(false);
+    await expect(cache.getBlobContent("x.ts")).resolves.toEqual({ content: null });
+    expect(provider.getFileContent).not.toHaveBeenCalled();
+  });
+
   it("pins file reads to a commit but leaves search on the default-branch index", async () => {
     const provider = makeProvider();
     const cache = new ToolCache(providerCodeSource(provider as any, "abc123", "commit"));
@@ -530,5 +552,81 @@ describe("providerCodeSource", () => {
     expect(cache.approximate).toBe(false);
     expect(provider.getFileContent).toHaveBeenCalledWith("x.ts", "abc123", "commit");
     expect(provider.searchCode).toHaveBeenCalledWith("q");
+  });
+});
+
+describe("ToolCache cache-only hosted search", () => {
+  function remoteCache() {
+    const provider = makeProvider();
+    const cache = new ToolCache({
+      scope: "remote",
+      approximate: false,
+      searchCode: provider.searchCode,
+      getFileContent: provider.getFileContent,
+    });
+    return { provider, cache };
+  }
+
+  it("answers from what the review already searched and never spends quota on a miss", async () => {
+    const { provider, cache } = remoteCache();
+    let live = false;
+    const view = cache.cacheOnlyHostedSearch(() => live);
+    await cache.searchCode("cached");
+
+    await expect(view.searchCode("cached")).resolves.toEqual({
+      results: [{ file: "cached.ts", line: 1, content: "const cached = 1" }],
+      count: 1,
+    });
+    // a deliberate miss, not the platform limiting us: no cooldown for the review
+    await expect(view.searchCode("miss")).rejects.toMatchObject({
+      constructor: SearchUnavailableError,
+      reason: "unavailable",
+    });
+    expect(provider.searchCode).toHaveBeenCalledTimes(1);
+
+    live = true;
+    await view.searchCode("miss");
+    expect(provider.searchCode).toHaveBeenCalledTimes(2);
+    // the live search landed in the shared cache, so the review reuses it
+    await cache.searchCode("miss");
+    expect(provider.searchCode).toHaveBeenCalledTimes(2);
+  });
+
+  it("joins a search the review still has in flight instead of starting another", async () => {
+    let release!: () => void;
+    const searchCode = vi.fn(
+      () =>
+        new Promise<{ file: string; line: number; content: string }[]>((resolve) => {
+          release = () => resolve([]);
+        }),
+    );
+    const cache = new ToolCache({
+      scope: "remote",
+      approximate: false,
+      searchCode,
+      getFileContent: async () => null,
+    });
+    const view = cache.cacheOnlyHostedSearch(() => false);
+    const reviewSearch = cache.searchCode("q");
+    const viewSearch = view.searchCode("q");
+    release();
+    await expect(viewSearch).resolves.toEqual(await reviewSearch);
+    expect(searchCode).toHaveBeenCalledTimes(1);
+  });
+
+  it("is search only and leaves local search live", async () => {
+    const provider = makeProvider();
+    const local = new ToolCache({
+      scope: "pr-head",
+      approximate: false,
+      searchCode: provider.searchCode,
+      getFileContent: provider.getFileContent,
+    });
+    const view = local.cacheOnlyHostedSearch(() => false);
+    // @ts-expect-error the view searches and nothing else
+    expect(view.getFileContent).toBeUndefined();
+    await view.searchCode("q");
+    await local.searchCode("q");
+    expect(provider.searchCode).toHaveBeenCalledTimes(1);
   });
 });

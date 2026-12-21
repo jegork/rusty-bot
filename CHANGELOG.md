@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.26.0](https://github.com/jegork/rusty-bot/compare/v1.25.0...v1.26.0) (2026-12-21)
+
+
+### Features
+
+* **core:** improve diff coverage for large PR descriptions ([#239](https://github.com/jegork/rusty-bot/issues/239)) ([4ee2874](https://github.com/jegork/rusty-bot/commit/4ee2874a47223f166827ec58f6ffa834578d0dc7))
+
 ## [1.25.0](https://github.com/jegork/rusty-bot/compare/v1.24.0...v1.25.0) (2026-12-21)
 
 

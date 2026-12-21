@@ -1,9 +1,10 @@
-import type { ToolSet } from "ai";
+import type { ModelMessage, ToolSet } from "ai";
 import type { z } from "zod";
 import {
   selectDeepReviewOutputSchema,
   type RiskAssessmentOutput,
   SkimReviewOutputSchema,
+  toStructurerSchema,
 } from "./schema.js";
 import { buildSystemPrompt, buildUserMessage, buildCachedSystemMessages } from "./prompts.js";
 import { deriveRiskLevel, type RiskRule } from "./risk.js";
@@ -55,6 +56,8 @@ const log = logger.child({ module: "review" });
 const EMPTY_PROVIDER_RESPONSE_ERROR_ID = "EMPTY_PROVIDER_RESPONSE";
 
 export const TOOL_LOOP_EXHAUSTED_ERROR_ID = "TOOL_LOOP_EXHAUSTED";
+
+export const NO_REVIEW_IN_OUTPUT_ERROR_ID = "NO_REVIEW_IN_OUTPUT";
 
 const MAX_LOGGED_ERROR_MESSAGE_CHARS = 500;
 
@@ -343,7 +346,40 @@ const STRUCTURER_PROMPT =
   "Convert the following code review into the requested JSON structure. " +
   "Preserve every finding, observation, and field exactly as written. " +
   "When the review has a line such as `Risk: scope=..., detectability=..., reversibility=...`, " +
-  "copy those three values into riskAssessment as written; do not infer them from the rest of the text.";
+  "copy those three values into riskAssessment as written; do not infer them from the rest of the text. " +
+  "When the review does not state them, set riskAssessment to null. " +
+  "Set hasReview to false when the text is not a review of the code, for example when it only requests tools " +
+  "or searches, announces a plan, or says that no input was given. A short review without findings is a review.";
+
+function buildFinalAnswerMessage(assessRisk: boolean): ModelMessage {
+  return {
+    role: "user",
+    content:
+      "No tools are available anymore, and a tool request written as text will not run. " +
+      "Write the complete review now from what you already have: the summary, the merge recommendation, " +
+      "every finding with its file and line, and the other sections you were asked for. " +
+      "If you found no problems, say so." +
+      (assessRisk
+        ? " Include the risk justification and the line `Risk: scope=..., detectability=..., reversibility=...`."
+        : ""),
+  };
+}
+
+function reportsNoReview(object: unknown): boolean {
+  return (object as { hasReview?: unknown } | undefined)?.hasReview === false;
+}
+
+/**
+ * the structurer may still fill in risk answers the reviewer never gave, and the merge
+ * takes the worst answer of all passes. tolerant about the notation around each value.
+ */
+function statesRiskAnswers(prose: string): boolean {
+  return [
+    /\bscope\W{1,10}(one_user|one_feature|everyone)\b/i,
+    /\bdetectability\W{1,10}(immediate|monitored|silent)\b/i,
+    /\breversibility\W{1,10}(redeploy|rerun|repair)\b/i,
+  ].every((answer) => answer.test(prose));
+}
 
 /**
  * reviewer writes prose with tools, then the structuring model turns it into
@@ -627,6 +663,10 @@ export async function runReview(
   const structuringConfig = structuringModelOverride
     ? resolveModelConfigWithOverride(structuringModelOverride)
     : undefined;
+  const structurerSchema = toStructurerSchema(schema);
+  const finalAnswerMessage = buildFinalAnswerMessage(
+    tier === "deep-review" && config.assessRisk === true,
+  );
   const maxSteps = readLlmMaxSteps();
   // the final allowed step has to be tool-free, otherwise tool-happy models
   // (Anthropic in particular) burn the whole budget on tool calls and end with finishReason="tool-calls" and no text — which
@@ -636,9 +676,22 @@ export async function runReview(
   // provided" summaries live in the base system prompt (see prompts/base.txt)
   // so they apply at every step, not just the forced-termination one — the
   // failure mode also fires when the model stops voluntarily.
-  const prepareStep = ({ stepNumber }: { stepNumber: number }) => {
+  // a prose reviewer is also told that its tools are gone: a tool request written as
+  // text would pass for its answer, whereas on the json path it fails to parse. that goes
+  // in a trailing user message, because overriding `system` would touch the cached prompt.
+  const prepareStep = ({
+    stepNumber,
+    messages,
+  }: {
+    stepNumber: number;
+    messages: ModelMessage[];
+  }) => {
     if (stepNumber >= maxSteps - 1) {
-      return { toolChoice: "none" as const, activeTools: [] };
+      return {
+        toolChoice: "none" as const,
+        activeTools: [],
+        ...(structuringConfig && { messages: [...messages, finalAnswerMessage] }),
+      };
     }
   };
   const logBindings = {
@@ -675,8 +728,62 @@ export async function runReview(
           abortSignal: controller.signal,
           ...(onStepFinish && { onStepFinish }),
         };
+        // a pass without a review in it would still vote and carry invented risk answers.
+        // asks for the final answer once more on top of the finished tool trajectory. every
+        // failure in here becomes NO_REVIEW_IN_OUTPUT, which neither retry wrapper matches,
+        // so the trajectory is never rerun.
+        const requireReview = async (
+          r: StructuredResult<unknown>,
+        ): Promise<StructuredResult<unknown>> => {
+          if (!structuringConfig || !reportsNoReview(r.object)) return r;
+          log.warn(
+            { ...logBindings, ...summarizeFailedResponse(r) },
+            "final text holds no review, asking once more for the final answer only",
+          );
+          controller.signal.throwIfAborted();
+          let cause: unknown;
+          try {
+            const retried = await generateProseThenStructure(
+              {
+                ...call,
+                prompt: [
+                  { role: "user", content: userMessage },
+                  ...r.response.messages,
+                  finalAnswerMessage,
+                ],
+                tools: undefined,
+                prepareStep: undefined,
+                maxSteps: 1,
+              },
+              structurerSchema,
+              structuringConfig,
+            );
+            if (retried.object && !reportsNoReview(retried.object)) {
+              return augmentResponseWithStructurerRetry(retried, {
+                object: retried.object,
+                usage: r.usage,
+              });
+            }
+            log.warn(
+              { ...logBindings, ...summarizeFailedResponse(retried) },
+              "retried final answer holds no usable review either, failing pass",
+            );
+          } catch (err) {
+            controller.signal.throwIfAborted();
+            log.warn(
+              { ...logBindings, err: summarizeLlmError(err) },
+              "retrying the final answer failed, failing pass",
+            );
+            cause = err;
+          }
+          const err = new Error("the model's final answer holds no review, even after a retry", {
+            cause,
+          });
+          (err as Error & { id?: string }).id = NO_REVIEW_IN_OUTPUT_ERROR_ID;
+          throw err;
+        };
         const r = structuringConfig
-          ? await generateProseThenStructure(call, schema, structuringConfig)
+          ? await generateProseThenStructure(call, structurerSchema, structuringConfig)
           : await generateStructured<unknown>({ ...call, schema });
         // the prompt-injected path, a run whose last step was not "stop", and a
         // structurer that produced nothing all come back as object:undefined
@@ -737,12 +844,12 @@ export async function runReview(
           if (structuringConfig && typeof proseFromR === "string" && proseFromR.length > 0) {
             const retried = await retryStructurerOnProse(
               proseFromR,
-              schema,
+              structurerSchema,
               structuringConfig,
               logBindings,
             );
             if (retried) {
-              return augmentResponseWithStructurerRetry(r, retried);
+              return requireReview(augmentResponseWithStructurerRetry(r, retried));
             }
           }
 
@@ -752,7 +859,7 @@ export async function runReview(
           (err as Error & { id?: string }).id = STRUCTURED_OUTPUT_VALIDATION_ERROR_ID;
           throw err;
         }
-        return r;
+        return requireReview(r);
       }, retryGuard),
     retryGuard,
   );
@@ -807,6 +914,15 @@ export async function runReview(
     "review pass complete",
   );
 
+  const riskAssessment =
+    "riskAssessment" in parsed
+      ? ((parsed as Record<string, unknown>).riskAssessment as RiskAssessmentOutput | null)
+      : null;
+  const riskStated = !structuringConfig || statesRiskAnswers(response.text);
+  if (config.assessRisk && tier === "deep-review" && !(riskAssessment && riskStated)) {
+    log.warn(logBindings, "review states no risk answers, leaving this pass out of the risk level");
+  }
+
   return {
     summary: parsed.summary,
     recommendation: parsed.recommendation,
@@ -829,12 +945,8 @@ export async function runReview(
     ...("scopeCreep" in parsed && {
       scopeCreep: (parsed as Record<string, unknown>).scopeCreep as ReviewResult["scopeCreep"],
     }),
-    ...("riskAssessment" in parsed && {
-      riskAssessment: withRiskLevel(
-        (parsed as Record<string, unknown>).riskAssessment as RiskAssessmentOutput,
-        config.riskRules,
-      ),
-    }),
+    ...(riskAssessment &&
+      riskStated && { riskAssessment: withRiskLevel(riskAssessment, config.riskRules) }),
   };
 }
 

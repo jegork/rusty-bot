@@ -4,6 +4,7 @@ import {
   NoOutputGeneratedError,
   Output,
   stepCountIs,
+  type ModelMessage,
   type PrepareStepFunction,
   type ToolSet,
 } from "ai";
@@ -23,7 +24,7 @@ export const STRUCTURED_OUTPUT_VALIDATION_ERROR_ID = "STRUCTURED_OUTPUT_SCHEMA_V
 export interface StructuredCall<T> {
   modelConfig: ModelConfig;
   system: string | CachedSystemMessage[];
-  prompt: string;
+  prompt: string | ModelMessage[];
   schema: z.ZodType<T>;
   settings: ModelSettings;
   tools?: ToolSet;

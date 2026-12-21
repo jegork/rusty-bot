@@ -911,24 +911,28 @@ export class TransportGate {
     try {
       const signals = [ctx.controller.signal, AbortSignal.timeout(this.limits.attemptTimeoutMs)];
       if (init.signal) signals.push(init.signal);
+      // native fetch rejects on a redirect and looks like any other network failure, so every
+      // attempt that was sent and lost its answer counts
+      const orLost = async <T>(step: () => Promise<T>): Promise<T> => {
+        try {
+          return await step();
+        } catch (err) {
+          this.record(ctx, role);
+          throw err;
+        }
+      };
       // a redirect would send the same prompt to a route nobody approved
-      let res: Response;
-      let text: string;
-      try {
-        res = await this.next(url, {
+      const res = await orLost(() =>
+        this.next(url, {
           ...init,
           body: sent,
           redirect: "error",
           signal: AbortSignal.any(signals),
-        });
-        text = await res.text();
-      } catch (err) {
-        // native fetch rejects on a redirect and looks like any other network failure, so every
-        // attempt that was sent and lost its answer counts
-        this.record(ctx, role);
-        throw err;
-      }
+        }),
+      );
+      // refused on status alone: a redirect's body is never read, as it could fail or stall
       if (res.status >= 300 && res.status < 400) refuse("a redirect answer");
+      const text = await orLost(() => res.text());
       if (res.ok) {
         try {
           billed = billedTokens(shape, JSON.parse(text) as unknown);

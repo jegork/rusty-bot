@@ -1100,6 +1100,34 @@ if (OFFLINE) {
       expect(ctx.refusals).toBe(1);
     });
 
+    it("refuses a returned redirect on its status, without reading a body that may never end", async () => {
+      const res = new Response(new ReadableStream(), { status: 307 });
+      const text = vi.spyOn(res, "text").mockRejectedValue(new Error("unreadable body"));
+      const t = fakeTransport(() => res);
+      const gate = installGate(t.next);
+      const ctx = new replay.DispatchContext("candidate", { candidate: 5 });
+      await replay.withDispatchContext(ctx, () =>
+        expect(gate.fetch(ROUTE, POST({ model: "acme/m1", messages: [] }))).rejects.toThrow(
+          new replay.RefusedDispatchError("a redirect answer"),
+        ),
+      );
+      const bound = replay.attemptBound(
+        gate.limits,
+        Buffer.byteLength(JSON.stringify(t.sent[0].body)),
+      );
+      expect(text).not.toHaveBeenCalled();
+      expect(res.bodyUsed).toBe(false);
+      expect(ctx.refusals).toBe(1);
+      expect(gate.refusals).toBe(1);
+      expect(gate.byRole.candidate).toMatchObject({
+        attempts: 1,
+        refusals: 1,
+        unknownAttempts: 1,
+        retainedTokens: bound,
+      });
+      expect(gate.ledger.spent).toBe(bound);
+    });
+
     it("counts a rejected dispatch or a lost answer once and keeps its reservation", async () => {
       const failure = new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
       const lost = new ReadableStream({ start: (c) => c.error(new Error("connection reset")) });
@@ -1280,15 +1308,19 @@ if (OFFLINE) {
         });
       const ctx = new replay.DispatchContext("candidate", { candidate: 3 });
       await replay.withDispatchContext(ctx, async () => {
-        for (const [user, key] of [
-          ["diff one", "a"],
-          ["diff two", "a"],
-          ["diff one", "b"],
-        ]) {
+        const send = async (user: string, key: string) => {
           await gate.fetch("https://api.anthropic.com/v1/messages", body(user, key));
-        }
+          return { ...gate.promptVariants.candidate };
+        };
+        const [first] = Object.keys(await send("diff one", "a"));
+        // only the user text changes: the same key again
+        expect(await send("diff two", "a")).toEqual({ [first]: 2 });
+        // only the schema changes: a second key, the first untouched
+        const variants = await send("diff two", "b");
+        const [second, ...rest] = Object.keys(variants).filter((k) => k !== first);
+        expect(rest).toEqual([]);
+        expect(variants).toEqual({ [first]: 2, [second]: 1 });
       });
-      expect(Object.values(gate.promptVariants.candidate ?? {}).sort()).toEqual([1, 2]);
     });
 
     it("truncates a pair whose rejected dispatch was caught before a successful summary", async () => {

@@ -265,13 +265,21 @@ const sources: Record<string, EvidenceSource> = {
 };
 const lookup: EvidenceLookup = { get: (id) => sources[id] };
 
+const SEEN = {
+  text: { files: 5, clipped: 0, omitted: 0 },
+  clipped: 0,
+  omitted: 0,
+  ticketsOmitted: 0,
+  ticketsClipped: 0,
+};
+
 describe("formatDescription", () => {
   it("renders a tiny fix as one sentence with no heading", () => {
     const result = fmt(
       briefing({ summary: "Whitespace-only PR bodies now qualify for generation." }),
       {
         evidence: lookup,
-        coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 0 } as any,
+        coverage: { ...SEEN, text: { files: 1, clipped: 0, omitted: 0 } },
       },
     );
     expect(result).toBe(
@@ -396,19 +404,30 @@ describe("formatDescription", () => {
     );
   });
 
-  it("adds a short coverage caveat when inputs were clipped, left out or not shown", () => {
+  it("tells apart text files read in part, text files not read, and tickets", () => {
     const result = fmt(briefing({ summary: "S." }), {
-      coverage: { files: 5, clipped: 1, omitted: 1, ticketsOmitted: 1, ticketsClipped: 0 },
+      coverage: {
+        ...SEEN,
+        text: { files: 5, clipped: 1, omitted: 2 },
+        clipped: 1,
+        omitted: 2,
+        ticketsOmitted: 1,
+      },
     });
     expect(result).toContain(
-      "_Written from a partial view: 2 of 5 changed files were cut short or left out and 1 linked ticket was not shown, so claims about them are unchecked._",
+      "_This description was written from incomplete input: 1 of 5 changed text files was read only in part, 2 of 5 changed text files were not read and 1 linked ticket was not shown. It may miss details from them._",
     );
     const tickets = fmt(briefing({ summary: "S." }), {
-      coverage: { files: 1, clipped: 0, omitted: 0, ticketsOmitted: 2, ticketsClipped: 1 },
+      coverage: { ...SEEN, ticketsOmitted: 2, ticketsClipped: 1 },
     });
     expect(tickets).toContain(
-      "_Written from a partial view: 2 linked tickets were not shown and 1 linked ticket was cut short, so claims about them are unchecked._",
+      "_This description was written from incomplete input: 2 linked tickets were not shown and 1 linked ticket was cut short. It may miss details from them._",
     );
+  });
+
+  it("stays silent about hidden and binary files but still marks the body partial", () => {
+    const result = fmt(briefing({ summary: "S." }), { coverage: { ...SEEN, omitted: 33 } });
+    expect(result).toBe(stampDescription(STAMP, true, "S."));
   });
 
   it("renders breaking changes and migration notes as plain text", () => {

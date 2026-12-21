@@ -13,11 +13,19 @@ export interface EvidenceLookup {
 
 const NO_EVIDENCE: EvidenceLookup = { get: () => undefined };
 
-/** counts of what the writer did not see in full; structurally a subset of the run's coverage */
-export interface BriefingCoverage {
+/** changed text files the writer may see, and those it never saw whole, lookups included */
+export interface TextCoverage {
   files: number;
+  /** seen only in part */
   clipped: number;
+  /** not seen at all */
   omitted: number;
+}
+
+/** what a reader is told the writer missed; structurally a subset of the run's coverage */
+export interface BriefingCoverage {
+  /** files withheld on purpose and binaries are not in it: neither is a gap a reader can act on */
+  text: TextCoverage;
   ticketsOmitted: number;
   /** tickets shown only in part, their criteria cut short */
   ticketsClipped: number;
@@ -391,13 +399,12 @@ function section(heading: string, body: string): string {
 
 function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
   if (!coverage) return null;
-  const partial = coverage.clipped + coverage.omitted;
+  const { files, clipped, omitted } = coverage.text;
   const parts: string[] = [];
-  if (partial > 0) {
-    parts.push(
-      `${partial} of ${coverage.files} changed ${coverage.files === 1 ? "file was" : "files were"} cut short or left out`,
-    );
-  }
+  const ofFiles = (n: number) =>
+    `${n} of ${files} changed text ${files === 1 ? "file" : "files"} ${n === 1 ? "was" : "were"}`;
+  if (clipped > 0) parts.push(`${ofFiles(clipped)} read only in part`);
+  if (omitted > 0) parts.push(`${ofFiles(omitted)} not read`);
   if (coverage.ticketsOmitted > 0) {
     parts.push(
       `${coverage.ticketsOmitted} linked ${coverage.ticketsOmitted === 1 ? "ticket was" : "tickets were"} not shown`,
@@ -411,9 +418,10 @@ function coverageCaveat(coverage: BriefingCoverage | undefined): string | null {
   if (coverage.readIncomplete === true) {
     parts.push("the diff available to the writer did not show every change");
   }
-  return parts.length > 0
-    ? `_Written from a partial view: ${parts.join(" and ")}, so claims about them are unchecked._`
-    : null;
+  if (parts.length === 0) return null;
+  const list =
+    parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1) ?? ""}`;
+  return `_This description was written from incomplete input: ${list}. It may miss details from them._`;
 }
 
 export interface RenderBriefingOptions {

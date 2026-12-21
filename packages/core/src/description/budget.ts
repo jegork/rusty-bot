@@ -1,4 +1,5 @@
 import { isMigrationPath } from "../agent/prompts.js";
+import type { ModelConfig } from "../agent/model.js";
 import type { FilePatch } from "../types.js";
 
 export const MAX_DESCRIPTION_STEPS = 12;
@@ -35,6 +36,29 @@ export function chooseDescriptionBudget(patches: FilePatch[]): DescriptionBudget
     return { tier: "small", maxSteps: 3, timeoutMs: 30_000 };
   }
   return { tier: "standard", maxSteps: 6, timeoutMs: 60_000 };
+}
+
+/** estimated tokens of labelled diff in the first prompt, tests included */
+export const DEFAULT_DESCRIPTION_DIFF_TOKENS = 30_000;
+const TIER_DIFF_TOKENS: Record<DescriptionBudgetTier, number> = {
+  wide: 60_000,
+  broad: 45_000,
+  standard: DEFAULT_DESCRIPTION_DIFF_TOKENS,
+  small: DEFAULT_DESCRIPTION_DIFF_TOKENS,
+  trivial: DEFAULT_DESCRIPTION_DIFF_TOKENS,
+};
+
+/**
+ * how much diff the writer is shown up front. taken from the patches it may actually see, so files
+ * hidden from it never raise the amount. ollama keeps the default: its window is often smaller
+ * and it cuts a longer prompt without an error, instructions first
+ */
+export function descriptionDiffTokens(
+  visible: FilePatch[],
+  model: Pick<ModelConfig, "type">,
+): number {
+  const tokens = TIER_DIFF_TOKENS[chooseDescriptionBudget(visible).tier];
+  return model.type === "ollama" ? Math.min(tokens, DEFAULT_DESCRIPTION_DIFF_TOKENS) : tokens;
 }
 
 /** RUSTY_DESCRIPTION_MAX_STEPS: a positive integer up to 12, or undefined when unset or invalid */

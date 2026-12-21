@@ -5,63 +5,83 @@ export function countTokens(text: string): number {
 }
 
 type LineKind = "heading" | "marker" | "content";
-type LineSink = (text: string, hunk: number, kind: LineKind) => void;
 
-// one formatter for both views: ordinary calls collect only the strings, labelled calls also
-// learn which hunk each printed line belongs to
-function formatPatch(patch: FilePatch, sink: LineSink, label?: HunkLabel): void {
-  sink(`## ${patch.path}`, -1, "heading");
+export interface PrintedLine {
+  text: string;
+  /** the hunk the line belongs to, -1 for the file heading */
+  hunk: number;
+  kind: LineKind;
+}
 
-  patch.hunks.forEach((hunk, index) => {
-    const lines = hunk.content.split("\n");
+// the same pieces as split("\n"), one at a time so a reader can stop early on a huge hunk
+function* splitLines(content: string): Generator<string> {
+  let start = 0;
+  for (let at = content.indexOf("\n"); at !== -1; at = content.indexOf("\n", start)) {
+    yield content.slice(start, at);
+    start = at + 1;
+  }
+  yield content.slice(start);
+}
+
+/** one patch as the model reads it, line by line: the only formatter for every view of a diff */
+export function* printPatch(patch: FilePatch, label?: HunkLabel): Generator<PrintedLine> {
+  yield { text: `## ${patch.path}`, hunk: -1, kind: "heading" };
+
+  for (const [index, hunk] of patch.hunks.entries()) {
+    // the label rides on the hunk's first marker so it is budgeted like any other line
+    const tag = label?.(patch, index);
+    const marker = (name: string, first: boolean): PrintedLine => ({
+      text: first && tag ? `${name} [${tag}]` : name,
+      hunk: index,
+      kind: "marker",
+    });
+    const content = (text: string): PrintedLine => ({ text, hunk: index, kind: "content" });
+
     // context, additions, and sibling signatures collect into the new-side block;
     // removals collect into the old-side block. context lines are NOT duplicated
     // across blocks — the model can read context once from the new-hunk block and
     // still understand removals from the old-hunk block via line numbers.
-    const oldRemovedLines: string[] = [];
-    const newSideLines: string[] = [];
-    let oldLine = hunk.oldStart;
+    let hasNew = false;
+    let hasOld = false;
     let newLine = hunk.newStart;
-
-    for (const line of lines) {
+    for (const line of splitLines(hunk.content)) {
       if (line.startsWith("-")) {
-        oldRemovedLines.push(`${oldLine} ${line}`);
-        oldLine++;
-      } else if (line.startsWith("+")) {
-        newSideLines.push(`${newLine} ${line}`);
-        newLine++;
-      } else if (line.startsWith("\\")) {
-        // no-newline marker, keep in whichever section was last
+        hasOld = true;
         continue;
-      } else if (line.startsWith("~")) {
-        // sibling signature annotation from tree-sitter scope expansion. emit without
-        // line number, do not advance counters. only needed in the new-side block —
-        // it's a hint about the surrounding scope, not historical state.
-        newSideLines.push(line);
-      } else {
-        // unchanged context: advance both counters but emit only on the new side.
-        newSideLines.push(`${newLine} ${line}`);
-        oldLine++;
-        newLine++;
       }
+      // no-newline marker, not a line of either side
+      if (line.startsWith("\\")) continue;
+      if (!hasNew) yield marker("__new hunk__", true);
+      hasNew = true;
+      // a sibling signature annotation from tree-sitter scope expansion carries no line number:
+      // it's a hint about the surrounding scope, not historical state
+      yield content(line.startsWith("~") ? line : `${newLine++} ${line}`);
     }
+    if (!hasOld) continue;
 
-    // the label rides on the hunk's first marker so it is budgeted like any other line
-    const tag = label?.(patch, index);
-    let first = true;
-    const block = (marker: string, body: string[]) => {
-      if (body.length === 0) return;
-      sink(first && tag ? `${marker} [${tag}]` : marker, index, "marker");
-      first = false;
-      for (const text of body) sink(text, index, "content");
-    };
-    block("__new hunk__", newSideLines);
-    block("__old hunk__", oldRemovedLines);
-  });
+    yield marker("__old hunk__", !hasNew);
+    let oldLine = hunk.oldStart;
+    for (const line of splitLines(hunk.content)) {
+      if (line.startsWith("-")) yield content(`${oldLine++} ${line}`);
+      else if (!/^[+\\~]/.test(line)) oldLine++;
+    }
+  }
 }
 
 /** a label for a hunk's first marker, such as an evidence id; undefined leaves it bare */
 export type HunkLabel = (patch: FilePatch, hunkIndex: number) => string | undefined;
+
+/** a patch the labelled view did not show whole, with how many of its printed lines it did show */
+export interface UnseenPatch {
+  patch: FilePatch;
+  from: number;
+}
+
+/** what the labelled view adds: the hunks it showed and the patches it did not finish */
+export interface LabelledCompression extends DetailedCompression {
+  emittedHunks: EmittedHunk[];
+  unseen: UnseenPatch[];
+}
 
 /** a hunk whose marker and at least one of its lines made it into the compressed diff */
 export interface EmittedHunk {
@@ -88,7 +108,7 @@ export function compressDiff(
 }
 
 export function compressDiffDetailed(patches: FilePatch[], maxTokens: number): DetailedCompression {
-  const { emittedHunks: _emitted, ...detailed } = compress(patches, maxTokens);
+  const { emittedHunks: _emitted, unseen: _unseen, ...detailed } = compress(patches, maxTokens);
   return detailed;
 }
 
@@ -100,7 +120,7 @@ export function compressDiffLabelled(
   patches: FilePatch[],
   maxTokens: number,
   label: HunkLabel,
-): DetailedCompression & { emittedHunks: EmittedHunk[] } {
+): LabelledCompression {
   return compress(patches, maxTokens, label);
 }
 
@@ -119,32 +139,31 @@ interface Formatted {
   shown?: number;
 }
 
-function compress(
-  patches: FilePatch[],
-  maxTokens: number,
-  label?: HunkLabel,
-): DetailedCompression & { emittedHunks: EmittedHunk[] } {
+function compress(patches: FilePatch[], maxTokens: number, label?: HunkLabel): LabelledCompression {
   if (patches.length === 0) {
-    return { compressed: "", skippedFiles: [], clippedPaths: [], usedTokens: 0, emittedHunks: [] };
+    return {
+      compressed: "",
+      skippedFiles: [],
+      clippedPaths: [],
+      usedTokens: 0,
+      emittedHunks: [],
+      unseen: [],
+    };
   }
 
   const formatted: Formatted[] = patches.map((patch) => {
     if (!label) {
       const texts: string[] = [];
-      formatPatch(patch, (t) => texts.push(t));
+      for (const line of printPatch(patch)) texts.push(line.text);
       const text = texts.join("\n");
       return { patch, text, tokens: countTokens(text) };
     }
     const lines = { texts: [] as string[], hunks: [] as number[], kinds: [] as LineKind[] };
-    formatPatch(
-      patch,
-      (t, h, k) => {
-        lines.texts.push(t);
-        lines.hunks.push(h);
-        lines.kinds.push(k);
-      },
-      label,
-    );
+    for (const { text, hunk, kind } of printPatch(patch, label)) {
+      lines.texts.push(text);
+      lines.hunks.push(hunk);
+      lines.kinds.push(kind);
+    }
     const text = lines.texts.join("\n");
     return { patch, text, tokens: countTokens(text), lines };
   });
@@ -235,5 +254,8 @@ function compress(
     clippedPaths,
     usedTokens: labelled ? Math.ceil(usedChars / CHARS_PER_TOKEN) : maxTokens - remaining,
     emittedHunks,
+    unseen: formatted
+      .filter((f) => f.shown !== Infinity)
+      .map((f) => ({ patch: f.patch, from: f.shown ?? 0 })),
   };
 }

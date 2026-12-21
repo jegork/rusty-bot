@@ -14,6 +14,7 @@ import {
   formatPathInventory,
   formatTickets,
   isTestPath,
+  UNSEEN_DIFF_TOOL,
   type InventoryEntry,
 } from "./prompt.js";
 import {
@@ -27,7 +28,12 @@ import {
   type DescriptionToolFactories,
   type DescriptionToolStats,
 } from "./investigate.js";
-import { MAX_DESCRIPTION_STEPS } from "./budget.js";
+import {
+  DEFAULT_DESCRIPTION_DIFF_TOKENS,
+  MAX_DESCRIPTION_STEPS,
+  descriptionDiffTokens,
+} from "./budget.js";
+import { UnseenDiffs } from "./unseen-diff.js";
 import {
   fitBriefingBlocks,
   renderBriefingBlocks,
@@ -36,6 +42,7 @@ import {
   type BriefingDrops,
   type BriefingSection,
   type EvidenceLookup,
+  type TextCoverage,
 } from "./briefing.js";
 import {
   classifyDescription,
@@ -49,13 +56,17 @@ import type { FilePatch, PRMetadata, TicketInfo } from "../types.js";
 
 const log = logger.child({ module: "description" });
 
-const MAX_DESCRIPTION_TOKENS = 30_000;
-/** carved out of MAX_DESCRIPTION_TOKENS for changed test files; what they leave unused goes back */
+/**
+ * carved out of the default diff budget for changed test files, and in the same proportion out of
+ * a larger one; what they leave unused goes back
+ */
 export const TEST_DIFF_RESERVE_TOKENS = 2_000;
 
-/** what the writer saw, as counts a renderer can show without re-deriving them */
+/** what the first prompt showed, as counts; only `text` also reflects what lookups added */
 export interface DescriptionCoverage {
   files: number;
+  /** what a reader is told about */
+  text: TextCoverage;
   /** files whose whole diff was in the prompt */
   fullyShown: number;
   clipped: number;
@@ -119,13 +130,24 @@ export class DescriptionTooLongError extends Error {
   }
 }
 
+/**
+ * what the first prompt left out, hidden and binary files included. it only sets the partial flag:
+ * a later run must not extend this body as if it covered the whole PR, even when a lookup closed
+ * the gap or a reader need not be told of it
+ */
+interface PromptGaps {
+  clipped: number;
+  omitted: number;
+  inventoryOmitted?: number;
+}
+
 export interface FormatDescriptionOptions {
   /** the revision the description is written for, recorded in its header */
   stamp: DescriptionStamp;
   /** this run's evidence ids, so claims can point at their sources; risks without one are left out */
   evidence?: EvidenceLookup;
   /** what the writer did not see in full, for the coverage caveat and the partial flag */
-  coverage?: BriefingCoverage & { inventoryOmitted?: number };
+  coverage?: BriefingCoverage & PromptGaps;
   /** how the platform shows a diagram; defaults to readable text */
   diagramFormat?: DiagramFormat;
   /** the platform's limit on the whole description, in JS string length */
@@ -229,6 +251,11 @@ interface DescriptionEvidence {
   clipped: number;
   omitted: number;
   testFiles: number;
+  /** changed text files, readable or not; binaries are not among them */
+  textFiles: number;
+  /** text files with counted changes but no diff to show or look up */
+  textWithoutDiff: number;
+  unseen: UnseenDiffs;
 }
 
 function hasTextualDiff(p: FilePatch): boolean {
@@ -237,22 +264,21 @@ function hasTextualDiff(p: FilePatch): boolean {
 
 // changed tests get their own section so callers of a changed contract can be seen in use;
 // each file appears in exactly one section, and budget a section leaves unused goes to the other
-function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
+function buildEvidence(patches: FilePatch[], diffTokens: number): DescriptionEvidence {
+  const testReserve = Math.round(
+    (TEST_DIFF_RESERVE_TOKENS * diffTokens) / DEFAULT_DESCRIPTION_DIFF_TOKENS,
+  );
   const withDiff = patches.filter(hasTextualDiff);
   const tests = withDiff.filter((p) => isTestPath(p.path));
   const others = withDiff.filter((p) => !isTestPath(p.path));
   // hunk ids are printed and budgeted by the compressor and recorded only for hunks it showed
   const map = new DescriptionEvidenceMap();
-  const testFirst = compressDiffLabelled(tests, TEST_DIFF_RESERVE_TOKENS, map.hunkLabel);
-  const main = compressDiffLabelled(
-    others,
-    MAX_DESCRIPTION_TOKENS - testFirst.usedTokens,
-    map.hunkLabel,
-  );
+  const testFirst = compressDiffLabelled(tests, testReserve, map.hunkLabel);
+  const main = compressDiffLabelled(others, diffTokens - testFirst.usedTokens, map.hunkLabel);
   const testComplete = testFirst.clippedPaths.length === 0 && testFirst.skippedFiles.length === 0;
   const testSection = testComplete
     ? testFirst
-    : compressDiffLabelled(tests, MAX_DESCRIPTION_TOKENS - main.usedTokens, map.hunkLabel);
+    : compressDiffLabelled(tests, diffTokens - main.usedTokens, map.hunkLabel);
   map.addEmittedHunks(main.emittedHunks, "hunk");
   map.addEmittedHunks(testSection.emittedHunks, "test-hunk");
 
@@ -275,8 +301,18 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
           ? "test"
           : "full",
   }));
+  const isText = (p: FilePatch) => !p.isBinary;
+  const textWithoutDiff = patches.filter(
+    (p) => isText(p) && !hasTextualDiff(p) && p.additions + p.deletions > 0,
+  ).length;
   return {
     map,
+    unseen: new UnseenDiffs(
+      [...main.unseen, ...testSection.unseen].filter((u) => isText(u.patch)),
+      map,
+    ),
+    textFiles: withDiff.filter(isText).length + textWithoutDiff,
+    textWithoutDiff,
     diff: main.compressed,
     testDiff: testSection.compressed,
     inventory,
@@ -285,6 +321,14 @@ function buildEvidence(patches: FilePatch[]): DescriptionEvidence {
     omitted: inventory.filter((e) => e.shown === "omitted").length,
     testFiles: tests.length,
   };
+}
+
+// a list too long to hold every path names first the files a lookup can still open
+function listPaths(entries: InventoryEntry[]): ReturnType<typeof formatPathInventory> {
+  const inventory = formatPathInventory(entries);
+  if (inventory.omitted === 0) return inventory;
+  const unseen = (e: InventoryEntry) => e.shown === "clipped" || e.shown === "omitted";
+  return formatPathInventory([...entries.filter(unseen), ...entries.filter((e) => !unseen(e))]);
 }
 
 function errorName(err: unknown): string {
@@ -325,9 +369,8 @@ export async function generatePRDescription(
 ): Promise<GenerateDescriptionResult> {
   const startedAt = Date.now();
   const abortSignal = options.abortSignal;
-  const evidence = buildEvidence(patches);
-
   const modelConfig = resolveModelConfig();
+  const evidence = buildEvidence(patches, descriptionDiffTokens(patches, modelConfig));
   const modelName = getModelDisplayName(modelConfig);
 
   const investigation = options.investigation;
@@ -339,6 +382,13 @@ export async function generatePRDescription(
 
   const maxSteps = Math.max(1, Math.min(MAX_DESCRIPTION_STEPS, options.maxSteps ?? 1));
   const candidates = maxSteps > 1 ? selectDescriptionTools(investigation?.tools) : {};
+  if (maxSteps > 1 && evidence.unseen.size > 0) {
+    candidates[UNSEEN_DIFF_TOOL] = evidence.unseen.tool();
+  }
+  const textCoverage = (): TextCoverage => {
+    const { clipped, omitted } = evidence.unseen.remaining();
+    return { files: evidence.textFiles, clipped, omitted: omitted + evidence.textWithoutDiff };
+  };
   const toolNames = Object.keys(candidates);
   const modelSettings = applyModelConstraints(modelConfig, resolveModelSettings("description"));
 
@@ -379,9 +429,10 @@ export async function generatePRDescription(
   let drops: BriefingDrops;
   try {
     const commits = range ? await untilAborted(readPrCommitSubjects(range), abortSignal) : null;
-    const inventory = formatPathInventory(evidence.inventory);
-    finalCoverage = coverage = {
+    const inventory = listPaths(evidence.inventory);
+    const promptCoverage: DescriptionCoverage = {
       files: patches.length + filtered,
+      text: textCoverage(),
       fullyShown: evidence.fullyShown,
       clipped: evidence.clipped,
       omitted: evidence.omitted + filtered,
@@ -396,6 +447,7 @@ export async function generatePRDescription(
       readIncomplete: options.incompleteInput === true,
       priorBody: augment ? "augment" : "none",
     };
+    coverage = promptCoverage;
     const coverageLine =
       `${coverage.files} changed files: ${coverage.fullyShown} shown in full, ` +
       `${coverage.clipped} cut short, ${coverage.omitted} left out of the diff` +
@@ -430,7 +482,9 @@ export async function generatePRDescription(
     if (toolNames.length === 0) {
       response = await generateStructured(single);
     } else {
-      const limited = limitDescriptionTools(candidates, evidence.map);
+      const limited = limitDescriptionTools(candidates, evidence.map, (output) =>
+        evidence.unseen.confirm(output),
+      );
       stats = limited.stats;
       const prepareStep = ({ stepNumber, steps }: { stepNumber: number; steps: unknown[] }) => {
         // the sdk answers a call it could not run with its own error text, input included,
@@ -463,6 +517,7 @@ export async function generatePRDescription(
         );
         // the answer comes from a request that never saw the lookups, so they back nothing
         evidence.map.dropLookups();
+        evidence.unseen.reset();
         response = await generateStructured(single);
         stopReason = "tools-unsupported";
       }
@@ -478,6 +533,7 @@ export async function generatePRDescription(
       throw new Error("description generation returned no completed answer");
     }
     parsed = response.object;
+    finalCoverage = coverage = { ...promptCoverage, text: textCoverage() };
     const validated = validateBriefing(parsed, evidence.map);
     drops = validated.drops;
     rendered = renderDescription(validated.briefing, {

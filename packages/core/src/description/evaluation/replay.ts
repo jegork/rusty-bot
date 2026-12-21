@@ -56,7 +56,8 @@ const run = promisify(execFile);
  * git that reads nothing from the host: hooks export GIT_DIR and friends, and user or system
  * config, attributes and ignores change what diff prints, so all of them are left out. pathspecs
  * are literal so a path is only ever itself, and no transport is allowed, so a partial clone fails
- * on a missing object instead of fetching it
+ * on a missing object instead of fetching it. the empty GIT_ALLOW_PROTOCOL is what holds against a
+ * repository's own config: a protocol.<name>.allow there overrides the protocol.allow set here
  */
 export function isolatedGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
@@ -71,6 +72,7 @@ export function isolatedGitEnv(): NodeJS.ProcessEnv {
     GIT_TERMINAL_PROMPT: "0",
     GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "",
     GIT_PROTOCOL_FROM_USER: "0",
     GIT_CONFIG_COUNT: "4",
     GIT_CONFIG_KEY_0: "core.excludesFile",
@@ -462,7 +464,10 @@ export class DispatchContext {
   closed = false;
   readonly attemptsLeft: Partial<Record<DispatchRole, number>>;
   readonly usage: Partial<Record<DispatchRole, TransportUsage>> = {};
-  /** requests refused, denied by a budget or billed past their bound; any one truncates the work */
+  /**
+   * requests refused, denied by a budget, billed past their bound or sent without an answer coming
+   * back; any one truncates the work
+   */
   refusals = 0;
   constructor(
     readonly kind: "baseline" | "candidate" | "sample",
@@ -552,9 +557,8 @@ export interface ApprovedTransport {
   modelId: string;
 }
 
-const SUPPORTED_ROUTES: Record<ApprovedTransport["provider"], string> = {
+const SUPPORTED_ROUTES: Record<Exclude<ApprovedTransport["provider"], "openai">, string> = {
   anthropic: "https://api.anthropic.com",
-  openai: "https://api.openai.com",
   openrouter: "https://openrouter.ai",
   requesty: "https://router.requesty.ai",
 };
@@ -562,12 +566,19 @@ const SUPPORTED_ROUTES: Record<ApprovedTransport["provider"], string> = {
 /**
  * the transport of an approved model, or a refusal: only router models whose sdk sends plain JSON
  * through the global fetch, with a body shape the gate can bound. azure, ollama, google and custom
- * base urls use other transports or shapes and are refused before anything is sent
+ * base urls use other transports or shapes and are refused before anything is sent. so is direct
+ * openai: its Responses sdk stores items and refers back to them after the first round, which the
+ * gate would refuse only once that round was paid for
  */
 export function approvedTransport(model: string): ApprovedTransport {
   const slash = model.indexOf("/");
-  const provider = model.slice(0, slash) as ApprovedTransport["provider"];
+  const provider = model.slice(0, slash) as keyof typeof SUPPORTED_ROUTES;
   const modelId = model.slice(slash + 1);
+  if (model.startsWith("openai/")) {
+    throw new RefusedDispatchError(
+      "direct openai/ models use the Responses API with stored items, which the gate cannot bound; use openrouter/openai/ or requesty/openai/",
+    );
+  }
   if (
     slash <= 0 ||
     modelId === "" ||
@@ -575,7 +586,7 @@ export function approvedTransport(model: string): ApprovedTransport {
     model.includes(":")
   ) {
     throw new RefusedDispatchError(
-      "the approved model must be an anthropic/, openai/, openrouter/ or requesty/ model without an effort suffix",
+      "the approved model must be an anthropic/, openrouter/ or requesty/ model without an effort suffix",
     );
   }
   return { model, provider, origin: SUPPORTED_ROUTES[provider], modelId };
@@ -694,7 +705,12 @@ function promptVariant(shape: BodyShape, body: Record<string, unknown>): string 
   ].join("\n");
   const tools = (Array.isArray(body.tools) ? body.tools : []).map(canonical).sort();
   const text = asRecord(body.text);
-  const output = body.response_format ?? text?.format ?? body.output_format ?? null;
+  const output =
+    body.response_format ??
+    text?.format ??
+    asRecord(body.output_config)?.format ??
+    body.output_format ??
+    null;
   return canonical({ shape, system, tools, output, toolChoice: body.tool_choice ?? null });
 }
 
@@ -799,7 +815,7 @@ export class TransportGate {
     readonly limits: GateLimits = DEFAULT_GATE_LIMITS,
   ) {}
 
-  /** every refusal is counted against its scope and role, even when the caller later catches it */
+  /** every refusal or lost answer counts against its scope and role, even when later caught */
   private record(ctx: DispatchContext | undefined, role?: DispatchRole): void {
     this.refusals++;
     if (ctx) ctx.refusals++;
@@ -896,14 +912,23 @@ export class TransportGate {
       const signals = [ctx.controller.signal, AbortSignal.timeout(this.limits.attemptTimeoutMs)];
       if (init.signal) signals.push(init.signal);
       // a redirect would send the same prompt to a route nobody approved
-      const res = await this.next(url, {
-        ...init,
-        body: sent,
-        redirect: "error",
-        signal: AbortSignal.any(signals),
-      });
+      let res: Response;
+      let text: string;
+      try {
+        res = await this.next(url, {
+          ...init,
+          body: sent,
+          redirect: "error",
+          signal: AbortSignal.any(signals),
+        });
+        text = await res.text();
+      } catch (err) {
+        // native fetch rejects on a redirect and looks like any other network failure, so every
+        // attempt that was sent and lost its answer counts
+        this.record(ctx, role);
+        throw err;
+      }
       if (res.status >= 300 && res.status < 400) refuse("a redirect answer");
-      const text = await res.text();
       if (res.ok) {
         try {
           billed = billedTokens(shape, JSON.parse(text) as unknown);

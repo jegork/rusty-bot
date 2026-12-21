@@ -92,7 +92,8 @@ const { HISTORICAL_CASES, SYNTHETIC_CASES, BASELINE_SHA } =
 const replay = await import("../description/evaluation/replay.js");
 hooks.wrap = (model, role) =>
   replay.meteredModel(model as Parameters<typeof replay.meteredModel>[0], role);
-const { classifyPair } = await import("../description/evaluation/score.js");
+const { classifyPair, decide, summarizeLatency } =
+  await import("../description/evaluation/score.js");
 const { ARTIFACTS, openEvalOut, reportEvaluation, reserveEvalOut } =
   await import("../description/evaluation/report.js");
 
@@ -635,6 +636,8 @@ if (OFFLINE) {
         ["clone", "-q", "--no-checkout", "--filter=blob:none", `file://${origin}`, clone],
         { env: plain },
       );
+      // a repository's own config must not be able to open a transport again
+      execFileSync("git", ["-C", clone, "config", "protocol.file.allow", "always"], { env: plain });
       const env = replay.isolatedGitEnv();
       expect(env.GIT_NO_LAZY_FETCH).toBe("1");
       await expect(replay.readBlobAt(clone, shas[0], "a.txt")).rejects.toThrow();
@@ -717,9 +720,16 @@ if (OFFLINE) {
         "anthropic/claude:high",
         "plain",
         "/x",
+        "openai/gpt-x",
       ]) {
         expect(() => replay.approvedTransport(model), model).toThrow(replay.RefusedDispatchError);
       }
+      expect(() => replay.approvedTransport("openai/gpt-x")).toThrow(/Responses/);
+      expect(replay.approvedTransport("openrouter/openai/gpt-x")).toMatchObject({
+        provider: "openrouter",
+        origin: "https://openrouter.ai",
+        modelId: "openai/gpt-x",
+      });
       expect(replay.approvedTransport(APPROVED)).toEqual({
         model: APPROVED,
         provider: "openrouter",
@@ -1021,6 +1031,32 @@ if (OFFLINE) {
       expect(baseline.generatePRDescription).not.toHaveBeenCalled();
     });
 
+    it("refuses direct openai at preflight, before reserving, importing or sending anything", async () => {
+      const model = "openai/gpt-x";
+      vi.stubEnv("RUSTY_LLM_MODEL", model);
+      const out = join(await tempDir(), "out");
+      const importer = vi.fn();
+      const t = fakeTransport(() => json({}));
+      await expect(
+        startAcceptanceRun({
+          env: {
+            RUSTY_LLM_MODEL: model,
+            EVAL_APPROVED_MODEL: model,
+            EVAL_INPUTS_SANITIZED: "yes",
+            EVAL_MAX_TOKENS: "900000000000000",
+            EVAL_REVIEW_RUN_TOKENS: "200000",
+            EVAL_BASE: "/base",
+            EVAL_OUT: out,
+          },
+          next: t.next,
+          importer,
+        }),
+      ).rejects.toThrow(replay.RefusedDispatchError);
+      await expect(readdir(out)).rejects.toThrow(/ENOENT/);
+      expect(importer).not.toHaveBeenCalled();
+      expect(t.spy).not.toHaveBeenCalled();
+    });
+
     it("rejects a reused or linked output directory before importing or sending anything", async () => {
       useRealProvider();
       const dir = await tempDir();
@@ -1064,15 +1100,50 @@ if (OFFLINE) {
       expect(ctx.refusals).toBe(1);
     });
 
+    it("counts a rejected dispatch or a lost answer once and keeps its reservation", async () => {
+      const failure = new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
+      const lost = new ReadableStream({ start: (c) => c.error(new Error("connection reset")) });
+      for (const answer of [() => Promise.reject(failure), () => new Response(lost)]) {
+        const t = fakeTransport(answer);
+        const gate = installGate(t.next);
+        const ctx = new replay.DispatchContext("candidate", { candidate: 5 });
+        await replay.withDispatchContext(ctx, () =>
+          expect(gate.fetch(ROUTE, POST({ model: "acme/m1", messages: [] }))).rejects.toThrow(),
+        );
+        const bound = replay.attemptBound(
+          gate.limits,
+          Buffer.byteLength(JSON.stringify(t.sent[0].body)),
+        );
+        expect(ctx.refusals).toBe(1);
+        expect(gate.refusals).toBe(1);
+        expect(gate.unscopedRefusals).toBe(0);
+        expect(gate.byRole.candidate).toMatchObject({
+          attempts: 1,
+          refusals: 1,
+          unknownAttempts: 1,
+          retainedTokens: bound,
+        });
+        expect(gate.ledger.spent).toBe(bound);
+      }
+    });
+
     it("refuses provider-side state and server tools on every route before dispatch", async () => {
       const routes: {
         model: string;
+        /** direct openai never passes preflight; its per-request checks still have to hold */
+        transport?: ReplayModule.ApprovedTransport;
         url: string;
         base: Record<string, unknown>;
         expanded: Record<string, unknown>[];
       }[] = [
         {
           model: "openai/gpt-x",
+          transport: {
+            model: "openai/gpt-x",
+            provider: "openai",
+            origin: "https://api.openai.com",
+            modelId: "gpt-x",
+          },
           url: "https://api.openai.com/v1/responses",
           base: { model: "gpt-x", input: [{ role: "user", content: "x" }] },
           expanded: [
@@ -1111,7 +1182,7 @@ if (OFFLINE) {
         const t = fakeTransport(() => json({}));
         const gate = new replay.TransportGate(
           t.next,
-          replay.approvedTransport(route.model),
+          route.transport ?? replay.approvedTransport(route.model),
           new replay.TokenLedger(1e12),
         );
         const ctx = new replay.DispatchContext("candidate", { candidate: 50 });
@@ -1188,6 +1259,103 @@ if (OFFLINE) {
       );
     });
 
+    it("fingerprints anthropic's native output schema, never the user text", async () => {
+      const t = fakeTransport(() => json({ usage: { input_tokens: 1, output_tokens: 1 } }));
+      const gate = new replay.TransportGate(
+        t.next,
+        replay.approvedTransport("anthropic/claude-x"),
+        new replay.TokenLedger(1e12),
+      );
+      const body = (user: string, key: string) =>
+        POST({
+          model: "claude-x",
+          system: "static system",
+          messages: [{ role: "user", content: user }],
+          output_config: {
+            format: {
+              type: "json_schema",
+              schema: { type: "object", properties: { [key]: { type: "string" } } },
+            },
+          },
+        });
+      const ctx = new replay.DispatchContext("candidate", { candidate: 3 });
+      await replay.withDispatchContext(ctx, async () => {
+        for (const [user, key] of [
+          ["diff one", "a"],
+          ["diff two", "a"],
+          ["diff one", "b"],
+        ]) {
+          await gate.fetch("https://api.anthropic.com/v1/messages", body(user, key));
+        }
+      });
+      expect(Object.values(gate.promptVariants.candidate ?? {}).sort()).toEqual([1, 2]);
+    });
+
+    it("truncates a pair whose rejected dispatch was caught before a successful summary", async () => {
+      useRealProvider();
+      let rejects = true;
+      const t = fakeTransport(() => {
+        if (!rejects) return json(chatCompletion("a review"));
+        rejects = false;
+        return Promise.reject(
+          new TypeError("fetch failed", { cause: new Error("unexpected redirect") }),
+        );
+      });
+      const gate = installGate(t.next);
+      const review = async (platform: ReviewPlatform) => {
+        await generateProse({
+          modelConfig: resolveModelConfig(),
+          system: "review",
+          prompt: "the diff",
+          settings: resolveModelSettings("review"),
+          maxRetries: 0,
+        }).catch(() => undefined);
+        return fakeReview(platform);
+      };
+      const snapshot = synthetic();
+      const planned = { caseId: snapshot.caseId, repeat: 0 };
+      const options = { runReview: review, reviewRunTokens: 100_000 };
+      const off = await replay.runPipelineSample(
+        snapshot,
+        { ...planned, writer: "off", order: 0 },
+        options,
+      );
+      const on = await replay.runPipelineSample(
+        snapshot,
+        { ...planned, writer: "on", order: 1 },
+        options,
+      );
+      expect(off).toMatchObject({ review: { status: "ok", summaryPosted: true }, refusals: 1 });
+      expect(on.refusals).toBe(0);
+      expect(gate.refusals).toBe(1);
+      expect(t.spy).toHaveBeenCalledTimes(2);
+      expect(classifyPair(off, on)).toBe("truncated");
+
+      const arm = { requiredFactsMissed: 0, unsupportedSafetyClaims: 0, invalidDiagrams: 0 };
+      const quality = {
+        cases: 12,
+        wins: 12,
+        losses: 0,
+        ties: 0,
+        baselineFailures: 0,
+        candidateFailures: 0,
+        meanAccuracy: { baseline: 2, candidate: 2, pairedCases: 12 },
+        baseline: arm,
+        candidate: arm,
+      };
+      const verdict = (refusals: number) =>
+        decide(
+          quality,
+          summarizeLatency([
+            { ...off, refusals, summaryMs: 1000 },
+            { ...on, summaryMs: 1000 },
+          ]),
+        );
+      // the refusal alone is what blocks adoption
+      expect(verdict(0)).toMatchObject({ decision: "adopt" });
+      expect(verdict(off.refusals)).toMatchObject({ decision: "revise" });
+    });
+
     it("records a refusal the pipeline caught, so a successful summary still cannot count", async () => {
       useRealProvider();
       const t = fakeTransport(() => json(chatCompletion("a review")));
@@ -1252,7 +1420,9 @@ if (OFFLINE) {
         fixtureCase("fx", shas[0], shas[1]),
       );
       useRealProvider();
-      // openrouter models get their output schema in the system message, as in production
+      // the scripted upstream reads the schema from the system message, openrouter's default; a host
+      // that opts it into native output would move the schema out of there
+      vi.stubEnv("RUSTY_LLM_NATIVE_STRUCTURED_OUTPUT", "");
       const t = fakeTransport((body) => {
         const system = (body.messages as { role: string; content: unknown }[])
           .filter((m) => m.role === "system")

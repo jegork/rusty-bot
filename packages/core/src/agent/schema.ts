@@ -227,6 +227,27 @@ export function selectDeepReviewOutputSchema(options: {
   return ReviewOutputSchema;
 }
 
+/**
+ * what the structuring model fills in: the review schema, plus a way to say that the
+ * text states no risk answers or is no review at all. without those exits a required
+ * field forces it to invent one.
+ */
+export function toStructurerSchema(schema: DeepReviewOutputSchema | typeof SkimReviewOutputSchema) {
+  return z.object({
+    hasReview: z
+      .boolean()
+      .describe(
+        "whether the text reviews the code; true for a short review without findings, false when it only asks for tools or searches, announces a plan, or says it got no input",
+      ),
+    ...schema.shape,
+    ...("riskAssessment" in schema.shape && {
+      riskAssessment: schema.shape.riskAssessment
+        .nullable()
+        .describe("the risk assessment stated in the text; null when it states none"),
+    }),
+  });
+}
+
 export const SkimReviewOutputSchema = z.object({
   summary: z.string().describe("concise summary of the PR and overall assessment"),
   recommendation: RecommendationSchema.describe("merge recommendation based on findings"),

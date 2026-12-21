@@ -4924,3 +4924,98 @@ describe("runPrReview description baseline and write guard", () => {
     });
   });
 });
+
+describe("evaluation pipeline samples", () => {
+  const SNAPSHOT = {
+    caseId: "sample",
+    headSha: HEAD,
+    baseSha: "b".repeat(40),
+    metadata: { ...METADATA, description: "" },
+    patches: [PATCH],
+    filteredOut: 0,
+    tickets: [],
+  };
+  const planned = (repeat: number, writer: "off" | "on", order: number) => ({
+    caseId: "sample",
+    repeat,
+    writer,
+    order,
+  });
+  const SENTINEL = "UPSTREAM-SENTINEL-7f3c";
+
+  it("records the review and the writer apart, with the writer off and on", async () => {
+    const { runPipelineSample } = await import("../description/evaluation/replay.js");
+    const { classifyPair } = await import("../description/evaluation/score.js");
+    mocks.generatePRDescription.mockResolvedValue({
+      markdown: "drafted body",
+      partial: false,
+      modelUsed: "m",
+      tokenCount: 1,
+    });
+
+    const off = await runPipelineSample(SNAPSHOT, planned(0, "off", 0));
+    const on = await runPipelineSample(SNAPSHOT, planned(0, "on", 1));
+
+    expect(off).toMatchObject({
+      writer: "off",
+      review: { status: "ok", exitCode: 0, summaryPosted: true },
+      description: { expected: false, written: false },
+    });
+    expect(on).toMatchObject({
+      writer: "on",
+      review: { status: "ok", exitCode: 0, summaryPosted: true },
+      description: { expected: true, written: true },
+    });
+    expect(classifyPair(off, on)).toBe("usable");
+    expect(mocks.generatePRDescription).toHaveBeenCalledTimes(1);
+    for (const s of [off, on]) {
+      expect(s.summaryMs).not.toBeNull();
+      expect(s.totalMs).toBeGreaterThanOrEqual(s.summaryMs ?? 0);
+    }
+  });
+
+  it("keeps a writer that wrote nothing apart from a successful summary", async () => {
+    const { runPipelineSample } = await import("../description/evaluation/replay.js");
+    const { classifyPair } = await import("../description/evaluation/score.js");
+    mocks.generatePRDescription.mockRejectedValue(new Error(`writer down ${SENTINEL}`));
+
+    const off = await runPipelineSample(SNAPSHOT, planned(0, "off", 0));
+    const on = await runPipelineSample(SNAPSHOT, planned(0, "on", 1));
+
+    // the review still posts its summary, but the writer-on run is not a usable measurement
+    expect(on).toMatchObject({
+      review: { status: "ok", summaryPosted: true },
+      description: { expected: true, written: false },
+    });
+    expect(classifyPair(off, on)).toBe("writer-missing");
+    expect(JSON.stringify(on)).not.toContain(SENTINEL);
+  });
+
+  it("records a throw, a nonzero exit or a missing summary as a failed review", async () => {
+    const { runPipelineSample } = await import("../description/evaluation/replay.js");
+    mocks.runMultiCallReview.mockRejectedValueOnce(new Error(`review down ${SENTINEL}`));
+
+    const threw = await runPipelineSample(SNAPSHOT, planned(1, "off", 2));
+    const silent = await runPipelineSample(SNAPSHOT, planned(1, "on", 3), {
+      runReview: () => Promise.resolve(0),
+    });
+    const nonzero = await runPipelineSample(SNAPSHOT, planned(2, "off", 4), {
+      runReview: async (platform) => {
+        await platform.provider.postSummaryComment("summary");
+        return 1;
+      },
+    });
+
+    expect(threw.summaryMs).toBeNull();
+    expect(threw.review.status).toBe("failed");
+    expect(threw.review.failure).toMatch(/^[A-Za-z_][\w.-]*( \d{3})?$/);
+    expect(JSON.stringify(threw)).not.toContain(SENTINEL);
+    expect(silent.review).toMatchObject({ status: "failed", failure: "NoSummaryPosted" });
+    expect(nonzero.review).toMatchObject({
+      status: "failed",
+      exitCode: 1,
+      summaryPosted: true,
+      failure: "NonZeroExit",
+    });
+  });
+});

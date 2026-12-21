@@ -418,6 +418,10 @@ export function formatSummaryComment(
   if (review.openGrepStats?.available && review.openGrepStats.findingCount > 0) {
     parts.push(`opengrep: ${review.openGrepStats.findingCount} pre-scan findings`);
   }
+  const cost = review.estimatedCostUsd;
+  if (cost !== undefined) {
+    parts.push(`Estimated cost: ${cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`}`);
+  }
   lines.push(parts.join(" · "));
   lines.push("");
 

@@ -108,6 +108,8 @@ export interface ReviewResult extends ReviewOutput {
   observations: Observation[];
   modelUsed: string;
   tokenCount: number;
+  /** total for this review, absent if any step could not be priced */
+  estimatedCostUsd?: number;
   triageStats?: TriageStats;
   /** number of findings removed by the judge pass */
   filteredCount?: number;

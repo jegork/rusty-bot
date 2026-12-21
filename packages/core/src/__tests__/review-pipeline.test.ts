@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FilePatch, Finding, GitProvider, PRMetadata, ReviewResult } from "../types.js";
 import { gitEnv } from "../repo/git-env.js";
+import { generateProse } from "../agent/generate.js";
 import type * as TriageModule from "../triage/triage.js";
 import type * as OpenGrepModule from "../opengrep/runner.js";
 import type * as TitleModule from "../title/generate.js";
@@ -228,6 +229,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
@@ -2879,6 +2881,67 @@ describe("runTriagedReview", () => {
     fetchSourceFile: vi.fn().mockResolvedValue(null),
     options: { sourceRef: "feature/x" },
   };
+
+  async function gatewayCall(model: string) {
+    const actual = await vi.importActual<typeof ModelModule>("../agent/model.js");
+    mocks.resolveModel.mockImplementationOnce(actual.resolveModel);
+    return generateProse({
+      modelConfig: { type: "router", model: `openrouter/${model}` },
+      system: "Review",
+      prompt: "Check changes",
+      settings: {},
+    });
+  }
+
+  function gatewayReply(cost?: number) {
+    return Response.json({
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: {
+        cost,
+        prompt_tokens: 10000,
+        completion_tokens: 1000,
+        prompt_tokens_details: { cached_tokens: 2000, cache_write_tokens: 1000 },
+        completion_tokens_details: { reasoning_tokens: 300 },
+      },
+    });
+  }
+
+  it("combines reported charges and cache-aware estimates without mixing concurrent reviews", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test");
+    vi.stubGlobal("fetch", async (_url: string, init: { body: string }) => {
+      if (init.body.includes("unknown/free")) return gatewayReply(0);
+      return gatewayReply(init.body.includes("sonnet-4.6") ? 0.12 : undefined);
+    });
+    mocks.runMultiCallReview
+      .mockImplementationOnce(async () => {
+        await gatewayCall("anthropic/claude-sonnet-4.6");
+        await gatewayCall("anthropic/claude-sonnet-4-6");
+        return review();
+      })
+      .mockImplementationOnce(async () => {
+        await gatewayCall("unknown/free");
+        return review();
+      });
+
+    const [paid, free] = await Promise.all([runTriagedReview(base), runTriagedReview(base)]);
+    expect(paid.estimatedCostUsd).toBeCloseTo(0.16035, 7);
+    expect(free.estimatedCostUsd).toBe(0);
+  });
+
+  it("omits the entire total when one model has no charge or known rates", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(gatewayReply(0.12)).mockResolvedValueOnce(gatewayReply()),
+    );
+    mocks.runMultiCallReview.mockImplementationOnce(async () => {
+      await gatewayCall("unknown/paid");
+      await gatewayCall("unknown/unpriced");
+      return review();
+    });
+
+    expect((await runTriagedReview(base)).estimatedCostUsd).toBeUndefined();
+  });
 
   it("runs a plain multi-call review when the cascade is off", async () => {
     await runTriagedReview(base);

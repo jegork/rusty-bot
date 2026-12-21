@@ -45,6 +45,12 @@ Under **Settings → Secrets and variables → Actions**, add `ANTHROPIC_API_KEY
 That's it. Rusty Bot will run on the next PR and post a structured review with
 a summary comment plus inline findings on the diff.
 
+The summary footer shows the estimated USD cost of this review, including triage,
+review passes, judging and the design pass. It excludes title and description
+generation. Rusty Bot uses each provider-reported charge when available, otherwise
+it estimates from token usage and built-in standard model rates. If any step
+can't be priced, the footer omits the total. Local JSON output uses `estimatedCostUsd`.
+
 ## Pinning
 
 | Pin | Behaviour |

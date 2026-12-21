@@ -1,3 +1,4 @@
+import { withReviewCost } from "./agent/cost.js";
 import { applyDesignPass, isDesignPassEnabled } from "./agent/design-pass.js";
 import { STRUCTURED_OUTPUT_VALIDATION_ERROR_ID } from "./agent/generate.js";
 import { createInvestigationContext } from "./agent/investigation-context.js";
@@ -95,6 +96,10 @@ export interface RunTriagedReviewParams {
 
 /** triage into a cascade review when enabled, otherwise (or if triage fails) a full multi-call review. */
 export async function runTriagedReview(params: RunTriagedReviewParams): Promise<ReviewResult> {
+  return withReviewCost(() => runReviewPasses(params));
+}
+
+async function runReviewPasses(params: RunTriagedReviewParams): Promise<ReviewResult> {
   const { patches, config, metadata, tickets, fetchSourceFile, options } = params;
 
   if (isCascadeEnabled()) {
@@ -1411,7 +1416,7 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
       log.info({ findingCount: openGrepResult.findings.length }, "opengrep pre-scan complete");
     }
 
-    let review = await runTriagedReview({
+    const params: RunTriagedReviewParams = {
       patches: reviewable,
       config,
       metadata: reviewMetadata,
@@ -1432,18 +1437,20 @@ async function runPrReviewWithBudget(platform: ReviewPlatform): Promise<number> 
         openGrepFindings,
         priorContext: incrementalUsed && priorContext ? priorContext : undefined,
       },
-    });
+    };
 
-    // only a whole-PR review sees every file side by side; a delta would hide the other copies
-    if (scope.mode === "full" && isDesignPassEnabled()) {
-      review = await applyDesignPass(
-        review,
+    const review = await withReviewCost(async () => {
+      const result = await runReviewPasses(params);
+      // only a whole-PR review sees every file side by side; a delta would hide the other copies
+      if (scope.mode !== "full" || !isDesignPassEnabled()) return result;
+      return applyDesignPass(
+        result,
         reviewable,
         reviewMetadata,
         platform.maxTokens,
         config.conventionFile ? { conventionFile: config.conventionFile } : undefined,
       );
-    }
+    });
     // all required model calls have finished; unblock concurrency-1 optional drafts
     releaseDeferredOptional();
     review.reviewScope = scope;

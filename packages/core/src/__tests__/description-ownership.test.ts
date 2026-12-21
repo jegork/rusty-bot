@@ -246,22 +246,22 @@ describe("fitting the final description", () => {
   });
 
   it("marks a body written from a partial view as partial", () => {
+    const SEEN = {
+      text: { files: 2, clipped: 0, omitted: 0 },
+      clipped: 0,
+      omitted: 0,
+      ticketsOmitted: 0,
+      ticketsClipped: 0,
+    };
     const rendered = renderDescription(briefing({ summary: "S." }), {
       stamp: STAMP,
-      coverage: { files: 2, clipped: 0, omitted: 0, ticketsOmitted: 0, ticketsClipped: 1 },
+      coverage: { ...SEEN, ticketsClipped: 1 },
     });
     expect(rendered.partial).toBe(true);
     expect(rendered.markdown).toContain(" partial=1 ");
     const inventory = renderDescription(briefing({ summary: "S." }), {
       stamp: STAMP,
-      coverage: {
-        files: 2,
-        clipped: 0,
-        omitted: 0,
-        ticketsOmitted: 0,
-        ticketsClipped: 0,
-        inventoryOmitted: 3,
-      },
+      coverage: { ...SEEN, inventoryOmitted: 3 },
     });
     expect(inventory.partial).toBe(true);
   });

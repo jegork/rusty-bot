@@ -2,6 +2,8 @@ import type { PRMetadata, TicketInfo } from "../types.js";
 import type { SearchScope } from "../agent/tool-cache.js";
 import { wrapUntrusted } from "../agent/untrusted.js";
 
+/** the lookup over changes the prompt had no room for, see UnseenDiffs */
+export const UNSEEN_DIFF_TOOL = "readUnseenDiff";
 export const MAX_INVENTORY_CHARS = 4_000;
 export const MAX_TICKET_CHARS = 4_000;
 
@@ -41,6 +43,9 @@ You may investigate before writing, with a small, fixed budget of tool rounds:
 const REMOTE_SEARCH_NOTE =
   "\n- searchCode searches the repository's default branch, not this PR's head, so code this PR adds or renames will not be found there.";
 
+const UNSEEN_DIFF_RULE = `
+- Some changed files are cut short or left out of the diff in this prompt and marked [diff clipped] or [diff omitted] in the changed paths. Before claiming what the change does or risks, read with ${UNSEEN_DIFF_TOOL} the ones whose names suggest behavior, contracts, data or security, and put several files in one call. Leave files that cannot change the briefing unread, and claim nothing about them.`;
+
 export function buildDescriptionSystemPrompt(
   investigation?: DescriptionInvestigationPrompt,
 ): string {
@@ -49,7 +54,8 @@ export function buildDescriptionSystemPrompt(
     investigation.searchScope === "remote" && investigation.tools.includes("searchCode")
       ? REMOTE_SEARCH_NOTE
       : "";
-  return SYSTEM_PROMPT + INVESTIGATION_RULES + remote;
+  const unseen = investigation.tools.includes(UNSEEN_DIFF_TOOL) ? UNSEEN_DIFF_RULE : "";
+  return SYSTEM_PROMPT + INVESTIGATION_RULES + unseen + remote;
 }
 
 const TEST_PATH =

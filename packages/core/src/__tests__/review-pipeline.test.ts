@@ -4907,6 +4907,47 @@ describe("runPrReview description baseline and write guard", () => {
       });
     });
 
+    it("hides 33 of 66 files without a warning, and still rereads the whole PR next time", async () => {
+      const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
+      mocks.generatePRDescription.mockImplementation(actual.generatePRDescription);
+      vi.stubEnv("RUSTY_LLM_MODEL", "openai/gpt-x");
+      const prompts: string[] = [];
+      await scriptModel("Adds the cache layer.", prompts);
+      const files = (dir: string) =>
+        Array.from({ length: 33 }, (_, i) => ({ ...PATCH, path: `${dir}/f${i}.ts` }));
+      const all = [...files("src"), ...files("dist")];
+      const platform = {
+        generateDescription: true,
+        config: { style: "balanced" as const, focusAreas: [], ignorePatterns: ["dist/**"] },
+      };
+      const first = makeProvider({
+        getDiff: vi.fn().mockResolvedValue(all),
+        getPRMetadata: vi.fn().mockResolvedValue({ ...METADATA, headSha: HEAD, description: "" }),
+      });
+      await runPrReview(makePlatform(first, { ...platform, incrementalReview: false }));
+      const written = String(first.updatePRDescription.mock.calls[0][0]);
+      expect(classifyDescription(written)).toMatchObject({
+        kind: "unchanged-generated",
+        partial: true,
+        body: "Adds the cache layer.",
+      });
+      expect(prompts.join("")).not.toContain("dist/f");
+
+      const second = makeProvider({
+        getLastReviewedSha: vi.fn().mockResolvedValue(HEAD),
+        getDiffSinceSha: vi.fn().mockResolvedValue(DELTA),
+        getMergeBase: vi.fn(async (earlier: string) => earlier),
+        readFullDiff: vi.fn().mockResolvedValue(all),
+        getPRMetadata: vi
+          .fn()
+          .mockResolvedValue({ ...METADATA, headSha: NEW, description: written }),
+      });
+      await runPrReview(makePlatform(second, platform));
+      expect(second.readFullDiff).toHaveBeenCalledTimes(1);
+      expect(prompts.at(-1)).not.toContain("untrusted-prior-briefing");
+      mocks.generatePRDescription.mockReset();
+    });
+
     it("fits the platform's limit before the write", async () => {
       const actual = await vi.importActual<typeof DescriptionModule>("../description/generate.js");
       mocks.generatePRDescription.mockImplementationOnce(actual.generatePRDescription);

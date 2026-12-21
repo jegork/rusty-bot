@@ -288,6 +288,8 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefine
 export function limitDescriptionTools(
   tools: Record<string, Tool>,
   evidence?: DescriptionEvidenceMap,
+  /** told of each result the model was handed whole, never of a cut, failed or refused one */
+  onDelivered?: (output: unknown) => void,
 ): {
   tools: ToolSet;
   stats: DescriptionToolStats;
@@ -313,17 +315,21 @@ export function limitDescriptionTools(
   };
   // tool output is cut to fit inside a complete wrapper, or dropped when even that cannot fit
   // a result that found something is labelled with the evidence id it can cite
-  const emitWrapped = (pointer: string | null, body: string): string => {
+  const emitWrapped = (pointer: string | null, body: string, output: unknown): string => {
     const wrapped = wrapUntrusted("tool-output", body);
     // only an answer handed back whole can back a claim; a cut-off one stays unlabelled context
     if (evidence && pointer) {
       const labelled = `[${evidence.nextLookupId()}]\n${wrapped}`;
       if (labelled.length <= room()) {
         evidence.addLookup(pointer);
+        onDelivered?.(output);
         return emit(labelled);
       }
     }
-    if (wrapped.length <= room()) return emit(wrapped);
+    if (wrapped.length <= room()) {
+      onDelivered?.(output);
+      return emit(wrapped);
+    }
     const keep = room() - WRAP_OVERHEAD - OUTPUT_CUT.length;
     if (keep <= 0) return "";
     return emit(wrapUntrusted("tool-output", body.slice(0, keep) + OUTPUT_CUT));
@@ -407,6 +413,7 @@ export function limitDescriptionTools(
           return emitWrapped(
             evidence ? lookupPointer(name, input, output) : null,
             JSON.stringify(output ?? null),
+            output,
           );
         } finally {
           release();
@@ -585,8 +592,19 @@ export class DescriptionEvidenceMap {
     return id;
   }
 
+  private readonly lookupHunks = new Set<string>();
+
+  /** hunks a lookup handed back; one the prompt already showed stays citable without the lookup */
+  addLookupHunks(shown: EmittedHunk[], kind: "hunk" | "test-hunk"): void {
+    const added = shown.filter((h) => !this.sources.has(this.hunkLabel(h.patch, h.hunkIndex)));
+    for (const h of added) this.lookupHunks.add(this.hunkLabel(h.patch, h.hunkIndex));
+    this.addEmittedHunks(added, kind);
+  }
+
   /** forgets every lookup: an answer from a request that never saw them cannot cite them */
   dropLookups(): void {
+    for (const id of this.lookupHunks) this.sources.delete(id);
+    this.lookupHunks.clear();
     for (const id of [...this.sources.keys()]) {
       if (id.startsWith("R")) this.sources.delete(id);
     }

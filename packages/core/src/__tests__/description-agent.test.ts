@@ -38,8 +38,15 @@ function generatePRDescription(
 ) {
   return generateDescription(patches, metadata, prior, { stamp: STAMP, ...options });
 }
-const { chooseDescriptionBudget, resolveDescriptionBudget, readDescriptionMaxSteps } =
-  await import("../description/budget.js");
+const {
+  chooseDescriptionBudget,
+  descriptionDiffTokens,
+  resolveDescriptionBudget,
+  readDescriptionMaxSteps,
+} = await import("../description/budget.js");
+const { MAX_UNSEEN_DIFF_CHARS, UnseenDiffs } = await import("../description/unseen-diff.js");
+const { DescriptionEvidenceMap } = await import("../description/investigate.js");
+const { classifyDescription } = await import("../description/ownership.js");
 const {
   createDescriptionToolFactories,
   descriptionPathGuard,
@@ -2260,5 +2267,389 @@ describe("description evidence ids", () => {
     const result = await generatePRDescription([patch("src/a.ts", 2)], META, prior);
     expect(userMessageText(calls[0])).toContain("Its claims are history, not evidence");
     expect(result.markdown).not.toContain("Old area");
+  });
+});
+
+describe("descriptionDiffTokens", () => {
+  const router = { type: "router" } as const;
+  const many = (n: number) => Array.from({ length: n }, (_, i) => patch(`src/f${i}.ts`));
+
+  it.each([
+    ["one small file", many(1), 30_000],
+    ["ten files", many(10), 30_000],
+    ["eleven files", many(11), 45_000],
+    ["thirty files", many(30), 45_000],
+    ["thirty-one files", many(31), 60_000],
+    ["five hundred files", many(500), 60_000],
+    ["one huge file", [patch("src/huge.ts", 50_000)], 30_000],
+  ])("%s", (_name, patches, tokens) => {
+    expect(descriptionDiffTokens(patches, router)).toBe(tokens);
+  });
+
+  it("does not grow for ollama, which cuts a prompt over its window without an error", () => {
+    expect(descriptionDiffTokens(many(31), { type: "ollama" })).toBe(30_000);
+  });
+});
+
+describe("unseen diff reader", () => {
+  const range = (n: number, size = 40) =>
+    Array.from({ length: n }, (_, i) => `+${i}`.padEnd(size, "x")).join("\n");
+
+  function reader(patches: FilePatch[], from = 0) {
+    const map = new DescriptionEvidenceMap();
+    return {
+      map,
+      unseen: new UnseenDiffs(
+        patches.map((p) => ({ patch: p, from })),
+        map,
+      ),
+    };
+  }
+
+  it("clears a file only once its answer is confirmed as delivered", () => {
+    const { map, unseen } = reader([patch("src/a.ts", 3), patch("src/b.ts", 3)]);
+    const answer = unseen.read([{ path: "src/a.ts" }]);
+    expect(answer.files[0]).toMatchObject({ path: "src/a.ts", nextFrom: null });
+    expect(answer.files[0].diff).toContain("+line 2");
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 2 });
+    expect(map.size).toBe(0);
+
+    unseen.confirm(answer);
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 1 });
+    expect(map.get("H1")).toEqual({ kind: "hunk", pointer: "src/a.ts:1-3" });
+    // a look-alike answer proves nothing
+    unseen.confirm({ files: [{ path: "src/b.ts", diff: "x", nextFrom: null }] });
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 1 });
+  });
+
+  it("clears a long file only when every part arrived, in any order, and never on a gap", () => {
+    const { unseen } = reader([patch("src/long.ts", 700, 0, range(700))]);
+    const parts = [];
+    let from: number | undefined;
+    do {
+      const part = unseen.read([{ path: "src/long.ts", ...(from !== undefined && { from }) }]);
+      parts.push(part);
+      from = part.files[0].nextFrom ?? undefined;
+    } while (from !== undefined);
+    expect(parts.length).toBeGreaterThan(2);
+
+    unseen.confirm(parts.at(-1));
+    unseen.confirm(parts[0]);
+    expect(unseen.remaining()).toEqual({ clipped: 1, omitted: 0 });
+    for (const part of parts) unseen.confirm(part);
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 0 });
+    const all = parts.map((p) => p.files[0].diff).join("\n");
+    for (let i = 0; i < 700; i++) expect(all).toContain(`${i + 1} +${i}x`);
+  });
+
+  it("continues where the prompt cut a file off, with the hunk's id repeated", () => {
+    const { map, unseen } = reader([patch("src/a.ts", 5)], 4);
+    const answer = unseen.read([{ path: "src/a.ts", from: 0 }]);
+    expect(answer.files[0].diff).toBe(
+      "__new hunk__ [H1] (continued)\n3 +line 2\n4 +line 3\n5 +line 4",
+    );
+    unseen.confirm(answer);
+    expect(map.get("H1")).toBeDefined();
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 0 });
+  });
+
+  it("carries removed lines and every hunk of a file", () => {
+    const p = patch("src/a.ts", 1, 1, "-old\n+new\n same");
+    p.hunks.push({ oldStart: 40, oldLines: 1, newStart: 40, newLines: 0, content: "-gone" });
+    const { map, unseen } = reader([p]);
+    const answer = unseen.read([{ path: "src/a.ts" }]);
+    expect(answer.files[0].diff).toBe(
+      "__new hunk__ [H1]\n1 +new\n2  same\n__old hunk__\n1 -old\n__old hunk__ [H2]\n40 -gone",
+    );
+    unseen.confirm(answer);
+    expect(map.get("H2")).toEqual({ kind: "hunk", pointer: "src/a.ts:40 (removed)" });
+  });
+
+  it("never clears a file holding a line too long to hand back whole", () => {
+    const { unseen } = reader([patch("dist/min.js", 1, 0, "+" + "x".repeat(5_000_000))]);
+    const answer = unseen.read([{ path: "dist/min.js" }]);
+    expect(JSON.stringify(answer).length).toBeLessThan(MAX_UNSEEN_DIFF_CHARS + 1_000);
+    unseen.confirm(answer);
+    expect(unseen.remaining()).toMatchObject({ omitted: 1 });
+  });
+
+  it("bounds one answer however many files are asked for and says which it did not reach", () => {
+    const patches = Array.from({ length: 8 }, (_, i) => patch(`src/f${i}.ts`, 100, 0, range(100)));
+    const { unseen } = reader(patches);
+    const answer = unseen.read(patches.map((p) => ({ path: p.path })));
+    expect(JSON.stringify(answer).length).toBeLessThan(MAX_UNSEEN_DIFF_CHARS * 1.5);
+    expect(answer.files.at(-1)).toMatchObject({ diff: "", nextFrom: 1 });
+    unseen.confirm(answer);
+    expect(unseen.remaining().omitted + unseen.remaining().clipped).toBeGreaterThan(4);
+  });
+
+  it("clears a file first turned away for lack of room, then read from where it was told", () => {
+    const { unseen } = reader([patch("src/big.ts", 300, 0, range(300)), patch("src/a.ts", 3)]);
+    const full = unseen.read([{ path: "src/big.ts" }, { path: "src/a.ts" }]);
+    const from = full.files[1].nextFrom!;
+    expect(full.files[1].diff).toBe("");
+    unseen.confirm(unseen.read([{ path: "src/a.ts", from }]));
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 1 });
+  });
+
+  it("hands back whole a line that fits an answer of its own", () => {
+    const long = "+" + "x".repeat(8_000);
+    const { unseen } = reader([patch("src/a.ts", 2, 0, `${long}\n${long}`)]);
+    for (const part of [
+      unseen.read([{ path: "src/a.ts" }]),
+      unseen.read([{ path: "src/a.ts", from: 3 }]),
+    ]) {
+      expect(part.files[0].diff).not.toContain("…");
+      unseen.confirm(part);
+    }
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 0 });
+  });
+
+  it("gives every path it does not hold the same answer", () => {
+    const { unseen } = reader([patch("src/a.ts", 3)]);
+    const { files } = unseen.read([
+      { path: "vendor/hidden.ts" },
+      { path: "no/such/file" },
+      { path: "./src/a.ts" },
+    ]);
+    expect(new Set(files.map((f) => f.note)).size).toBe(1);
+    expect(files.every((f) => f.diff === "" && f.nextFrom === null)).toBe(true);
+  });
+
+  it("ignores a start past the end or a strange one", () => {
+    const { unseen } = reader([patch("src/a.ts", 3)]);
+    unseen.confirm(unseen.read([{ path: "src/a.ts", from: 900 }]));
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 1 });
+    unseen.confirm(unseen.read([{ path: "src/a.ts", from: -3.5 }]));
+    expect(unseen.remaining()).toEqual({ clipped: 0, omitted: 0 });
+  });
+});
+
+describe("coverage of a large change", () => {
+  // about 2,200 tokens each once printed, so a 60k budget holds 27 of them
+  const body = (tag: string) =>
+    Array.from({ length: 200 }, (_, i) => `+${tag} ${i}`.padEnd(40, ".")).join("\n");
+  const source = (n: number, dir = "src") =>
+    Array.from({ length: n }, (_, i) => patch(`${dir}/f${i}.ts`, 200, 0, body(`${dir}${i}`)));
+  // big enough to use up the wide budget, then small files that are left out whole
+  const crowded = (small: number) => [
+    patch(
+      "src/huge.ts",
+      12_000,
+      0,
+      Array.from({ length: 12_000 }, () => "+" + "y".repeat(30)).join("\n"),
+    ),
+    ...Array.from({ length: small }, (_, i) => patch(`src/s${i}.ts`, 2, 0, `+small ${i}\n+end`)),
+  ];
+  const WARNING = "written from incomplete input";
+  const read = (...files: { path: string; from?: number }[]) =>
+    toolCallsResult([{ name: "readUnseenDiff", input: { files } }]);
+  const toolText = (options: CallOptions) =>
+    options.prompt
+      .filter((m) => m.role === "tool")
+      .map((m) => JSON.stringify(m.content))
+      .join("");
+
+  it("does not warn about 33 hidden files of 66, but keeps the body marked partial", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const small = Array.from({ length: 33 }, (_, i) => patch(`src/f${i}.ts`, 3));
+    const result = await generatePRDescription(small, META, "", { maxSteps: 12, filteredOut: 33 });
+
+    expect(result.markdown).not.toContain(WARNING);
+    expect(result.partial).toBe(true);
+    expect(classifyDescription(result.markdown)).toMatchObject({
+      kind: "unchanged-generated",
+      partial: true,
+    });
+    expect(result.coverage).toMatchObject({ files: 66, omitted: 33, filtered: 33 });
+    expect(result.coverage.text).toEqual({ files: 33, clipped: 0, omitted: 0 });
+    // nothing readable is missing, so no lookup is offered and one call is enough
+    expect(calls).toHaveLength(1);
+    expect(calls[0].tools ?? []).toHaveLength(0);
+  });
+
+  it("warns about text files of 66 that were really missing, counting only text files", async () => {
+    scriptedModel(async () => textResult());
+    const binary: FilePatch = { ...patch("logo.png", 0), isBinary: true, hunks: [] };
+    const result = await generatePRDescription([...source(66), binary], META, "", {
+      filteredOut: 5,
+    });
+    const { files, clipped, omitted } = result.coverage.text;
+    expect(files).toBe(66);
+    expect(clipped).toBe(1);
+    expect(omitted).toBeGreaterThan(30);
+    expect(result.markdown).toContain(
+      `1 of 66 changed text files was read only in part and ${omitted} of 66 changed text files were not read`,
+    );
+    expect(result.partial).toBe(true);
+  });
+
+  it("shows more of a wide change than of the same files under the default budget", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const wide = await generatePRDescription(source(66), META);
+    vi.stubEnv("RUSTY_LLM_MODEL", "ollama/llama3");
+    const capped = await generatePRDescription(source(66), META);
+    expect(wide.coverage.fullyShown).toBeGreaterThan(capped.coverage.fullyShown * 1.8);
+    expect(userMessageText(calls[0]).length).toBeLessThan(60_000 * 4 + 12_000);
+    expect(userMessageText(calls[1]).length).toBeLessThan(30_000 * 4 + 12_000);
+  });
+
+  it("scales the reserve for tests with the diff budget", async () => {
+    scriptedModel(async () => textResult());
+    // 3 test files of about 1,100 tokens fit a wide change's 4,000 token reserve, not 2,000
+    const tests = Array.from({ length: 3 }, (_, i) =>
+      patch(`src/t${i}.test.ts`, 100, 0, body(`t${i}`).split("\n").slice(0, 100).join("\n")),
+    );
+    const result = await generatePRDescription([...source(66), ...tests], META);
+    const limits = vi.mocked(compressDiffLabelled).mock.calls.map(([, max]) => max);
+    expect(limits[0]).toBe(4_000);
+    expect(limits).toHaveLength(2);
+    expect(result.coverage.testFiles).toBe(3);
+  });
+
+  it("closes the gap when the writer reads what was left out, and keeps partial=1", async () => {
+    const patches = crowded(3).slice(1);
+    const long = patch(
+      "src/long.ts",
+      3_400,
+      0,
+      Array.from({ length: 3_400 }, (_, i) => `+v${i} `.padEnd(31, "z")).join("\n"),
+    );
+    const answer = JSON.stringify({
+      ...JSON.parse(DESCRIPTION_JSON),
+      impacts: [
+        { area: "Small", effect: "ends", evidence: ["H2"] },
+        { area: "Invented", effect: "never read", evidence: ["H99"] },
+      ],
+    });
+    const { calls } = scriptedModel(async (options, index) => {
+      if (index === 0) {
+        return read(
+          { path: "src/long.ts" },
+          { path: "src/s0.ts" },
+          { path: "src/s1.ts" },
+          { path: "src/s2.ts" },
+        );
+      }
+      // the parts the first answer did not reach
+      const nextFrom = /src\/long.ts[^}]*?nextFrom\\*":(\d+)/.exec(toolText(options));
+      return index === 1 && nextFrom
+        ? read(
+            { path: "src/long.ts", from: Number(nextFrom[1]) },
+            { path: "src/s0.ts" },
+            { path: "src/s1.ts" },
+            { path: "src/s2.ts" },
+          )
+        : textResult(answer);
+    });
+    const result = await generatePRDescription([long, ...patches], META, "", { maxSteps: 6 });
+
+    expect(calls[0].tools?.map((t) => t.name)).toEqual(["readUnseenDiff"]);
+    expect(promptText(calls[0])).toContain("readUnseenDiff");
+    expect(toolText(calls.at(-1)!)).toContain("untrusted-tool-output");
+    expect(toolText(calls.at(-1)!)).toContain("small 2");
+    expect(result.coverage.text).toEqual({ files: 4, clipped: 0, omitted: 0 });
+    expect(result.markdown).not.toContain(WARNING);
+    expect(result.markdown).not.toContain("Invented");
+    expect(result.markdown).toMatch(/\*\*Small:\*\* ends \(`src\/s\d.ts:1-2`\)/);
+    // the next incremental run still starts from the whole PR
+    expect(result.partial).toBe(true);
+    expect(result.markdown).toMatch(/^<!-- [^\n]* partial=1 /);
+  });
+
+  it("clears only the files it read when others stay unread", async () => {
+    scriptedModel(async (_o, index) =>
+      index === 0 ? read({ path: "src/s0.ts" }, { path: "src/s1.ts" }) : textResult(),
+    );
+    const result = await generatePRDescription(crowded(5), META, "", { maxSteps: 6 });
+    expect(result.coverage.text).toEqual({ files: 6, clipped: 1, omitted: 3 });
+    expect(result.markdown).toContain("3 of 6 changed text files were not read");
+  });
+
+  it("does not count a file whose answer the shared output limit cut short", async () => {
+    const cache = memoryCache({}).cache;
+    const filler = rawTool(async () => "f".repeat(MAX_DESCRIPTION_TOOL_CHARS - 600));
+    const factories = {
+      ...factoriesOver(cache),
+      searchCode: () => ({ ...createSearchCodeTool(cache), execute: filler.execute }) as Tool,
+      getFileContext: () => null,
+    };
+    const { calls } = scriptedModel(async (_o, index) => {
+      if (index === 0) return toolCallsResult([{ name: "searchCode", input: { query: "x" } }]);
+      if (index === 1) return read({ path: "src/huge.ts" }, { path: "src/s0.ts" });
+      return textResult();
+    });
+    const result = await generatePRDescription(crowded(2), META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factories),
+    });
+    expect(toolText(calls[2])).toContain("investigation output budget reached");
+    expect(result.coverage.text).toEqual({ files: 3, clipped: 1, omitted: 2 });
+  });
+
+  it("clears nothing for a file read, a search or a path it was never given", async () => {
+    const { cache } = memoryCache({ "src/s0.ts": "small 0" });
+    scriptedModel(async (_o, index) =>
+      index === 0
+        ? toolCallsResult([
+            { name: "getFileContext", input: { path: "src/s0.ts" } },
+            { name: "searchCode", input: { query: "small" } },
+            { name: "readUnseenDiff", input: { files: [{ path: "vendor/hidden.ts" }] } },
+          ])
+        : textResult(),
+    );
+    const result = await generatePRDescription(crowded(2), META, "", {
+      maxSteps: 6,
+      investigation: viewOver(factoriesOver(cache)),
+    });
+    expect(result.coverage.text).toEqual({ files: 3, clipped: 1, omitted: 2 });
+    expect(result.markdown).toContain(WARNING);
+  });
+
+  it("forgets what it read when the answer comes from the tool-free fallback", async () => {
+    const answer = JSON.stringify({
+      ...JSON.parse(DESCRIPTION_JSON),
+      impacts: [{ area: "Small", effect: "ends", evidence: ["H2"] }],
+    });
+    scriptedModel(async (options, index) => {
+      if (index === 0) return read({ path: "src/s0.ts" }, { path: "src/s1.ts" });
+      if (options.tools?.length) {
+        throw new UnsupportedFunctionalityError({ functionality: "tools" });
+      }
+      return textResult(answer);
+    });
+    const result = await generatePRDescription(crowded(2), META, "", { maxSteps: 6 });
+    expect(result.coverage.text).toEqual({ files: 3, clipped: 1, omitted: 2 });
+    expect(result.markdown).toContain(WARNING);
+    expect(result.markdown).not.toContain("Small");
+  });
+
+  it("makes a single tool-free call when only one round is allowed", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const result = await generatePRDescription(crowded(2), META, "", { maxSteps: 1 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].tools ?? []).toHaveLength(0);
+    expect(promptText(calls[0])).not.toContain("readUnseenDiff");
+    expect(result.markdown).toContain(WARNING);
+  });
+
+  it("lists files left out of the diff first when the path list has no room for all", async () => {
+    const { calls } = scriptedModel(async () => textResult());
+    const wide = Array.from({ length: 200 }, (_, i) =>
+      patch(
+        `src/some/long/directory/name/f${i}.ts`,
+        60,
+        0,
+        body(`w${i}`)
+          .split("\n")
+          .slice(0, 60 - Math.floor(i / 5))
+          .join("\n"),
+      ),
+    );
+    const result = await generatePRDescription(wide, META, "", { maxSteps: 6 });
+    expect(result.coverage.inventoryOmitted).toBeGreaterThan(0);
+    const text = userMessageText(calls[0]);
+    const first = text.slice(text.indexOf("<untrusted-changed-paths>")).split("\n")[1];
+    expect(first).toMatch(/\[diff (clipped|omitted)\]$/);
   });
 });

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.25.0](https://github.com/jegork/rusty-bot/compare/v1.24.0...v1.25.0) (2026-12-21)
+
+
+### Features
+
+* **core:** generate evidence-based PR briefings alongside reviews ([#229](https://github.com/jegork/rusty-bot/issues/229)) ([2d97f93](https://github.com/jegork/rusty-bot/commit/2d97f93c8f731f3612cd302a3564dc5e610461dd))
+
+
+### Bug Fixes
+
+* **core:** apply repository conventions when judging findings ([#231](https://github.com/jegork/rusty-bot/issues/231)) ([1c5fd5a](https://github.com/jegork/rusty-bot/commit/1c5fd5a30413bbda8479c4e4ad66d12b30c9e388))
+* **core:** fail a review pass whose final text holds no review ([#237](https://github.com/jegork/rusty-bot/issues/237)) ([2a536f0](https://github.com/jegork/rusty-bot/commit/2a536f02d4cea3ac859a023980fadd36092ae36c))
+* **core:** review the full PR when the merge base is unknown ([#232](https://github.com/jegork/rusty-bot/issues/232)) ([a7f9856](https://github.com/jegork/rusty-bot/commit/a7f9856fd93c755c8ec8e244081571e25333f616))
+
 ## [1.24.0](https://github.com/jegork/rusty-bot/compare/v1.23.0...v1.24.0) (2026-12-07)
 
 

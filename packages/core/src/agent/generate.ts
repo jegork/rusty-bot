@@ -9,6 +9,7 @@ import {
   type ToolSet,
 } from "ai";
 import { z } from "zod";
+import { costObserver } from "./cost.js";
 import {
   resolveJsonPromptInjection,
   resolveModel,
@@ -111,7 +112,7 @@ function baseCall(call: Omit<StructuredCall<unknown>, "schema">, system: CachedS
     stopWhen: stepCountIs(call.maxSteps ?? 1),
     ...(call.tools && { tools: call.tools }),
     ...(call.prepareStep && { prepareStep: call.prepareStep }),
-    ...(call.onStepFinish && { onStepFinish: call.onStepFinish }),
+    onStepFinish: costObserver(call.modelConfig, call.onStepFinish),
     ...(call.abortSignal && { abortSignal: call.abortSignal }),
     ...(call.maxRetries !== undefined && { maxRetries: call.maxRetries }),
   };

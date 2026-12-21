@@ -32,6 +32,20 @@ function makeFinding(overrides: Partial<Finding> = {}): Finding {
 }
 
 describe("formatSummaryComment", () => {
+  it.each([
+    [0, "$0.00"],
+    [0.002, "<$0.01"],
+    [0.138, "$0.14"],
+  ] as const)("formats a review costing %s USD", (estimatedCostUsd, label) => {
+    expect(formatSummaryComment(makeReview({ estimatedCostUsd }))).toContain(
+      `Estimated cost: ${label}`,
+    );
+  });
+
+  it("omits a missing cost rather than showing a free review", () => {
+    expect(formatSummaryComment(makeReview())).not.toContain("Estimated cost");
+  });
+
   it("renders a full summary with all severity levels", () => {
     const review = makeReview({
       findings: [
